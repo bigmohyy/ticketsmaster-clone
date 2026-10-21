@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"github.com/jackc/pgx/v5"
 )
 
-// Config holds every setting the server needs.
 type Config struct {
 	Env         string // "development", "production" or "test"
 	Port        int    // port the HTTP server listens on
@@ -45,9 +46,10 @@ func Load() (Config, error) {
 	}
 	cfg.Port = port
 
-	// DATABASE_URL: required.
 	if cfg.DatabaseURL == "" {
 		errs = append(errs, errors.New("DATABASE_URL is required"))
+	} else if _, err := pgx.ParseConfig(cfg.DatabaseURL); err != nil {
+		errs = append(errs, fmt.Errorf("DATABASE_URL is invalid: %w", err))
 	}
 
 	if len(errs) > 0 {
@@ -56,8 +58,6 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-// getEnv returns the value of an environment variable, or fallback if it
-// is unset or empty.
 func getEnv(key, fallback string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		return v

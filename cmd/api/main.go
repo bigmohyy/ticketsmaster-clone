@@ -2,11 +2,9 @@ package main
 
 import (
 	"fmt"
-	"os"
-
-	"github.com/joho/godotenv"
-	
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
+	"github.com/joho/godotenv"
+	"os"
 )
 
 func main() {

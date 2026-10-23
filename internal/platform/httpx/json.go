@@ -1,0 +1,272 @@
+// Package httpx holds the HTTP helpers every handler uses, so that requests
+// are read the same way and responses and errors look the same across the
+// whole API.
+package httpx
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"strings"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+)
+
+// MaxBodyBytes is the largest request body DecodeJSON accepts (1 MB).
+const MaxBodyBytes = 1 << 20
+
+// ErrorBody is the shape of every error response:
+//
+//	{"error": {"code": "hold_expired", "message": "This hold has expired"}}
+type ErrorBody struct {
+	Error ErrorDetail `json:"error"`
+}
+
+// ErrorDetail describes one error. Fields is present only for validation
+// errors, and maps each invalid field to what is wrong with it.
+type ErrorDetail struct {
+	Code    string            `json:"code"`
+	Message string            `json:"message"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
+// WriteJSON sends data as a JSON response with the given status code.
+//
+// The body is encoded before anything is written, so if encoding fails the
+// client gets a clean 500 instead of a half-written response.
+func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(data); err != nil {
+		slog.ErrorContext(r.Context(), "encode JSON response",
+			"error", err, "method", r.Method, "path", r.URL.Path)
+		writeInternalError(w)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	// A write error here means the client has gone away; there is no one
+	// left to tell, so it is ignored.
+	_, _ = w.Write(buf.Bytes())
+}
+
+// WriteError sends err as an error response.
+//
+// Application errors (apperr) are sent with their status, code and message.
+// If one carries a Cause, the cause is logged as a warning: the client made
+// a mistake, but the underlying error may still be worth seeing.
+//
+// Anything else is unexpected: it is logged in full as an error, and the
+// client only gets a generic message, so internal details never leak.
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	e, ok := apperr.As(err)
+	if !ok || e.Kind == apperr.KindInternal {
+		slog.ErrorContext(r.Context(), "internal error",
+			"error", err, "method", r.Method, "path", r.URL.Path)
+		writeInternalError(w)
+		return
+	}
+
+	if e.Cause != nil {
+		slog.WarnContext(r.Context(), "request failed",
+			"kind", e.Kind.String(), "code", e.Code, "cause", e.Cause,
+			"method", r.Method, "path", r.URL.Path)
+	}
+
+	WriteJSON(w, r, StatusFor(e.Kind), ErrorBody{Error: ErrorDetail{
+		Code:    e.Code,
+		Message: e.Message,
+		Fields:  e.Fields,
+	}})
+}
+
+// StatusFor returns the HTTP status code for an error kind.
+func StatusFor(kind apperr.Kind) int {
+	switch kind {
+	case apperr.KindInvalid:
+		return http.StatusBadRequest // 400
+	case apperr.KindUnauthorized:
+		return http.StatusUnauthorized // 401
+	case apperr.KindForbidden:
+		return http.StatusForbidden // 403
+	case apperr.KindNotFound:
+		return http.StatusNotFound // 404
+	case apperr.KindConflict:
+		return http.StatusConflict // 409
+	case apperr.KindGone:
+		return http.StatusGone // 410
+	default:
+		return http.StatusInternalServerError // 500
+	}
+}
+
+// writeInternalError sends the generic 500 response. It is written by hand
+// rather than through WriteJSON, so it can never fail to encode.
+func writeInternalError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = io.WriteString(w,
+		`{"error":{"code":"internal_error","message":"Something went wrong. Please try again later."}}`+"\n")
+}
+
+// Validator is implemented by request types that can check their own
+// contents. DecodeJSON calls Validate after a successful decode, so a
+// handler never sees a request that fails its own rules.
+//
+// Validate should return an apperr error, usually apperr.InvalidFields so
+// the client learns which fields are wrong:
+//
+//	func (r CreateHoldRequest) Validate() error {
+//		problems := map[string]string{}
+//		if r.EventID <= 0 {
+//			problems["event_id"] = "is required"
+//		}
+//		if len(r.TicketIDs) == 0 {
+//			problems["ticket_ids"] = "must contain at least one ticket"
+//		}
+//		if len(problems) > 0 {
+//			return apperr.InvalidFields(problems)
+//		}
+//		return nil
+//	}
+//
+// Validate checks the request's shape only: required fields, formats,
+// ranges. Rules that need the database ("is this ticket available?")
+// belong in the service.
+type Validator interface {
+	Validate() error
+}
+
+// DecodeJSON reads the request body into a value of type T.
+//
+// It is strict on purpose:
+//   - the body may be at most MaxBodyBytes;
+//   - unknown fields are rejected, so a typo like "ticket_idss" is reported
+//     instead of being silently ignored;
+//   - the body must contain exactly one JSON value;
+//   - if T implements Validator, its Validate method must pass.
+//
+// Every problem is returned as an apperr.Invalid error with a clear message,
+// ready to pass to WriteError.
+func DecodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+	var dst T
+
+	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&dst); err != nil {
+		return dst, decodeError(err)
+	}
+
+	// Decode reads only the first JSON value; anything after it is an error.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return dst, apperr.Invalid("invalid_json", "Request body must contain a single JSON value")
+	}
+
+	if err := validate(&dst); err != nil {
+		return dst, err
+	}
+
+	return dst, nil
+}
+
+// validate runs Validate if the decoded value implements Validator.
+//
+// It checks &dst first, which finds Validate whether it was declared on the
+// value (func (r Req) Validate) or on the pointer (func (r *Req) Validate).
+// It then checks dst itself, for when T is already a pointer type.
+func validate[T any](dst *T) error {
+	v, ok := any(dst).(Validator)
+	if !ok {
+		v, ok = any(*dst).(Validator)
+	}
+	if !ok {
+		return nil
+	}
+
+	err := v.Validate()
+	if err == nil {
+		return nil
+	}
+	// Validate is meant to return apperr errors. A plain error from it is
+	// still a validation failure, not a server fault, so it is sent as a 400
+	// rather than becoming a 500.
+	if _, isAppErr := apperr.As(err); !isAppErr {
+		return apperr.Invalid("validation_failed", err.Error())
+	}
+	return err
+}
+
+// decodeError turns an error from encoding/json into a client-facing apperr.
+func decodeError(err error) error {
+	var (
+		syntaxErr  *json.SyntaxError
+		typeErr    *json.UnmarshalTypeError
+		tooBigErr  *http.MaxBytesError
+		invalidErr *json.InvalidUnmarshalError
+	)
+
+	switch {
+	case errors.As(err, &syntaxErr):
+		return apperr.Invalid("invalid_json",
+			fmt.Sprintf("Request body contains invalid JSON (at position %d)", syntaxErr.Offset))
+
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return apperr.Invalid("invalid_json", "Request body contains incomplete JSON")
+
+	case errors.As(err, &typeErr):
+		if typeErr.Field == "" {
+			return apperr.Invalid("invalid_json", "Request body must be "+describeType(typeErr.Type))
+		}
+		return apperr.InvalidFields(map[string]string{
+			typeErr.Field: "must be " + describeType(typeErr.Type),
+		})
+
+	case errors.Is(err, io.EOF):
+		return apperr.Invalid("empty_body", "Request body must not be empty")
+
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		// encoding/json has no error type for this, so the message is parsed.
+		field := strings.Trim(strings.TrimPrefix(err.Error(), "json: unknown field "), `"`)
+		return apperr.InvalidFields(map[string]string{field: "is not a recognised field"})
+
+	case errors.As(err, &tooBigErr):
+		return apperr.Invalid("body_too_large",
+			fmt.Sprintf("Request body must not be larger than %d bytes", tooBigErr.Limit))
+
+	case errors.As(err, &invalidErr):
+		// Passing a non-pointer to Decode is a bug in our code, not a bad request.
+		panic(err)
+
+	default:
+		return err // unexpected: WriteError will log it and send a 500
+	}
+}
+
+// describeType turns a Go type into words a client understands,
+// e.g. []int64 -> "an array".
+func describeType(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.String:
+		return "a string"
+	case reflect.Bool:
+		return "true or false"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "a whole number"
+	case reflect.Float32, reflect.Float64:
+		return "a number"
+	case reflect.Slice, reflect.Array:
+		return "an array"
+	case reflect.Struct, reflect.Map:
+		return "an object"
+	default:
+		return "a " + t.String()
+	}
+}

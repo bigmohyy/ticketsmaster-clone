@@ -1,5 +1,3 @@
-// Package server builds the HTTP handler for the API: the router, the
-// middleware that wraps every request, and the full list of routes.
 package server
 
 import (
@@ -10,27 +8,25 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 )
 
-// Deps holds everything the routes need. main creates each dependency once
-// and passes them in here, so nothing in the server reaches for globals.
-// New fields are added as features arrive (services, auth, ...).
+// Shortcut for dependencies, holding everything the route needs from
+// outside, New fields are added as features arrive (services, auth, ...).
 type Deps struct {
 	DB Pinger
 }
 
-// New builds the API's root handler.
 func New(deps Deps) http.Handler {
 	r := chi.NewRouter()
 
 	// Global middleware is attached here, in order, before any route.
 	// (Added in the middleware step.)
 
+	registerRoutes(r, deps)
+
 	// Without these, chi answers unknown routes and wrong methods in plain
 	// text. Every response from this API, errors included, is JSON in the
 	// same shape.
 	r.NotFound(handleNotFound)
 	r.MethodNotAllowed(handleMethodNotAllowed)
-
-	registerRoutes(r, deps)
 
 	return r
 }

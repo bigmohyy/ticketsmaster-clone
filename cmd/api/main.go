@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -17,6 +19,10 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/server"
 )
+
+// shutdownTimeout is how long in-flight requests get to finish once a stop
+// signal arrives. Requests still running after that are cut off.
+const shutdownTimeout = 10 * time.Second
 
 // main only reports failure. All the work happens in run, which returns an
 // error instead of exiting, so deferred cleanup (like closing the database
@@ -42,13 +48,23 @@ func run() error {
 	logger := logging.New(cfg.Env, os.Stdout)
 	slog.SetDefault(logger)
 
-	ctx := context.Background()
+	// ctx is cancelled when the process is asked to stop: Ctrl+C (SIGINT) in
+	// a terminal, or SIGTERM from Docker and other platforms. Everything
+	// started below watches it, so a stop signal during startup aborts too.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
+	// Resources are closed by defer, in reverse order of opening. They close
+	// only after the HTTP server has stopped, so no request is still using
+	// them. Each new resource gets its defer right after it is opened.
 	pool, err := database.NewPool(ctx, cfg.DatabaseURL, database.DefaultOptions())
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer func() {
+		pool.Close()
+		logger.Info("database pool closed")
+	}()
 
 	srv := &http.Server{
 		Addr:    cfg.Addr(),
@@ -65,12 +81,44 @@ func run() error {
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 
-	logger.Info("server starting", "addr", srv.Addr, "env", cfg.Env)
+	// The server runs in its own goroutine so run can wait for either a stop
+	// signal or a server failure, whichever comes first. The channel has room
+	// for one error, so the goroutine can always send and exit, even if no
+	// one is receiving any more.
+	serverErr := make(chan error, 1)
+	go func() {
+		logger.Info("server starting", "addr", srv.Addr, "env", cfg.Env)
+		// ErrServerClosed means Shutdown was called, which is not a failure.
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+		close(serverErr)
+	}()
 
-	// ListenAndServe blocks until the server stops. ErrServerClosed means it
-	// was shut down on purpose, which is not a failure.
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	select {
+	case err := <-serverErr:
+		// The server failed on its own, e.g. the port is already in use.
 		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+		// A stop signal arrived. stop() restores the default behaviour, so a
+		// second Ctrl+C kills the process at once instead of waiting.
+		stop()
+		logger.Info("shutdown started", "timeout", shutdownTimeout)
 	}
+
+	// ctx is already cancelled, so the deadline needs a fresh context.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	// Shutdown drains connections: it stops accepting new ones, closes idle
+	// ones, and waits for in-flight requests to finish before closing theirs.
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		// The deadline passed with requests still running: cut them off.
+		_ = srv.Close()
+		return fmt.Errorf("shutdown: requests still running after %s: %w", shutdownTimeout, err)
+	}
+	logger.Info("server stopped")
+
+	// Returning runs the deferred cleanup: the database pool closes here.
 	return nil
 }

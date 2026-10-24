@@ -11,6 +11,8 @@
 - **Sorting:** `sort=field` ascending, `sort=-field` descending, commas for multiple fields. Only allowlisted values.
 - **Dates:** ISO 8601.
 - **Identity:** the signed-in user or organizer always comes from the token, never from the URL.
+- **Request IDs:** every response has an `X-Request-ID` header. A valid incoming `X-Request-ID` (1–64 letters, digits, `-`, `_`, `.`) is kept; otherwise a UUID v7 is generated. The same ID is in every log line for that request.
+- **Error body:** `{"error":{"code":"...","message":"...","fields":{...},"request_id":"..."}}`. `code` is stable and part of the contract; `fields` only appears for validation errors; `request_id` matches the `X-Request-ID` header.
 - **Errors:**
   - Invalid or conflicting parameters → `400`
   - Not signed in → `401`

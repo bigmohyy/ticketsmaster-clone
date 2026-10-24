@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // MaxBodyBytes is the largest request body DecodeJSON accepts (1 MB).
@@ -22,17 +23,21 @@ const MaxBodyBytes = 1 << 20
 
 // ErrorBody is the shape of every error response:
 //
-//	{"error": {"code": "hold_expired", "message": "This hold has expired"}}
+//	{"error": {"code": "hold_expired", "message": "This hold has expired",
+//	           "request_id": "0192b5c4-7a3e-7cc1-9f2a-3b8e5d1c0a47"}}
 type ErrorBody struct {
 	Error ErrorDetail `json:"error"`
 }
 
 // ErrorDetail describes one error. Fields is present only for validation
-// errors, and maps each invalid field to what is wrong with it.
+// errors, and maps each invalid field to what is wrong with it. RequestID
+// lets a user quote the failed request in a bug report; it is filled in by
+// the Write* functions from the request context.
 type ErrorDetail struct {
-	Code    string            `json:"code"`
-	Message string            `json:"message"`
-	Fields  map[string]string `json:"fields,omitempty"`
+	Code      string            `json:"code"`
+	Message   string            `json:"message"`
+	Fields    map[string]string `json:"fields,omitempty"`
+	RequestID string            `json:"request_id,omitempty"`
 }
 
 // WriteJSON sends data as a JSON response with the given status code.
@@ -44,7 +49,7 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 	if err := json.NewEncoder(&buf).Encode(data); err != nil {
 		slog.ErrorContext(r.Context(), "encode JSON response",
 			"error", err, "method", r.Method, "path", r.URL.Path)
-		writeInternalError(w)
+		writeInternalError(w, r)
 		return
 	}
 
@@ -68,7 +73,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	if !ok || e.Kind == apperr.KindInternal {
 		slog.ErrorContext(r.Context(), "internal error",
 			"error", err, "method", r.Method, "path", r.URL.Path)
-		writeInternalError(w)
+		writeInternalError(w, r)
 		return
 	}
 
@@ -78,11 +83,25 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			"method", r.Method, "path", r.URL.Path)
 	}
 
-	WriteJSON(w, r, StatusFor(e.Kind), ErrorBody{Error: ErrorDetail{
+	writeErrorDetail(w, r, StatusFor(e.Kind), ErrorDetail{
 		Code:    e.Code,
 		Message: e.Message,
 		Fields:  e.Fields,
-	}})
+	})
+}
+
+// WriteErrorStatus sends an error response with a status that has no apperr
+// kind, such as 405 Method Not Allowed or 429 Too Many Requests. Business
+// errors should use WriteError with an apperr error instead.
+func WriteErrorStatus(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	writeErrorDetail(w, r, status, ErrorDetail{Code: code, Message: message})
+}
+
+// writeErrorDetail fills in the request ID and sends the error. Every error
+// response goes through here or writeInternalError, so all of them carry it.
+func writeErrorDetail(w http.ResponseWriter, r *http.Request, status int, d ErrorDetail) {
+	d.RequestID = reqctx.RequestID(r.Context())
+	WriteJSON(w, r, status, ErrorBody{Error: d})
 }
 
 // StatusFor returns the HTTP status code for an error kind.
@@ -107,11 +126,18 @@ func StatusFor(kind apperr.Kind) int {
 
 // writeInternalError sends the generic 500 response. It is written by hand
 // rather than through WriteJSON, so it can never fail to encode.
-func writeInternalError(w http.ResponseWriter) {
+//
+// The request ID is pasted in as text. That is safe because the RequestID
+// middleware only allows letters, digits, '-', '_' and '.', which never
+// need escaping in JSON.
+func writeInternalError(w http.ResponseWriter, r *http.Request) {
+	body := `{"error":{"code":"internal_error","message":"Something went wrong. Please try again later."}}`
+	if id := reqctx.RequestID(r.Context()); id != "" {
+		body = `{"error":{"code":"internal_error","message":"Something went wrong. Please try again later.","request_id":"` + id + `"}}`
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusInternalServerError)
-	_, _ = io.WriteString(w,
-		`{"error":{"code":"internal_error","message":"Something went wrong. Please try again later."}}`+"\n")
+	_, _ = io.WriteString(w, body+"\n")
 }
 
 // Validator is implemented by request types that can check their own

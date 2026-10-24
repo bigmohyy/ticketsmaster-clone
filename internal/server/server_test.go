@@ -73,6 +73,36 @@ func TestWrongMethodIsJSON405(t *testing.T) {
 	assertErrorCode(t, rec, "method_not_allowed")
 }
 
+func TestEveryResponseHasRequestID(t *testing.T) {
+	// The middleware wraps all routes, including the 404 and 405 fallbacks.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/does-not-exist"},
+		{http.MethodPost, "/healthz"},
+	} {
+		rec := do(t, fakePinger{}, tc.method, tc.path)
+		if rec.Header().Get("X-Request-ID") == "" {
+			t.Errorf("%s %s: no X-Request-ID header", tc.method, tc.path)
+		}
+	}
+}
+
+func TestErrorBodyRequestIDMatchesHeader(t *testing.T) {
+	rec := do(t, fakePinger{}, http.MethodGet, "/does-not-exist")
+
+	var body struct {
+		Error struct {
+			RequestID string `json:"request_id"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not valid JSON: %v (%s)", err, rec.Body.String())
+	}
+	if header := rec.Header().Get("X-Request-ID"); body.Error.RequestID != header {
+		t.Errorf("body request_id = %q, header = %q, want the same", body.Error.RequestID, header)
+	}
+}
+
 func assertStatusField(t *testing.T, rec *httptest.ResponseRecorder, want string) {
 	t.Helper()
 	var body healthResponse

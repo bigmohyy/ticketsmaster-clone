@@ -17,8 +17,10 @@ type Deps struct {
 func New(deps Deps) http.Handler {
 	r := chi.NewRouter()
 
-	// Global middleware is attached here, in order, before any route.
-	// (Added in the middleware step.)
+	// Global middleware wraps every request, including 404s and 405s.
+	// chi requires it before any route. Order matters: each one runs inside
+	// the ones above it.
+	r.Use(httpx.RequestID) // first, so everything after can use the ID
 
 	registerRoutes(r, deps)
 
@@ -32,15 +34,11 @@ func New(deps Deps) http.Handler {
 }
 
 func handleNotFound(w http.ResponseWriter, r *http.Request) {
-	httpx.WriteJSON(w, r, http.StatusNotFound, httpx.ErrorBody{Error: httpx.ErrorDetail{
-		Code:    "route_not_found",
-		Message: "No endpoint matches this path",
-	}})
+	httpx.WriteErrorStatus(w, r, http.StatusNotFound,
+		"route_not_found", "No endpoint matches this path")
 }
 
 func handleMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
-	httpx.WriteJSON(w, r, http.StatusMethodNotAllowed, httpx.ErrorBody{Error: httpx.ErrorDetail{
-		Code:    "method_not_allowed",
-		Message: "This endpoint does not support the " + r.Method + " method",
-	}})
+	httpx.WriteErrorStatus(w, r, http.StatusMethodNotAllowed,
+		"method_not_allowed", "This endpoint does not support the "+r.Method+" method")
 }

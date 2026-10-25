@@ -9,19 +9,21 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
-// New returns a logger suited to the environment:
-//   - development: readable text lines, including debug messages;
-//   - anything else: JSON, one object per line, from info level up, so log
-//     tools can search and filter by field.
+// New returns a logger that writes lines of at least the given level to out:
+//   - development: readable text lines;
+//   - anything else: JSON, one object per line, so log tools can search and
+//     filter by field.
 //
 // Every log call made with a context (slog.InfoContext and friends) adds the
 // request ID from that context, if there is one, as "request_id".
-func New(env string, out io.Writer) *slog.Logger {
+func New(env string, level slog.Level, out io.Writer) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: level}
+
 	var h slog.Handler
 	if env == "development" {
-		h = slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug})
+		h = slog.NewTextHandler(out, opts)
 	} else {
-		h = slog.NewJSONHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo})
+		h = slog.NewJSONHandler(out, opts)
 	}
 	return slog.New(contextHandler{h})
 }

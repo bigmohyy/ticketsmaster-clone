@@ -14,6 +14,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
@@ -45,7 +46,13 @@ func run() error {
 	}
 
 	// Every package logs through slog's default logger, so it is set once here.
-	logger := logging.New(cfg.Env, os.Stdout)
+	// These fields go on every line, so lines from different services,
+	// environments and deploys can be told apart.
+	logger := logging.New(cfg.Env, cfg.LogLevel, os.Stdout).With(
+		"service", "api",
+		"env", cfg.Env,
+		"version", buildinfo.Version(),
+	)
 	slog.SetDefault(logger)
 
 	// ctx is cancelled when the process is asked to stop: Ctrl+C (SIGINT) in
@@ -87,7 +94,7 @@ func run() error {
 	// one is receiving any more.
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("server starting", "addr", srv.Addr, "env", cfg.Env)
+		logger.Info("server starting", "addr", srv.Addr, "log_level", cfg.LogLevel.String())
 		// ErrServerClosed means Shutdown was called, which is not a failure.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
@@ -103,7 +110,7 @@ func run() error {
 		// A stop signal arrived. stop() restores the default behaviour, so a
 		// second Ctrl+C kills the process at once instead of waiting.
 		stop()
-		logger.Info("shutdown started", "timeout", shutdownTimeout)
+		logger.Info("shutdown started", "timeout", shutdownTimeout.String())
 	}
 
 	// ctx is already cancelled, so the deadline needs a fresh context.

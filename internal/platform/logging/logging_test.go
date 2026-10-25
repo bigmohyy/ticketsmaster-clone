@@ -15,7 +15,7 @@ import (
 func logLine(t *testing.T, log func(l *slog.Logger)) map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
-	log(New("production", &buf))
+	log(New("production", slog.LevelInfo, &buf))
 
 	var line map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
@@ -64,15 +64,30 @@ func TestDerivedLoggersStillAddRequestID(t *testing.T) {
 	}
 }
 
-func TestLevelsAndFormatPerEnvironment(t *testing.T) {
+func TestFormatPerEnvironment(t *testing.T) {
 	var dev, prod bytes.Buffer
-	New("development", &dev).Debug("dbg")
-	New("production", &prod).Debug("dbg")
+	New("development", slog.LevelInfo, &dev).Info("hi")
+	New("production", slog.LevelInfo, &prod).Info("hi")
 
-	if !strings.Contains(dev.String(), "msg=dbg") {
-		t.Errorf("development should log debug as text, got %q", dev.String())
+	if !strings.Contains(dev.String(), "msg=hi") {
+		t.Errorf("development should log text, got %q", dev.String())
 	}
-	if prod.Len() != 0 {
-		t.Errorf("production should skip debug, got %q", prod.String())
+	if !strings.HasPrefix(prod.String(), "{") {
+		t.Errorf("production should log JSON, got %q", prod.String())
+	}
+}
+
+func TestLevelFiltersLowerLevels(t *testing.T) {
+	var buf bytes.Buffer
+	l := New("production", slog.LevelWarn, &buf)
+
+	l.Info("dropped")
+	l.Warn("kept")
+
+	if strings.Contains(buf.String(), "dropped") {
+		t.Errorf("INFO should be dropped at level WARN, got %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "kept") {
+		t.Errorf("WARN should be kept at level WARN, got %q", buf.String())
 	}
 }

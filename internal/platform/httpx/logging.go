@@ -1,0 +1,128 @@
+package httpx
+
+import (
+	"log/slog"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// LogRequests returns middleware that writes one log line per request, after
+// the response has been sent:
+//
+//	level=INFO msg=request method=GET path=/api/v1/events/42
+//	  route=/api/v1/events/{event_id} status=200 bytes=1532 duration_ms=12.4
+//	  remote_addr=127.0.0.1:52144 user_agent=curl/8.9.1 request_id=0192b5c4-…
+//
+// The level follows the status: 5xx is ERROR, 4xx is WARN, anything else is
+// INFO. Requests to quietPaths (health checks, which platforms call every
+// few seconds) are logged at DEBUG while they succeed, so they don't flood
+// production logs, and at the usual level when they fail.
+//
+// The query string is never logged: it can hold presale codes, search terms
+// or tokens.
+//
+// It must run after RequestID, so the line carries the request ID.
+func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w}
+
+			next.ServeHTTP(rec, r)
+
+			quiet := slices.Contains(quietPaths, r.URL.Path)
+			slog.LogAttrs(r.Context(), requestLevel(rec.Status(), quiet), "request",
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.String("route", routePattern(r)),
+				slog.Int("status", rec.Status()),
+				slog.Int64("bytes", rec.bytes),
+				slog.Float64("duration_ms", milliseconds(time.Since(start))),
+				slog.String("remote_addr", r.RemoteAddr),
+				slog.String("user_agent", r.UserAgent()),
+			)
+		})
+	}
+}
+
+// requestLevel picks the log level for a finished request.
+func requestLevel(status int, quiet bool) slog.Level {
+	switch {
+	case status >= 500:
+		return slog.LevelError
+	case status >= 400:
+		return slog.LevelWarn
+	case quiet:
+		return slog.LevelDebug
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// routePattern returns the route that matched, such as "/events/{event_id}",
+// or "" if none did (a 404). Unlike the path, it is the same for every event,
+// so requests to one endpoint can be grouped.
+//
+// chi fills it in while routing, which happens inside next, so it must be
+// read after next has returned.
+func routePattern(r *http.Request) string {
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		return rctx.RoutePattern()
+	}
+	return ""
+}
+
+// milliseconds converts d to milliseconds, rounded to 3 decimal places.
+// A plain number is easier for log tools to sort and filter than "12.4ms".
+func milliseconds(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
+}
+
+// statusRecorder wraps a ResponseWriter and remembers the status code and
+// the number of body bytes written, which the original can't report back.
+// Everything is still passed through to the original unchanged.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int   // 0 until the handler sets one
+	bytes  int64 // body bytes written so far
+}
+
+// WriteHeader records the status, then passes it on.
+func (s *statusRecorder) WriteHeader(code int) {
+	// 1xx statuses (like 103 Early Hints) are informational and may be sent
+	// before the real one, so only the first status of 200 or more counts.
+	if s.status == 0 && code >= 200 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// Write counts the bytes, then passes them on. Writing a body without
+// calling WriteHeader first means 200, the same as net/http does.
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	n, err := s.ResponseWriter.Write(b)
+	s.bytes += int64(n)
+	return n, err
+}
+
+// Status returns the status sent to the client. A handler that writes
+// nothing at all still sends 200.
+func (s *statusRecorder) Status() int {
+	if s.status == 0 {
+		return http.StatusOK
+	}
+	return s.status
+}
+
+// Unwrap returns the original ResponseWriter. http.ResponseController uses
+// it to reach features the wrapper doesn't have itself, such as Flush for
+// streaming responses.
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}

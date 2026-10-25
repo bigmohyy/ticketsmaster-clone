@@ -21,6 +21,9 @@ func New(deps Deps) http.Handler {
 	// chi requires it before any route. Order matters: each one runs inside
 	// the ones above it.
 	r.Use(httpx.RequestID) // first, so everything after can use the ID
+	// One line per request. Health checks are polled every few seconds, so
+	// they are logged at DEBUG unless they fail.
+	r.Use(httpx.LogRequests("/healthz", "/readyz"))
 
 	registerRoutes(r, deps)
 

@@ -24,6 +24,8 @@ func New(deps Deps) http.Handler {
 	// One line per request. Health checks are polled every few seconds, so
 	// they are logged at DEBUG unless they fail.
 	r.Use(httpx.LogRequests("/healthz", "/readyz"))
+	// Inside logging, so a panic becomes a 500 that logging records.
+	r.Use(httpx.Recover)
 
 	registerRoutes(r, deps)
 

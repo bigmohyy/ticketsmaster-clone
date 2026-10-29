@@ -1,0 +1,154 @@
+package httpx
+
+import (
+	"log/slog"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
+)
+
+// KeyFunc returns the rate limit key for a request, or ok=false if the
+// request can't be keyed (it is then let through, and the global limit
+// still applies).
+type KeyFunc func(r *http.Request) (key string, ok bool)
+
+// ByIP keys requests by client IP, as found by RealIP. IPv6 clients are
+// keyed by their /64 network: one home or phone usually owns a whole /64
+// and can switch addresses inside it at will, so a single address would be
+// trivial to rotate around.
+//
+// Step 3 (auth) adds ByClient: the user when logged in, ByIP otherwise.
+func ByIP(r *http.Request) (string, bool) {
+	ip, ok := reqctx.ClientIP(r.Context())
+	if !ok {
+		return "", false
+	}
+	return ipKey(ip), true
+}
+
+// ipKey is the IPv4 address itself, or the /64 network of an IPv6 one.
+func ipKey(ip netip.Addr) string {
+	if ip.Is4() {
+		return ip.String()
+	}
+	prefix, err := ip.Prefix(64)
+	if err != nil {
+		return ip.String()
+	}
+	return prefix.String()
+}
+
+// RateLimit returns middleware that limits each client to rule, keyed by
+// key. Every response carries the client's quota:
+//
+//	X-RateLimit-Limit: 600       the bucket size
+//	X-RateLimit-Remaining: 594   requests left right now
+//	X-RateLimit-Reset: 6         seconds until the bucket is full again
+//
+// Over the limit, the request is refused with 429, code "rate_limited" and
+// a Retry-After header.
+//
+// Requests to exempt paths (health checks) are never limited.
+//
+// If the limiter fails, the request is let through and the failure logged:
+// a broken limiter must not take the whole API down (fail open).
+func RateLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, key KeyFunc, exempt ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if slices.Contains(exempt, r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			k, ok := key(r)
+			if !ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			res, err := limiter.Allow(r.Context(), rule, k)
+			if err != nil {
+				slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			h := w.Header()
+			h.Set("X-RateLimit-Limit", strconv.Itoa(res.Limit))
+			h.Set("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
+			h.Set("X-RateLimit-Reset", strconv.Itoa(ceilSeconds(res.Reset, 0)))
+
+			if !res.Allowed {
+				WriteError(w, r, apperr.TooManyRequests("rate_limited",
+					"Too many requests. Please slow down and try again shortly.", res.RetryAfter))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// GlobalLimit returns middleware that protects the whole server, whoever
+// the requests come from:
+//
+//   - maxInFlight: at most this many requests are processed at the same
+//     time; extra ones are turned away at once instead of queueing. This
+//     catches slow requests piling up (say, a struggling database), which a
+//     rate can't see.
+//   - rule: at most this many requests per period across all clients,
+//     which catches floods from many IPs that each stay under their own
+//     limit.
+//
+// Refused requests get 429 with code "challenge_required" and a
+// Retry-After header. No X-RateLimit headers are sent, so the server's
+// total capacity isn't advertised.
+//
+// TODO(CAPTCHA, Phase 4 with the frontend / waiting room): the frontend
+// reacts to challenge_required by showing a CAPTCHA; the solved token is
+// sent to a verify endpoint, which returns a short-lived signed pass.
+// Requests carrying a valid pass skip this limit, so real fans keep going
+// while bots stay blocked. Until then, challenge_required simply refuses.
+//
+// Requests to exempt paths (health checks) are never limited.
+func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, maxInFlight int, exempt ...string) func(http.Handler) http.Handler {
+	slots := make(chan struct{}, maxInFlight) // one token per request in progress
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if slices.Contains(exempt, r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Take a slot without waiting; if none is free, the server is
+			// already as busy as it should be.
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }() // give it back when the request ends
+			default:
+				refuseChallenge(w, r, time.Second)
+				return
+			}
+
+			res, err := limiter.Allow(r.Context(), rule, "all")
+			if err != nil {
+				slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
+			} else if !res.Allowed {
+				refuseChallenge(w, r, res.RetryAfter)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// refuseChallenge sends the global limit's response.
+func refuseChallenge(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
+	WriteError(w, r, apperr.TooManyRequests("challenge_required",
+		"The service is very busy right now. Please try again shortly.", retryAfter))
+}

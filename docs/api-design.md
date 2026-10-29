@@ -19,6 +19,33 @@
   - Someone else's resource, or a parent that doesn't exist → `404`
   - Wrong state for the action (e.g. accepting a cancelled transfer) → `409`
   - Expired hold → `410`
+  - Rate limit or lockout → `429` with `Retry-After`
+
+## Rate limits
+
+Token bucket per key: a bucket holds `LIMIT` tokens and refills `LIMIT` every `PERIOD`; each counted request takes one. Keys are `rule:parts`; emails are hashed. IPv6 clients are keyed by their `/64`. The client IP comes from the connection, or from `X-Forwarded-For` read right to left only when the request comes from `TRUSTED_PROXIES`.
+
+Limited responses: `429`, `Retry-After` in seconds, and error code `rate_limited` (per client or action) or `challenge_required` (whole server busy; the frontend will show a CAPTCHA, Phase 4). Per-client and per-action limits send `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until full) on every response; the global limit doesn't, so total capacity isn't advertised.
+
+| Tier | Applies to | Key | Rule (env, default) | Status |
+|---|---|---|---|---|
+| 0 | `/healthz`, `/readyz`, payment webhook (signature-checked instead) | | exempt | ✓ health |
+| 1 | Every request, all clients together | none | `RATE_LIMIT_GLOBAL` 1000/1s and `RATE_LIMIT_GLOBAL_CONCURRENCY` 500 in progress | ✓ |
+| 2 | Every request, anonymous | IP (`/64`) | `RATE_LIMIT_ANONYMOUS` 600/1m | ✓ |
+| 2 | Every request, logged in | user | `RATE_LIMIT_USER` | step 3 |
+| 3 | Specific actions (below) | per action | one env variable each | with each feature |
+
+Tier 3 rules are added and reviewed with their feature. Failures-only rules use `Peek` before the action, `Allow` on failure, `Reset` on success; all others count every attempt.
+
+| Endpoint | Counts | Key | Phase |
+|---|---|---|---|
+| `POST /auth/signup` | attempts | IP | 1 (step 3) |
+| `POST /auth/login`, `POST /organizer/auth/login` | attempts by IP; **failures** with a timed lockout (keying to decide: email + IP vs email) | IP; email + IP; email | 1 (step 3) |
+| `POST /holds` | attempts; **wrong presale codes**; holds per event (seat spinning) | user; user + event | 1 (step 4) |
+| `PATCH /holds/{hold_id}` | attempts | user | 1 (step 4) |
+| `POST /payments` | attempts | user | 1 (step 5) |
+| `GET /search` | attempts | client | 3 |
+| `POST /events/{event_id}/reviews`, `POST /transfers`, `POST /listings` | attempts | user | 4 |
 
 ---
 

@@ -2,8 +2,32 @@ package reqctx
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 )
+
+func TestClientIPRoundTrip(t *testing.T) {
+	want := netip.MustParseAddr("203.0.113.7")
+	ctx := WithClientIP(context.Background(), want)
+
+	got, ok := ClientIP(ctx)
+	if !ok || got != want {
+		t.Errorf("ClientIP = %v, %v; want %v, true", got, ok, want)
+	}
+}
+
+func TestClientIPMissing(t *testing.T) {
+	var nilCtx context.Context
+	for name, ctx := range map[string]context.Context{
+		"no value":    context.Background(),
+		"nil context": nilCtx,
+		"zero value":  WithClientIP(context.Background(), netip.Addr{}),
+	} {
+		if ip, ok := ClientIP(ctx); ok {
+			t.Errorf("%s: ClientIP = %v, true; want false", name, ip)
+		}
+	}
+}
 
 func TestRequestIDRoundTrip(t *testing.T) {
 	ctx := WithRequestID(context.Background(), "abc-123")

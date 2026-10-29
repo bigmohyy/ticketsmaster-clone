@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConstructorsSetKind(t *testing.T) {
@@ -20,6 +21,7 @@ func TestConstructorsSetKind(t *testing.T) {
 		{"NotFound", NotFound("c", "m"), KindNotFound},
 		{"Conflict", Conflict("c", "m"), KindConflict},
 		{"Gone", Gone("c", "m"), KindGone},
+		{"TooManyRequests", TooManyRequests("c", "m", time.Second), KindTooManyRequests},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -82,6 +84,12 @@ func TestInvalidFieldsCopiesTheMap(t *testing.T) {
 func TestKindString(t *testing.T) {
 	if got := KindGone.String(); got != "gone" {
 		t.Errorf("String = %q, want %q", got, "gone")
+	}
+	if got := KindTooManyRequests.String(); got != "too_many_requests" {
+		t.Errorf("String = %q, want %q", got, "too_many_requests")
+	}
+	if got := TooManyRequests("c", "m", 3*time.Second).RetryAfter; got != 3*time.Second {
+		t.Errorf("RetryAfter = %v, want 3s", got)
 	}
 	if got := Kind(99).String(); got != "kind(99)" {
 		t.Errorf("unknown kind String = %q, want %q", got, "kind(99)")

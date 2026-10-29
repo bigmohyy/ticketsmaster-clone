@@ -7,6 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
 // fakePinger lets tests choose whether the database is reachable.
@@ -14,12 +18,57 @@ type fakePinger struct{ err error }
 
 func (f fakePinger) Ping(context.Context) error { return f.err }
 
+// testDeps returns dependencies with limits high enough never to trip.
+func testDeps(db Pinger) Deps {
+	return Deps{
+		DB:      db,
+		Limiter: ratelimit.NewMemory(1000),
+		RateLimit: config.RateLimitConfig{
+			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
+			GlobalConcurrency: 100,
+			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
+		},
+	}
+}
+
 // do sends a request through the full server and returns the recorded response.
 func do(t *testing.T, db Pinger, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	New(Deps{DB: db}).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	New(testDeps(db)).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
+}
+
+func TestClientsAreRateLimitedButHealthChecksAreNot(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 2, Per: time.Hour}
+	h := New(deps)
+
+	send := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+
+	for i := range 2 {
+		if rec := send("/does-not-exist"); rec.Code != http.StatusNotFound {
+			t.Fatalf("request %d: status %d, want 404 (allowed)", i+1, rec.Code)
+		}
+	}
+	rec := send("/does-not-exist")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd request: status %d, want 429", rec.Code)
+	}
+	assertErrorCode(t, rec, "rate_limited")
+	if rec.Header().Get("X-Request-ID") == "" {
+		t.Error("a 429 should still carry X-Request-ID")
+	}
+
+	for range 5 {
+		if rec := send("/healthz"); rec.Code != http.StatusOK {
+			t.Fatalf("/healthz: status %d, want 200 (exempt)", rec.Code)
+		}
+	}
 }
 
 func TestHealthzIsAlwaysOK(t *testing.T) {

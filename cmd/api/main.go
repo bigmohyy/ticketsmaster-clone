@@ -18,6 +18,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/server"
 )
 
@@ -73,9 +74,19 @@ func run() error {
 		logger.Info("database pool closed")
 	}()
 
+	// Rate limit buckets live in memory. The cleanup goroutine removes
+	// refilled buckets every minute and stops when ctx is cancelled.
+	limiter := ratelimit.NewMemory(cfg.RateLimit.MaxKeys)
+	go limiter.RunCleanup(ctx, time.Minute)
+
 	srv := &http.Server{
-		Addr:    cfg.Addr(),
-		Handler: server.New(server.Deps{DB: pool}),
+		Addr: cfg.Addr(),
+		Handler: server.New(server.Deps{
+			DB:             pool,
+			Limiter:        limiter,
+			TrustedProxies: cfg.TrustedProxies,
+			RateLimit:      cfg.RateLimit,
+		}),
 
 		// Go's server has no timeouts by default. Without them, slow or
 		// malicious clients can hold connections open indefinitely.
@@ -94,7 +105,15 @@ func run() error {
 	// one is receiving any more.
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("server starting", "addr", srv.Addr, "log_level", cfg.LogLevel.String())
+		logger.Info("server starting",
+			"addr", srv.Addr,
+			"log_level", cfg.LogLevel.String(),
+			// With none, the client IP is always the connection's address.
+			"trusted_proxies", len(cfg.TrustedProxies),
+			"rate_limit_global", cfg.RateLimit.Global.String(),
+			"rate_limit_concurrency", cfg.RateLimit.GlobalConcurrency,
+			"rate_limit_anonymous", cfg.RateLimit.Anonymous.String(),
+		)
 		// ErrServerClosed means Shutdown was called, which is not a failure.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err

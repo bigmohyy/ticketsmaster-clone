@@ -2,30 +2,56 @@ package server
 
 import (
 	"net/http"
+	"net/netip"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
+
+// healthPaths are polled by platforms every few seconds. They are logged at
+// DEBUG while healthy and never rate limited.
+var healthPaths = []string{"/healthz", "/readyz"}
 
 // Shortcut for dependencies, holding everything the route needs from
 // outside, New fields are added as features arrive (services, auth, ...).
 type Deps struct {
 	DB Pinger
+
+	// Limiter stores rate limit buckets. Required.
+	Limiter ratelimit.Limiter
+	// TrustedProxies whose X-Forwarded-For is believed (empty: none).
+	TrustedProxies []netip.Prefix
+	// RateLimit holds the global and per-client limits.
+	RateLimit config.RateLimitConfig
 }
 
 func New(deps Deps) http.Handler {
+	if deps.Limiter == nil {
+		panic("server.New: Deps.Limiter is required") // a wiring bug in main
+	}
+	rl := deps.RateLimit
 	r := chi.NewRouter()
 
 	// Global middleware wraps every request, including 404s and 405s.
 	// chi requires it before any route. Order matters: each one runs inside
 	// the ones above it.
 	r.Use(httpx.RequestID) // first, so everything after can use the ID
+	// Before logging and rate limiting, which both need the client IP.
+	r.Use(httpx.RealIP(deps.TrustedProxies))
 	// One line per request. Health checks are polled every few seconds, so
 	// they are logged at DEBUG unless they fail.
-	r.Use(httpx.LogRequests("/healthz", "/readyz"))
+	r.Use(httpx.LogRequests(healthPaths...))
 	// Inside logging, so a panic becomes a 500 that logging records.
 	r.Use(httpx.Recover)
+	// Security headers (#5) and CORS (#6) go here.
+	// Whole-server protection first, then each client's own limit.
+	r.Use(httpx.GlobalLimit(deps.Limiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
+	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID
+	// with their own RATE_LIMIT_USER rule; anonymous requests stay by IP.
+	r.Use(httpx.RateLimit(deps.Limiter, rl.Anonymous, httpx.ByIP, healthPaths...))
 
 	registerRoutes(r, deps)
 

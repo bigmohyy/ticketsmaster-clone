@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
@@ -83,11 +86,29 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			"method", r.Method, "path", r.URL.Path)
 	}
 
+	if e.RetryAfter > 0 {
+		setRetryAfter(w, e.RetryAfter)
+	}
 	writeErrorDetail(w, r, StatusFor(e.Kind), ErrorDetail{
 		Code:    e.Code,
 		Message: e.Message,
 		Fields:  e.Fields,
 	})
+}
+
+// setRetryAfter sets the Retry-After header in whole seconds, rounded up so
+// a client that obeys it is never early, and at least 1.
+func setRetryAfter(w http.ResponseWriter, d time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(ceilSeconds(d, 1)))
+}
+
+// ceilSeconds rounds d up to whole seconds, but not below min.
+func ceilSeconds(d time.Duration, min int) int {
+	s := int(math.Ceil(d.Seconds()))
+	if s < min {
+		return min
+	}
+	return s
 }
 
 // WriteErrorStatus sends an error response with a status that has no apperr
@@ -119,6 +140,8 @@ func StatusFor(kind apperr.Kind) int {
 		return http.StatusConflict // 409
 	case apperr.KindGone:
 		return http.StatusGone // 410
+	case apperr.KindTooManyRequests:
+		return http.StatusTooManyRequests // 429
 	default:
 		return http.StatusInternalServerError // 500
 	}

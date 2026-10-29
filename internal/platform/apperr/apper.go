@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"time"
 )
 
 // Kind classifies an error. The HTTP layer maps each kind to a status code.
@@ -34,6 +35,10 @@ const (
 
 	// KindGone: the resource existed but is no longer usable, e.g. an expired hold.
 	KindGone
+
+	// KindTooManyRequests: the caller hit a rate limit or lockout. The
+	// error's RetryAfter says when to try again.
+	KindTooManyRequests
 )
 
 func (k Kind) String() string {
@@ -52,6 +57,8 @@ func (k Kind) String() string {
 		return "conflict"
 	case KindGone:
 		return "gone"
+	case KindTooManyRequests:
+		return "too_many_requests"
 	default:
 		return fmt.Sprintf("kind(%d)", int(k))
 	}
@@ -65,6 +72,10 @@ type Error struct {
 	Message string
 
 	Fields map[string]string
+
+	// RetryAfter is set on KindTooManyRequests errors: how long the caller
+	// should wait. The HTTP layer sends it as the Retry-After header.
+	RetryAfter time.Duration
 
 	Cause error
 }
@@ -121,6 +132,14 @@ func Conflict(code, message string) *Error {
 
 func Gone(code, message string) *Error {
 	return New(KindGone, code, message)
+}
+
+// TooManyRequests creates a rate limit error that tells the caller to wait
+// retryAfter before trying again.
+func TooManyRequests(code, message string, retryAfter time.Duration) *Error {
+	e := New(KindTooManyRequests, code, message)
+	e.RetryAfter = retryAfter
+	return e
 }
 
 // As finds the first *Error in err's chain, even when it has been wrapped

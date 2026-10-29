@@ -165,11 +165,19 @@ func TestLogRequestsRouteAndRequestID(t *testing.T) {
 	// Through a real chi router with RequestID first, as in the server.
 	logs := captureLogs(t)
 	r := chi.NewRouter()
-	r.Use(RequestID, LogRequests())
+	r.Use(RequestID, RealIP(nil), LogRequests())
 	r.Get("/events/{event_id}", func(w http.ResponseWriter, r *http.Request) {})
 
 	req := httptest.NewRequest(http.MethodGet, "/events/42", nil)
 	req.Header.Set(RequestIDHeader, "req-99")
+	req.RemoteAddr = "203.0.113.7:51000"
+	r.ServeHTTP(httptest.NewRecorder(), req)
+
+	if line := onlyLine(t, logs); line["client_ip"] != "203.0.113.7" || line["remote_addr"] != "203.0.113.7:51000" {
+		t.Errorf("client_ip = %v, remote_addr = %v; want 203.0.113.7 and 203.0.113.7:51000",
+			line["client_ip"], line["remote_addr"])
+	}
+	logs.Reset()
 	r.ServeHTTP(httptest.NewRecorder(), req)
 
 	line := onlyLine(t, logs)

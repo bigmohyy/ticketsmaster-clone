@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // LogRequests returns middleware that writes one log line per request, after
@@ -14,7 +16,8 @@ import (
 //
 //	level=INFO msg=request method=GET path=/api/v1/events/42
 //	  route=/api/v1/events/{event_id} status=200 bytes=1532 duration_ms=12.4
-//	  remote_addr=127.0.0.1:52144 user_agent=curl/8.9.1 request_id=0192b5c4-…
+//	  client_ip=127.0.0.1 remote_addr=127.0.0.1:52144 user_agent=curl/8.9.1
+//	  request_id=0192b5c4-…
 //
 // The level follows the status: 5xx is ERROR, 4xx is WARN, anything else is
 // INFO. Requests to quietPaths (health checks, which platforms call every
@@ -24,7 +27,8 @@ import (
 // The query string is never logged: it can hold presale codes, search terms
 // or tokens.
 //
-// It must run after RequestID, so the line carries the request ID.
+// It must run after RequestID and RealIP, so the line carries the request ID
+// and the client IP.
 func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +45,7 @@ func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
 				slog.Int("status", rec.Status()),
 				slog.Int64("bytes", rec.bytes),
 				slog.Float64("duration_ms", milliseconds(time.Since(start))),
+				slog.String("client_ip", clientIPString(r)),
 				slog.String("remote_addr", r.RemoteAddr),
 				slog.String("user_agent", r.UserAgent()),
 			)
@@ -71,6 +76,16 @@ func requestLevel(status int, quiet bool) slog.Level {
 func routePattern(r *http.Request) string {
 	if rctx := chi.RouteContext(r.Context()); rctx != nil {
 		return rctx.RoutePattern()
+	}
+	return ""
+}
+
+// clientIPString returns the client IP found by RealIP, or "" if RealIP
+// didn't run. remote_addr is logged next to it: behind a proxy, that is the
+// proxy's address, which helps when debugging the proxy setup.
+func clientIPString(r *http.Request) string {
+	if ip, ok := reqctx.ClientIP(r.Context()); ok {
+		return ip.String()
 	}
 	return ""
 }

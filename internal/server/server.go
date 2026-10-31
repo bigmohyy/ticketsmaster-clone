@@ -26,6 +26,9 @@ type Deps struct {
 	TrustedProxies []netip.Prefix
 	// RateLimit holds the global and per-client limits.
 	RateLimit config.RateLimitConfig
+	// HSTS sends Strict-Transport-Security. True only in production, where
+	// the API is reached over HTTPS.
+	HSTS bool
 }
 
 func New(deps Deps) http.Handler {
@@ -46,7 +49,10 @@ func New(deps Deps) http.Handler {
 	r.Use(httpx.LogRequests(healthPaths...))
 	// Inside logging, so a panic becomes a 500 that logging records.
 	r.Use(httpx.Recover)
-	// Security headers (#5) and CORS (#6) go here.
+	// Set before anything can answer, so every response carries them,
+	// 429s and Recover's 500s included.
+	r.Use(httpx.SecurityHeaders(deps.HSTS))
+	// CORS (#6) goes here.
 	// Whole-server protection first, then each client's own limit.
 	r.Use(httpx.GlobalLimit(deps.Limiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
 	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID

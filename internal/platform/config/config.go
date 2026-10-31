@@ -40,7 +40,7 @@ type RateLimitConfig struct {
 	MaxKeys           int            // max buckets kept in memory      (RATE_LIMIT_MAX_KEYS)
 }
 
-// Addr returns the address for the HTTP server to listen on, e.g. ":8080".
+// Addr returns the address for the HTTP server to listen on, e.g. ":8081".
 func (c Config) Addr() string {
 	return fmt.Sprintf(":%d", c.Port)
 }

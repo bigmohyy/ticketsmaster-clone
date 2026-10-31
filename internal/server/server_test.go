@@ -136,6 +136,54 @@ func TestEveryResponseHasRequestID(t *testing.T) {
 	}
 }
 
+func TestEveryResponseHasSecurityHeaders(t *testing.T) {
+	// The middleware wraps all routes, including the 404 and 405 fallbacks.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/does-not-exist"},
+		{http.MethodPost, "/healthz"},
+	} {
+		rec := do(t, fakePinger{}, tc.method, tc.path)
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s %s: X-Content-Type-Options = %q, want nosniff", tc.method, tc.path, got)
+		}
+		if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+			t.Errorf("%s %s: HSTS sent with Deps.HSTS off: %q", tc.method, tc.path, got)
+		}
+	}
+}
+
+func TestHSTSFollowsDeps(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.HSTS = true
+
+	rec := httptest.NewRecorder()
+	New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	if rec.Header().Get("Strict-Transport-Security") == "" {
+		t.Error("Deps.HSTS is true but no Strict-Transport-Security header was sent")
+	}
+}
+
+func TestRateLimitedResponseHasSecurityHeaders(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 1, Per: time.Hour}
+	h := New(deps)
+
+	var rec *httptest.ResponseRecorder
+	for range 2 {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/does-not-exist", nil))
+	}
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("2nd request: status %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("429: X-Content-Type-Options = %q, want nosniff", got)
+	}
+}
+
 func TestErrorBodyRequestIDMatchesHeader(t *testing.T) {
 	rec := do(t, fakePinger{}, http.MethodGet, "/does-not-exist")
 

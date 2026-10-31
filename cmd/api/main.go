@@ -86,6 +86,8 @@ func run() error {
 			Limiter:        limiter,
 			TrustedProxies: cfg.TrustedProxies,
 			RateLimit:      cfg.RateLimit,
+			// Only production is served over HTTPS (see SecurityHeaders).
+			HSTS: cfg.Env == "production",
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or

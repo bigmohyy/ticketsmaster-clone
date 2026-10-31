@@ -16,6 +16,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
+		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -31,11 +32,11 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Env != "development" {
 		t.Errorf("Env = %q, want development", cfg.Env)
 	}
-	if cfg.Port != 8080 {
-		t.Errorf("Port = %d, want 8080", cfg.Port)
+	if cfg.Port != 8081 {
+		t.Errorf("Port = %d, want 8081", cfg.Port)
 	}
-	if cfg.Addr() != ":8080" {
-		t.Errorf("Addr = %q, want :8080", cfg.Addr())
+	if cfg.Addr() != ":8081" {
+		t.Errorf("Addr = %q, want :8081", cfg.Addr())
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want DEBUG in development", cfg.LogLevel)
@@ -177,6 +178,93 @@ func TestLoadRejectsBadNetworkSettings(t *testing.T) {
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should mention %q, got:\n%v", want, err)
+		}
+	}
+}
+
+func TestLoadCORSDefaults(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.CORS.AllowedOrigins) != 0 {
+		t.Errorf("AllowedOrigins = %v, want none by default", cfg.CORS.AllowedOrigins)
+	}
+	if cfg.CORS.MaxAge != 10*time.Minute {
+		t.Errorf("MaxAge = %s, want 10m", cfg.CORS.MaxAge)
+	}
+}
+
+func TestLoadCORSOriginsAreNormalised(t *testing.T) {
+	setEnv(t, map[string]string{
+		"DATABASE_URL": validURL,
+		"CORS_ALLOWED_ORIGINS": " https://Tickets.Example.com:443 , http://localhost:3000,," +
+			"http://example.org:80, http://[::1]:5173",
+		"CORS_MAX_AGE": "90s",
+	})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{
+		"https://tickets.example.com", // lowercase, default port dropped
+		"http://localhost:3000",
+		"http://example.org",
+		"http://[::1]:5173",
+	}
+	if strings.Join(cfg.CORS.AllowedOrigins, " ") != strings.Join(want, " ") {
+		t.Errorf("AllowedOrigins = %v, want %v", cfg.CORS.AllowedOrigins, want)
+	}
+	if cfg.CORS.MaxAge != 90*time.Second {
+		t.Errorf("MaxAge = %s, want 90s", cfg.CORS.MaxAge)
+	}
+}
+
+func TestLoadRejectsBadCORSOrigins(t *testing.T) {
+	for _, origin := range []string{
+		"*",
+		"https://*.example.com",
+		"example.com",               // no scheme
+		"localhost:3000",            // no scheme
+		"ftp://example.com",         // not http(s)
+		"https://example.com/",      // trailing slash is a path
+		"https://example.com/app",   // path
+		"https://example.com?x=1",   // query
+		"https://user@example.com",  // credentials
+		"https://example.com#frag",  // fragment
+		"https://",                  // no host
+		"http://localhost:notaport", // bad port
+	} {
+		t.Run(origin, func(t *testing.T) {
+			setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_ALLOWED_ORIGINS": origin})
+
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), "CORS_ALLOWED_ORIGINS") {
+				t.Errorf("err = %v, want a CORS_ALLOWED_ORIGINS error", err)
+			}
+		})
+	}
+}
+
+func TestLoadCORSMaxAge(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"0s": 0, "2h": 2 * time.Hour, "24h": 24 * time.Hour} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_MAX_AGE": raw})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("CORS_MAX_AGE=%s: %v", raw, err)
+		}
+		if cfg.CORS.MaxAge != want {
+			t.Errorf("CORS_MAX_AGE=%s: MaxAge = %s, want %s", raw, cfg.CORS.MaxAge, want)
+		}
+	}
+
+	for _, raw := range []string{"-1s", "1.5s", "25h", "10", "ten minutes"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_MAX_AGE": raw})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CORS_MAX_AGE") {
+			t.Errorf("CORS_MAX_AGE=%s: err = %v, want a CORS_MAX_AGE error", raw, err)
 		}
 	}
 }

@@ -88,6 +88,7 @@ func run() error {
 			RateLimit:      cfg.RateLimit,
 			// Only production is served over HTTPS (see SecurityHeaders).
 			HSTS: cfg.Env == "production",
+			CORS: cfg.CORS,
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or
@@ -115,6 +116,9 @@ func run() error {
 			"rate_limit_global", cfg.RateLimit.Global.String(),
 			"rate_limit_concurrency", cfg.RateLimit.GlobalConcurrency,
 			"rate_limit_anonymous", cfg.RateLimit.Anonymous.String(),
+			// Empty: no browser frontend on another origin can call the API.
+			"cors_allowed_origins", cfg.CORS.AllowedOrigins,
+			"cors_max_age", cfg.CORS.MaxAge.String(),
 		)
 		// ErrServerClosed means Shutdown was called, which is not a failure.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

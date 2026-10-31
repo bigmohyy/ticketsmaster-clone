@@ -184,6 +184,42 @@ func TestRateLimitedResponseHasSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestPreflightIsAnsweredAndRateLimited(t *testing.T) {
+	const frontend = "http://localhost:3000"
+	deps := testDeps(fakePinger{})
+	deps.CORS = config.CORSConfig{AllowedOrigins: []string{frontend}, MaxAge: 10 * time.Minute}
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 1, Per: time.Hour}
+	h := New(deps)
+
+	preflight := func() *httptest.ResponseRecorder {
+		// Not a health path, so it is rate limited.
+		req := httptest.NewRequest(http.MethodOptions, "/api/v1/holds", nil)
+		req.Header.Set("Origin", frontend)
+		req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	first := preflight()
+	if first.Code != http.StatusNoContent {
+		t.Fatalf("1st preflight: status %d, want 204", first.Code)
+	}
+	if got := first.Header().Get("Access-Control-Allow-Origin"); got != frontend {
+		t.Errorf("1st preflight: Access-Control-Allow-Origin = %q, want %q", got, frontend)
+	}
+
+	// The limit is 1 per hour, so the second preflight is refused. Its 429
+	// must still carry CORS headers, or the browser hides it from the page.
+	second := preflight()
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("2nd preflight: status %d, want 429 (preflights are rate limited)", second.Code)
+	}
+	if got := second.Header().Get("Access-Control-Allow-Origin"); got != frontend {
+		t.Errorf("429: Access-Control-Allow-Origin = %q, want %q", got, frontend)
+	}
+}
+
 func TestErrorBodyRequestIDMatchesHeader(t *testing.T) {
 	rec := do(t, fakePinger{}, http.MethodGet, "/does-not-exist")
 

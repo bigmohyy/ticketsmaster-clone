@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -29,7 +32,25 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 
 	RateLimit RateLimitConfig
+
+	CORS CORSConfig
 }
+
+// CORSConfig controls which browser frontends on other origins may call the
+// API. It has no effect on non-browser clients (curl, Postman, servers).
+type CORSConfig struct {
+	// AllowedOrigins are the frontends allowed, in the exact form browsers
+	// send in the Origin header, e.g. "https://tickets.example.com".
+	// Empty means none. (CORS_ALLOWED_ORIGINS)
+	AllowedOrigins []string
+	// MaxAge is how long a browser may reuse a preflight answer before
+	// asking again. 0 means it asks every time. (CORS_MAX_AGE)
+	MaxAge time.Duration
+}
+
+// maxCORSMaxAge is the longest CORS_MAX_AGE accepted. Browsers cap it
+// themselves (Chrome at 2 hours, Firefox at 24), so longer is pointless.
+const maxCORSMaxAge = 24 * time.Hour
 
 // RateLimitConfig holds the rate limit numbers. Each rule is written in env
 // as "LIMIT/PERIOD", e.g. "600/1m".
@@ -63,8 +84,9 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("ENV must be development, production or test, got %q", cfg.Env))
 	}
 
-	// PORT: optional, defaults to 8080, must be a valid port number.
-	rawPort := getEnv("PORT", "8080")
+	// PORT: optional, must be a valid port number. Defaults to 8081, not the
+	// usual 8080, because 8080 is already taken on the development machine.
+	rawPort := getEnv("PORT", "8081")
 	port, err := strconv.Atoi(rawPort)
 	if err != nil || port < 1 || port > 65535 {
 		errs = append(errs, fmt.Errorf("PORT must be a number between 1 and 65535, got %q", rawPort))
@@ -97,6 +119,17 @@ func Load() (Config, error) {
 	cfg.RateLimit.Anonymous = getRule(&errs, "RATE_LIMIT_ANONYMOUS", "client_anonymous", "600/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
+
+	// CORS_ALLOWED_ORIGINS: optional, comma-separated. Empty means no
+	// browser page on another origin may read the API's responses.
+	origins, err := parseOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.CORS.AllowedOrigins = origins
+
+	// CORS_MAX_AGE: optional, a duration like "10m".
+	cfg.CORS.MaxAge = getCORSMaxAge(&errs, getEnv("CORS_MAX_AGE", "10m"))
 
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
@@ -147,6 +180,64 @@ func parseProxies(raw string) ([]netip.Prefix, error) {
 		return nil, fmt.Errorf("TRUSTED_PROXIES must be IPs or CIDR ranges like 10.0.0.0/8, got %q", part)
 	}
 	return out, nil
+}
+
+// parseOrigins reads a comma-separated list of origins, like
+// "https://tickets.example.com, http://localhost:3000".
+func parseOrigins(raw string) ([]string, error) {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		origin, ok := normalizeOrigin(part)
+		if !ok {
+			return nil, fmt.Errorf("CORS_ALLOWED_ORIGINS must be origins like https://example.com or http://localhost:3000, with no path and no *, got %q", part)
+		}
+		out = append(out, origin)
+	}
+	return out, nil
+}
+
+// normalizeOrigin checks that s is a plain origin (scheme, host and optional
+// port, nothing else) and rewrites it in the exact form browsers send in the
+// Origin header: lowercase, and without the default port (443 for https, 80
+// for http). Origins are then compared as plain strings, so
+// "https://Example.com:443" in the config still matches what browsers send.
+//
+// "*" is rejected: allowing every origin must never happen by a typo in env.
+func normalizeOrigin(s string) (string, bool) {
+	if strings.Contains(s, "*") {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port) // adds [ ] around IPv6 addresses
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]" // IPv6 without a port
+	}
+	return u.Scheme + "://" + host, true
+}
+
+// getCORSMaxAge parses CORS_MAX_AGE: whole seconds (the header can't carry
+// less) between 0 and maxCORSMaxAge.
+func getCORSMaxAge(errs *[]error, raw string) time.Duration {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 || d > maxCORSMaxAge || d%time.Second != 0 {
+		*errs = append(*errs, fmt.Errorf("CORS_MAX_AGE must be whole seconds from 0s up to 24h, like 10m or 90s, got %q", raw))
+	}
+	return d
 }
 
 // getRule reads a rate limit rule, or uses fallback if the variable is unset.

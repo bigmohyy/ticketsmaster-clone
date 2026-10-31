@@ -29,6 +29,8 @@ type Deps struct {
 	// HSTS sends Strict-Transport-Security. True only in production, where
 	// the API is reached over HTTPS.
 	HSTS bool
+	// CORS lists the browser frontends allowed to call the API (empty: none).
+	CORS config.CORSConfig
 }
 
 func New(deps Deps) http.Handler {
@@ -52,12 +54,18 @@ func New(deps Deps) http.Handler {
 	// Set before anything can answer, so every response carries them,
 	// 429s and Recover's 500s included.
 	r.Use(httpx.SecurityHeaders(deps.HSTS))
-	// CORS (#6) goes here.
+	// Before the rate limiters, so a 429 carries CORS headers and the
+	// browser lets the frontend read it. Preflights pass through it and the
+	// limiters, and are answered by EndPreflight below.
+	r.Use(httpx.CORS(deps.CORS.AllowedOrigins, deps.CORS.MaxAge))
 	// Whole-server protection first, then each client's own limit.
 	r.Use(httpx.GlobalLimit(deps.Limiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
 	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID
 	// with their own RATE_LIMIT_USER rule; anonymous requests stay by IP.
 	r.Use(httpx.RateLimit(deps.Limiter, rl.Anonymous, httpx.ByIP, healthPaths...))
+	// Last: preflights have now been rate limited, so answer them (204)
+	// before routing, which has no OPTIONS routes.
+	r.Use(httpx.EndPreflight)
 
 	registerRoutes(r, deps)
 

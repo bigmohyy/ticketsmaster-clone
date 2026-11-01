@@ -5,6 +5,7 @@ package httpx
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,12 @@ import (
 
 // MaxBodyBytes is the largest request body DecodeJSON accepts (1 MB).
 const MaxBodyBytes = 1 << 20
+
+// StatusClientClosedRequest is the status recorded when the client went
+// away before the response was ready. It is not an official HTTP status;
+// 499 is nginx's convention, and log tools recognise it. The client never
+// sees it, because it has already disconnected.
+const StatusClientClosedRequest = 499
 
 // ErrorBody is the shape of every error response:
 //
@@ -69,9 +76,35 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 // If one carries a Cause, the cause is logged as a warning: the client made
 // a mistake, but the underlying error may still be worth seeing.
 //
+// Context errors anywhere in the chain are not bugs, so they are handled
+// first:
+//   - context.DeadlineExceeded: the request ran out of time (see Timeout).
+//     503 with code "timeout", logged as a warning.
+//   - context.Canceled: the client went away. Nobody will read the answer;
+//     it is sent with status 499 so the request log shows what happened.
+//
 // Anything else is unexpected: it is logged in full as an error, and the
 // client only gets a generic message, so internal details never leak.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		slog.WarnContext(r.Context(), "request timed out",
+			"error", err, "method", r.Method, "path", r.URL.Path)
+		writeErrorDetail(w, r, http.StatusServiceUnavailable, ErrorDetail{
+			Code:    "timeout",
+			Message: "The request took too long. Please try again.",
+		})
+		return
+	case errors.Is(err, context.Canceled):
+		slog.InfoContext(r.Context(), "client went away",
+			"method", r.Method, "path", r.URL.Path)
+		writeErrorDetail(w, r, StatusClientClosedRequest, ErrorDetail{
+			Code:    "client_closed_request",
+			Message: "The client closed the request.",
+		})
+		return
+	}
+
 	e, ok := apperr.As(err)
 	if !ok || e.Kind == apperr.KindInternal {
 		slog.ErrorContext(r.Context(), "internal error",

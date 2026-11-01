@@ -34,7 +34,17 @@ type Config struct {
 	RateLimit RateLimitConfig
 
 	CORS CORSConfig
+
+	// RequestTimeout is how long one request may take before its context is
+	// cancelled, stopping its database work. Always less than WriteTimeout,
+	// so the timeout response can still be sent. (REQUEST_TIMEOUT)
+	RequestTimeout time.Duration
 }
+
+// WriteTimeout is the HTTP server's limit for writing a response. main sets
+// it on the server; it lives here so REQUEST_TIMEOUT can be checked against
+// it and the two can't drift apart.
+const WriteTimeout = 15 * time.Second
 
 // CORSConfig controls which browser frontends on other origins may call the
 // API. It has no effect on non-browser clients (curl, Postman, servers).
@@ -130,6 +140,9 @@ func Load() (Config, error) {
 
 	// CORS_MAX_AGE: optional, a duration like "10m".
 	cfg.CORS.MaxAge = getCORSMaxAge(&errs, getEnv("CORS_MAX_AGE", "10m"))
+
+	// REQUEST_TIMEOUT: optional, a duration like "10s".
+	cfg.RequestTimeout = getRequestTimeout(&errs, getEnv("REQUEST_TIMEOUT", "10s"))
 
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
@@ -236,6 +249,18 @@ func getCORSMaxAge(errs *[]error, raw string) time.Duration {
 	d, err := time.ParseDuration(raw)
 	if err != nil || d < 0 || d > maxCORSMaxAge || d%time.Second != 0 {
 		*errs = append(*errs, fmt.Errorf("CORS_MAX_AGE must be whole seconds from 0s up to 24h, like 10m or 90s, got %q", raw))
+	}
+	return d
+}
+
+// getRequestTimeout parses REQUEST_TIMEOUT: more than 0 and less than
+// WriteTimeout. If it were longer, the server would stop writing before the
+// request gave up, and the client would get a dropped connection instead of
+// the timeout response.
+func getRequestTimeout(errs *[]error, raw string) time.Duration {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d >= WriteTimeout {
+		*errs = append(*errs, fmt.Errorf("REQUEST_TIMEOUT must be more than 0 and less than %s (the server's write timeout), like 10s, got %q", WriteTimeout, raw))
 	}
 	return d
 }

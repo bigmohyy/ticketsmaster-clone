@@ -28,6 +28,7 @@ func testDeps(db Pinger) Deps {
 			GlobalConcurrency: 100,
 			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
 		},
+		RequestTimeout: 10 * time.Second,
 	}
 }
 
@@ -217,6 +218,34 @@ func TestPreflightIsAnsweredAndRateLimited(t *testing.T) {
 	}
 	if got := second.Header().Get("Access-Control-Allow-Origin"); got != frontend {
 		t.Errorf("429: Access-Control-Allow-Origin = %q, want %q", got, frontend)
+	}
+}
+
+// slowPinger blocks until its context ends, like a database query that
+// never answers, and returns the context's error, as pgx does.
+type slowPinger struct{}
+
+func (slowPinger) Ping(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRequestTimeoutStopsSlowWork(t *testing.T) {
+	deps := testDeps(slowPinger{})
+	// Shorter than /readyz's own 2s limit, so the request timeout fires first.
+	deps.RequestTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("request took %s, want it stopped at about 50ms", elapsed)
+	}
+	// /readyz handles its own errors and answers 503 "unavailable"; what
+	// matters here is that the slow work was cut short by the deadline.
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", rec.Code)
 	}
 }
 

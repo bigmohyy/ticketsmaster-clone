@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/netip"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -31,11 +32,17 @@ type Deps struct {
 	HSTS bool
 	// CORS lists the browser frontends allowed to call the API (empty: none).
 	CORS config.CORSConfig
+	// RequestTimeout is each request's deadline. Required.
+	RequestTimeout time.Duration
 }
 
 func New(deps Deps) http.Handler {
 	if deps.Limiter == nil {
 		panic("server.New: Deps.Limiter is required") // a wiring bug in main
+	}
+	if deps.RequestTimeout <= 0 {
+		// A zero deadline would cancel every request at once.
+		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()
@@ -66,6 +73,9 @@ func New(deps Deps) http.Handler {
 	// Last: preflights have now been rate limited, so answer them (204)
 	// before routing, which has no OPTIONS routes.
 	r.Use(httpx.EndPreflight)
+	// Last, so the clock covers the real work, and the timeout response
+	// still passes back through logging, CORS and the security headers.
+	r.Use(httpx.Timeout(deps.RequestTimeout))
 
 	registerRoutes(r, deps)
 

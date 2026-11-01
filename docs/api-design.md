@@ -20,6 +20,7 @@
   - Wrong state for the action (e.g. accepting a cancelled transfer) → `409`
   - Expired hold → `410`
   - Rate limit or lockout → `429` with `Retry-After`
+  - Request took longer than `REQUEST_TIMEOUT` (default 10s) → `503`, code `timeout`; safe to retry
 
 ## Rate limits
 

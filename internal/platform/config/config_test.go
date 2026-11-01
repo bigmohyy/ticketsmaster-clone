@@ -16,7 +16,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
-		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE",
+		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -265,6 +265,27 @@ func TestLoadCORSMaxAge(t *testing.T) {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_MAX_AGE": raw})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CORS_MAX_AGE") {
 			t.Errorf("CORS_MAX_AGE=%s: err = %v, want a CORS_MAX_AGE error", raw, err)
+		}
+	}
+}
+
+func TestLoadRequestTimeout(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 10 * time.Second, "500ms": 500 * time.Millisecond, "14s": 14 * time.Second} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("REQUEST_TIMEOUT=%q: %v", raw, err)
+		}
+		if cfg.RequestTimeout != want {
+			t.Errorf("REQUEST_TIMEOUT=%q: RequestTimeout = %s, want %s", raw, cfg.RequestTimeout, want)
+		}
+	}
+
+	// 15s and more would reach the server's WriteTimeout.
+	for _, raw := range []string{"0s", "-1s", "15s", "1m", "10", "soon"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
+			t.Errorf("REQUEST_TIMEOUT=%s: err = %v, want a REQUEST_TIMEOUT error", raw, err)
 		}
 	}
 }

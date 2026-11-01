@@ -1,0 +1,33 @@
+# sqlc turns the SQL in db/queries into type-safe Go code in internal/db.
+# It reads the schema from the goose migrations (only their Up parts).
+#
+# Regenerate after changing a query or adding a migration (Windows, via Docker):
+#   docker run --rm -v "${PWD}:/src" -w /src sqlc/sqlc:1.29.0 generate
+#
+# The generated files are committed and never edited by hand.
+version: "2"
+sql:
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries
+    gen:
+      go:
+        package: db
+        out: internal/db
+        # Generate code for pgx v5, the driver the pool already uses.
+        sql_package: pgx/v5
+        # Columns that can be NULL become pointers (*int64, *string), where
+        # nil means NULL, instead of pgx's wrapper types (pgtype.Int8 with a
+        # Valid flag). Pointers are the usual Go way to say "maybe no value".
+        emit_pointers_for_null_types: true
+        overrides:
+          # Timestamps as Go's own time.Time instead of pgtype.Timestamptz.
+          - db_type: timestamptz
+            go_type: time.Time
+          - db_type: timestamptz
+            nullable: true
+            go_type:
+              type: time.Time
+              pointer: true
+          # numeric (prices) keeps pgx's default for now. How to represent
+          # money in Go is decided when the first query reads a price.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
@@ -90,6 +91,9 @@ func run() error {
 			HSTS: cfg.Env == "production",
 			CORS:           cfg.CORS,
 			RequestTimeout: cfg.RequestTimeout,
+			// Each feature is built from the inside out:
+			// repository (database) → service (rules) → handler (HTTP).
+			Catalog: catalog.NewHandler(catalog.NewService(catalog.NewRepository(pool), time.Now)),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or

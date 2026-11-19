@@ -1,0 +1,30 @@
+$kind: http-request
+description: "Seed event 3: New York Giants vs. New York Jets. Three releases, all on sale."
+url: "{{base_url}}/api/v1/events/3"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json();
+      pm.test('200', () => pm.response.to.have.status(200));
+      pm.test('sports categories and layout', () => {
+          pm.expect(e.subcategory.name).to.eql('NFL');
+          pm.expect(e.layout_id).to.eql(2);
+          pm.expect(e.ticket_limit).to.eql(8);
+      });
+      pm.test('one match with both teams, no performers', () => {
+          pm.expect(e.matches).to.have.lengthOf(1);
+          pm.expect(e.matches[0].team1.name).to.eql('New York Giants');
+          pm.expect(e.matches[0].team2.name).to.eql('New York Jets');
+          pm.expect(e.performers).to.eql([]);
+      });
+      pm.test('on sale, no presale', () => {
+          pm.expect(e.sale_status).to.eql('on_sale');
+          pm.expect(e.presale_at).to.eql(null);
+      });
+      pm.test('price range in cents', () => {
+          pm.expect(e.min_price).to.eql(9500);
+          pm.expect(e.max_price).to.eql(65000);
+      });
+    language: text/javascript
+order: 2000

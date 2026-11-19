@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
@@ -29,6 +31,33 @@ func testDeps(db Pinger) Deps {
 			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
+		Catalog:        catalog.NewHandler(catalog.NewService(noEvents{}, time.Now)),
+	}
+}
+
+// noEvents is an EventReader with no events at all.
+type noEvents struct{}
+
+func (noEvents) EventData(context.Context, int64) (catalog.EventData, error) {
+	return catalog.EventData{}, apperr.NotFound("event_not_found", "This event doesn't exist")
+}
+
+func TestAPIRoutesAreMounted(t *testing.T) {
+	tests := []struct {
+		path       string
+		wantStatus int
+		wantCode   string
+	}{
+		{"/api/v1/events/42", http.StatusNotFound, "event_not_found"},     // reached the catalog handler
+		{"/api/v1/events/abc", http.StatusBadRequest, "invalid_event_id"}, // handler validated the ID
+		{"/api/v1/nope", http.StatusNotFound, "route_not_found"},          // JSON 404 inside /api/v1 too
+	}
+	for _, tt := range tests {
+		rec := do(t, fakePinger{}, http.MethodGet, tt.path)
+		if rec.Code != tt.wantStatus {
+			t.Errorf("%s: status = %d, want %d", tt.path, rec.Code, tt.wantStatus)
+		}
+		assertErrorCode(t, rec, tt.wantCode)
 	}
 }
 

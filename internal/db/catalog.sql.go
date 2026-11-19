@@ -10,39 +10,271 @@ import (
 	"time"
 )
 
-const getEvent = `-- name: GetEvent :one
+const getEventPage = `-- name: GetEventPage :one
 SELECT
-  event_id,
-  event_name,
-  event_status,
-  starts_at,
-  ends_at
+  e.event_id,
+  e.event_name,
+  e.event_status,
+  e.ticket_limit,
+  e.starts_at,
+  e.ends_at,
+  e.layout_id,
+  v.venue_id,
+  v.venue_name,
+  c.city_name,
+  c.country,
+  sc.subcategory_id,
+  sc.subcategory_name,
+  cat.category_id,
+  cat.category_name
 FROM
-  events
+  events e
+  JOIN venues v ON v.venue_id = e.venue_id
+  JOIN cities c ON c.city_id = v.city_id
+  JOIN subcategories sc ON sc.subcategory_id = e.subcategory_id
+  JOIN categories cat ON cat.category_id = sc.category_id
 WHERE
-  event_id = $1
+  e.event_id = $1
 `
 
-type GetEventRow struct {
-	EventID     int64
-	EventName   string
-	EventStatus string
-	StartsAt    time.Time
-	EndsAt      time.Time
+type GetEventPageRow struct {
+	EventID         int64
+	EventName       string
+	EventStatus     string
+	TicketLimit     int32
+	StartsAt        time.Time
+	EndsAt          time.Time
+	LayoutID        int64
+	VenueID         int64
+	VenueName       string
+	CityName        string
+	Country         string
+	SubcategoryID   int64
+	SubcategoryName string
+	CategoryID      int64
+	CategoryName    string
 }
 
-// GetEvent returns one event by ID, whatever its status. Columns are listed
-// one by one rather than SELECT *, so adding a column to the table never
-// silently changes what this query returns.
-func (q *Queries) GetEvent(ctx context.Context, eventID int64) (GetEventRow, error) {
-	row := q.db.QueryRow(ctx, getEvent, eventID)
-	var i GetEventRow
+// GetEventPage returns one event with its venue, city, category and
+// subcategory. Drafts are returned too: whether a caller may see a draft
+// is a business rule, decided by the service.
+func (q *Queries) GetEventPage(ctx context.Context, eventID int64) (GetEventPageRow, error) {
+	row := q.db.QueryRow(ctx, getEventPage, eventID)
+	var i GetEventPageRow
 	err := row.Scan(
 		&i.EventID,
 		&i.EventName,
 		&i.EventStatus,
+		&i.TicketLimit,
 		&i.StartsAt,
 		&i.EndsAt,
+		&i.LayoutID,
+		&i.VenueID,
+		&i.VenueName,
+		&i.CityName,
+		&i.Country,
+		&i.SubcategoryID,
+		&i.SubcategoryName,
+		&i.CategoryID,
+		&i.CategoryName,
 	)
 	return i, err
+}
+
+const listEventMatches = `-- name: ListEventMatches :many
+SELECT
+  m.match_id,
+  m.starts_at,
+  m.ends_at,
+  t1.team_id AS team1_id,
+  t1.team_name AS team1_name,
+  t2.team_id AS team2_id,
+  t2.team_name AS team2_name
+FROM
+  event_matches m
+  JOIN teams t1 ON t1.team_id = m.team1_id
+  JOIN teams t2 ON t2.team_id = m.team2_id
+WHERE
+  m.event_id = $1
+ORDER BY
+  m.starts_at,
+  m.match_id
+`
+
+type ListEventMatchesRow struct {
+	MatchID   int64
+	StartsAt  time.Time
+	EndsAt    time.Time
+	Team1ID   int64
+	Team1Name string
+	Team2ID   int64
+	Team2Name string
+}
+
+// ListEventMatches returns the event's matches (sports) with both teams.
+func (q *Queries) ListEventMatches(ctx context.Context, eventID int64) ([]ListEventMatchesRow, error) {
+	rows, err := q.db.Query(ctx, listEventMatches, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventMatchesRow
+	for rows.Next() {
+		var i ListEventMatchesRow
+		if err := rows.Scan(
+			&i.MatchID,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Team1ID,
+			&i.Team1Name,
+			&i.Team2ID,
+			&i.Team2Name,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEventPerformers = `-- name: ListEventPerformers :many
+SELECT
+  a.artist_id,
+  a.artist_name
+FROM
+  event_artists ea
+  JOIN artists a ON a.artist_id = ea.artist_id
+WHERE
+  ea.event_id = $1
+ORDER BY
+  a.artist_name,
+  a.artist_id
+`
+
+type ListEventPerformersRow struct {
+	ArtistID   int64
+	ArtistName string
+}
+
+// ListEventPerformers returns the event's artists. The schema has no billing
+// order (headliner first), so they are sorted by name.
+func (q *Queries) ListEventPerformers(ctx context.Context, eventID int64) ([]ListEventPerformersRow, error) {
+	rows, err := q.db.Query(ctx, listEventPerformers, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventPerformersRow
+	for rows.Next() {
+		var i ListEventPerformersRow
+		if err := rows.Scan(&i.ArtistID, &i.ArtistName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEventReleaseStock = `-- name: ListEventReleaseStock :many
+SELECT
+  r.release_id,
+  (r.price * 100)::bigint AS price_cents,
+  count(t.ticket_id) FILTER (
+    WHERE
+      t.ticket_status = 'available'
+  ) AS available_tickets
+FROM
+  releases r
+  LEFT JOIN tickets t ON t.release_id = r.release_id
+WHERE
+  r.event_id = $1
+GROUP BY
+  r.release_id
+ORDER BY
+  r.release_id
+`
+
+type ListEventReleaseStockRow struct {
+	ReleaseID        int64
+	PriceCents       int64
+	AvailableTickets int64
+}
+
+// ListEventReleaseStock returns each of the event's releases with its price
+// in cents and how many of its tickets are still 'available'. The LEFT JOIN
+// keeps releases with no tickets at all (they count 0).
+func (q *Queries) ListEventReleaseStock(ctx context.Context, eventID int64) ([]ListEventReleaseStockRow, error) {
+	rows, err := q.db.Query(ctx, listEventReleaseStock, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventReleaseStockRow
+	for rows.Next() {
+		var i ListEventReleaseStockRow
+		if err := rows.Scan(&i.ReleaseID, &i.PriceCents, &i.AvailableTickets); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEventSaleWindows = `-- name: ListEventSaleWindows :many
+SELECT
+  w.release_id,
+  w.starts_at,
+  w.ends_at,
+  (w.presale_code IS NOT NULL)::boolean AS is_presale
+FROM
+  release_windows w
+  JOIN releases r ON r.release_id = w.release_id
+WHERE
+  r.event_id = $1
+ORDER BY
+  w.starts_at,
+  w.window_id
+`
+
+type ListEventSaleWindowsRow struct {
+	ReleaseID int64
+	StartsAt  time.Time
+	EndsAt    time.Time
+	IsPresale bool
+}
+
+// ListEventSaleWindows returns the sale windows of every release of the
+// event. The presale code itself is never read: only whether one is needed.
+func (q *Queries) ListEventSaleWindows(ctx context.Context, eventID int64) ([]ListEventSaleWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listEventSaleWindows, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventSaleWindowsRow
+	for rows.Next() {
+		var i ListEventSaleWindowsRow
+		if err := rows.Scan(
+			&i.ReleaseID,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.IsPresale,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

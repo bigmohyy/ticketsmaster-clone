@@ -10,12 +10,9 @@ func registerRoutes(r chi.Router, deps Deps) {
 	r.Get("/healthz", handleHealthz())
 	r.Get("/readyz", handleReadyz(deps.DB))
 
-	// The versioned API goes here, as features are built:
-	//
-	//	r.Route("/api/v1", func(r chi.Router) {
-	//		r.Get("/events/{event_id}", ...)
-	//	})
-	//
-	// It is left commented out for now because chi panics when a request
-	// reaches a route group that has no routes in it yet.
+	// The versioned API. Paths follow docs/api-design.md.
+	r.Route("/api/v1", func(r chi.Router) {
+		// Catalog: public reads, no login.
+		r.Get("/events/{event_id}", deps.Catalog.GetEvent)
+	})
 }

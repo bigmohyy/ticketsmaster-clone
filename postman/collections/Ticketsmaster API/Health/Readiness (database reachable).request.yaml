@@ -1,0 +1,12 @@
+$kind: http-request
+url: "{{base_url}}/readyz"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 and status ok', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().status).to.eql('ok');
+      });
+    language: text/javascript
+order: 1000

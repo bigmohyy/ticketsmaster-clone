@@ -1,0 +1,37 @@
+$kind: collection
+description: |-
+  Requests and checks for the Ticketsmaster API, against a local server.
+
+  Before running:
+  1. Start Postgres: `docker compose up -d`
+  2. Reset the data (the checks expect the seed data exactly):
+     `Get-Content db\seed\dev.sql -Raw | docker exec -i ticketsmaster-db-1 psql -U mohy -d ticketing -v ON_ERROR_STOP=1`
+  3. Start the API: `go run ./cmd/api` (port 8081)
+  4. Choose the **Local** environment (`base_url`).
+
+  Run everything from a terminal:
+  `postman collection run "postman/collections/Ticketsmaster API" -e postman/environments/Local.environment.yaml`
+
+  Prices are integers in cents (12950 = $129.50) with a separate `currency`.
+scripts:
+  - type: http:afterResponse
+    code: |-
+      // Runs after EVERY request in the collection: rules every response follows.
+      pm.test('[all] has an X-Request-ID header', () => {
+          pm.response.to.have.header('X-Request-ID');
+      });
+      pm.test('[all] is JSON', () => {
+          pm.expect(pm.response.headers.get('Content-Type')).to.include('application/json');
+      });
+      pm.test('[all] carries the security headers', () => {
+          pm.expect(pm.response.headers.get('X-Content-Type-Options')).to.eql('nosniff');
+      });
+      if (pm.response.code >= 400) {
+          pm.test('[all] error body has code, message and the request ID', () => {
+              const err = pm.response.json().error;
+              pm.expect(err.code).to.be.a('string');
+              pm.expect(err.message).to.be.a('string');
+              pm.expect(err.request_id).to.eql(pm.response.headers.get('X-Request-ID'));
+          });
+      }
+    language: text/javascript

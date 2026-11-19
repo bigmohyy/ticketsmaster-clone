@@ -9,7 +9,8 @@
 - **Query parameters:** `snake_case`. Parameters that take an ID end in `_id`. Free-text search is `q`.
 - **Pagination:** lists that can grow take `limit` (default 20, max 100) and `cursor`; responses include `next_cursor`. Small fixed lists are not paginated.
 - **Sorting:** `sort=field` ascending, `sort=-field` descending, commas for multiple fields. Only allowlisted values.
-- **Dates:** ISO 8601.
+- **Dates:** ISO 8601, always in UTC (`2027-01-30T00:30:00Z`).
+- **Money:** integers in the currency's smallest unit (cents), with a separate `currency` field: `"min_price": 12950, "currency": "USD"` is $129.50. Never floats. The platform is single-currency (USD) for now.
 - **Identity:** the signed-in user or organizer always comes from the token, never from the URL.
 - **Request IDs:** every response has an `X-Request-ID` header. A valid incoming `X-Request-ID` (1–64 letters, digits, `-`, `_`, `.`) is kept; otherwise a UUID v7 is generated. The same ID is in every log line for that request.
 - **Error body:** `{"error":{"code":"...","message":"...","fields":{...},"request_id":"..."}}`. `code` is stable and part of the contract; `fields` only appears for validation errors; `request_id` matches the `X-Request-ID` header.
@@ -103,9 +104,12 @@ Rules, each violation returning `400`:
 | GET | `/api/v1/layouts/{layout_id}` | Seat map drawing: sections, rows, seats. Shared by every event using this layout, cached for a long time. | 1 |
 | POST | `/api/v1/events/{event_id}/reviews` | Write a review: `rating`, `text`. Only ticket holders, after the event. Returns `201`. | 4 |
 
-**Event page fields:** name, `starts_at`, `ends_at`, venue, `layout_id`, category and subcategory, performers (artists), `matches` (teams and times, for sports), `ticket_limit`, `min_price`, `max_price`, plus two calculated fields:
-- `on_sale_at`: the earliest window start across the event's releases
-- `sale_status`: not yet on sale, on sale, sold out, or cancelled
+**Event page** (built ✓): `event_id`, `name`, `status`, `starts_at`, `ends_at`, `ticket_limit`, `layout_id`, `venue`, `category`, `subcategory`, `performers` (sorted by name; the schema has no headliner order), `matches` (both teams and times, for sports), `currency`, and calculated fields:
+- `sale_status`, the first that applies: `cancelled`; `sold_out` (no ticket left in any release that has windows); `on_sale` (a public window is open, with tickets left); `presale` (only presale windows are open); `not_yet_on_sale` (a window opens later); `sales_ended` (tickets left, every window closed). Releases with no windows (held-back seats) never count.
+- `on_sale_at`: the earliest **public** window start; `presale_at`: the earliest **presale** window start. Either is `null` if there is none.
+- `min_price`, `max_price` (cents): over tickets still buyable, meaning available tickets in releases with a window open now or later. `null` if there are none.
+
+Drafts return `404 event_not_found`, the same as a missing event. A non-positive or non-numeric ID returns `400 invalid_event_id`.
 
 ## Availability
 

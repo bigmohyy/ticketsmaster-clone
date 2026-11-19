@@ -37,16 +37,16 @@ func testQueries(t *testing.T) *db.Queries {
 	return db.New(pool)
 }
 
-func TestGetEventNotFound(t *testing.T) {
+func TestGetEventPageNotFound(t *testing.T) {
 	q := testQueries(t)
 
 	// Event IDs come from BIGSERIAL and start at 1, so -1 never exists.
 	// The query still runs for real: Postgres parses it against the schema.
-	_, err := q.GetEvent(context.Background(), -1)
+	_, err := q.GetEventPage(context.Background(), -1)
 
 	// A :one query that finds no row returns pgx.ErrNoRows. Repositories
 	// turn it into apperr.NotFound.
 	if !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("GetEvent(-1) error = %v, want pgx.ErrNoRows", err)
+		t.Errorf("GetEventPage(-1) error = %v, want pgx.ErrNoRows", err)
 	}
 }

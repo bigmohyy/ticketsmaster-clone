@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
@@ -34,6 +35,9 @@ type Deps struct {
 	CORS config.CORSConfig
 	// RequestTimeout is each request's deadline. Required.
 	RequestTimeout time.Duration
+
+	// Feature handlers. Required.
+	Catalog *catalog.Handler
 }
 
 func New(deps Deps) http.Handler {
@@ -43,6 +47,9 @@ func New(deps Deps) http.Handler {
 	if deps.RequestTimeout <= 0 {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
+	}
+	if deps.Catalog == nil {
+		panic("server.New: Deps.Catalog is required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()

@@ -1,0 +1,40 @@
+$kind: http-request
+description: "Seed event 1: Metallica with Pantera. Floor Reserved is on sale, the VIP presale is open, Lower Level opens later, Production Hold is never on sale."
+url: "{{base_url}}/api/v1/events/1"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json();
+      pm.test('200', () => pm.response.to.have.status(200));
+      pm.test('basic fields', () => {
+          pm.expect(e.event_id).to.eql(1);
+          pm.expect(e.name).to.eql('Metallica: M72 World Tour');
+          pm.expect(e.status).to.eql('published');
+          pm.expect(e.ticket_limit).to.eql(6);
+          pm.expect(e.layout_id).to.eql(1);
+      });
+      pm.test('venue and categories', () => {
+          pm.expect(e.venue.name).to.eql('MetLife Stadium');
+          pm.expect(e.venue.city).to.eql('East Rutherford');
+          pm.expect(e.category.name).to.eql('Concerts');
+          pm.expect(e.subcategory.name).to.eql('Heavy Metal');
+      });
+      pm.test('performers sorted by name, no matches', () => {
+          pm.expect(e.performers.map(p => p.name)).to.eql(['Metallica', 'Pantera']);
+          pm.expect(e.matches).to.eql([]);
+      });
+      pm.test('on sale now', () => pm.expect(e.sale_status).to.eql('on_sale'));
+      pm.test('price range in cents, held-back tier excluded', () => {
+          pm.expect(e.currency).to.eql('USD');
+          pm.expect(e.min_price).to.eql(12950);
+          pm.expect(e.max_price).to.eql(45000);
+      });
+      pm.test('presale started before the public sale, both in the past', () => {
+          const presale = new Date(e.presale_at), onSale = new Date(e.on_sale_at);
+          pm.expect(presale.getTime()).to.be.below(onSale.getTime());
+          pm.expect(onSale.getTime()).to.be.below(Date.now());
+      });
+      pm.test('times are UTC', () => pm.expect(e.starts_at).to.match(/Z$/));
+    language: text/javascript
+order: 1000

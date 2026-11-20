@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
@@ -25,6 +26,11 @@ type Config struct {
 	Port        int        // port the HTTP server listens on
 	DatabaseURL string     // Postgres connection string
 	LogLevel    slog.Level // lowest level that is logged
+
+	// RedisURL is the Redis server used as a cache, e.g.
+	// "redis://localhost:6379/0". Empty means no cache: everything is read
+	// from Postgres. Optional, because the cache is only a speed-up. (REDIS_URL)
+	RedisURL string
 
 	// TrustedProxies are the proxies in front of the API whose
 	// X-Forwarded-For header is believed. Empty means none: the client IP
@@ -85,6 +91,7 @@ func Load() (Config, error) {
 	cfg := Config{
 		Env:         getEnv("ENV", "development"),
 		DatabaseURL: os.Getenv("DATABASE_URL"),
+		RedisURL:    os.Getenv("REDIS_URL"),
 	}
 
 	// ENV: optional, but must be a known value.
@@ -107,6 +114,14 @@ func Load() (Config, error) {
 		errs = append(errs, errors.New("DATABASE_URL is required"))
 	} else if _, err := pgx.ParseConfig(cfg.DatabaseURL); err != nil {
 		errs = append(errs, fmt.Errorf("DATABASE_URL is invalid: %w", err))
+	}
+
+	// REDIS_URL: optional, but if set it must parse. The error says only that
+	// it is invalid: the URL can hold a password, so it is never echoed.
+	if cfg.RedisURL != "" {
+		if _, err := redis.ParseURL(cfg.RedisURL); err != nil {
+			errs = append(errs, errors.New("REDIS_URL is invalid: use the form redis://[:password@]host:port/db"))
+		}
 	}
 
 	// LOG_LEVEL: optional. Defaults to debug in development, info elsewhere.

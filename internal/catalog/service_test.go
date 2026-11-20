@@ -187,7 +187,7 @@ func (f fakeEvents) EventData(context.Context, int64) (EventData, error) {
 }
 
 func newTestService(f fakeEvents) *Service {
-	return NewService(f, func() time.Time { return now })
+	return NewService(Sources{Events: f}, func() time.Time { return now })
 }
 
 func TestEventPageHidesDrafts(t *testing.T) {

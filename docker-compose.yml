@@ -10,5 +10,25 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  # Redis is only a cache: every value in it can be rebuilt from Postgres.
+  # So it saves nothing to disk (--save "", --appendonly no), and when it is
+  # full it evicts the least frequently used keys (LFU) instead of refusing
+  # writes: popular layouts stay even when many one-off reads come in.
+  # The memory limit can be set with REDIS_MAXMEMORY in .env (default 128mb).
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-128mb}
+      - --maxmemory-policy
+      - allkeys-lfu
+    ports:
+      - "6379:6379"
+
 volumes:
   pgdata:

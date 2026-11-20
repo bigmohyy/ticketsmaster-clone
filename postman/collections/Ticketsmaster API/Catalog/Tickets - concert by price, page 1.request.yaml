@@ -1,0 +1,30 @@
+$kind: http-request
+description: "Seed event 1 has 9 buyable tickets. Page 1 of 2 (5 per page), cheapest first. Saves the cursor and the ticket IDs for the next request."
+url: "{{base_url}}/api/v1/events/1/tickets?limit=5"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      pm.test('200, a full page and a cursor', () => {
+          pm.response.to.have.status(200);
+          pm.expect(b.currency).to.eql('USD');
+          pm.expect(b.tickets).to.have.lengthOf(5);
+          pm.expect(b.next_cursor).to.be.a('string');
+      });
+      pm.test('cheapest first: the 4 Floor Reserved tickets, then VIP', () => {
+          const prices = b.tickets.map(t => t.price);
+          pm.expect(prices).to.eql([19900, 19900, 19900, 19900, 45000]);
+      });
+      pm.test('each ticket has everything needed to hold it', () => {
+          const t = b.tickets[0];
+          pm.expect(t.ticket_id).to.be.a('number');
+          pm.expect(t.section.name).to.eql('Floor');
+          pm.expect(t.row).to.eql('B');
+          pm.expect(t.presale).to.eql(false);
+          pm.expect(t.release.name).to.eql('Floor Reserved');
+      });
+      pm.collectionVariables.set('tickets_cursor', b.next_cursor);
+      pm.collectionVariables.set('tickets_page1', JSON.stringify(b.tickets.map(t => t.ticket_id)));
+    language: text/javascript
+order: 20000

@@ -1,0 +1,15 @@
+$kind: http-request
+description: "Event 1's ticket limit is 6, so no fan could ever buy 7."
+url: "{{base_url}}/api/v1/events/1/sections?quantity=7"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json().error;
+      pm.test('400 quantity_above_limit, naming the limit', () => {
+          pm.response.to.have.status(400);
+          pm.expect(e.code).to.eql('quantity_above_limit');
+          pm.expect(e.fields.quantity).to.include('6');
+      });
+    language: text/javascript
+order: 18000

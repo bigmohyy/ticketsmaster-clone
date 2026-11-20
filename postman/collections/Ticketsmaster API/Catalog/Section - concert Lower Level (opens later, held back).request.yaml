@@ -1,0 +1,32 @@
+$kind: http-request
+description: "Seed event 1, section Lower Level 111. Rows 1 and 2 (seats 1 to 3) are the Lower Level release, whose sale opens in a week: not_yet_on_sale. Row 2 seats 4 and 5 are Production Hold (no windows): unavailable."
+url: "{{base_url}}/api/v1/events/1/sections/2"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const s = pm.response.json();
+      const seat = (row, n) => s.seats.find(x => x.row === row && x.number === String(n));
+      pm.test('200, Lower Level 111', () => {
+          pm.response.to.have.status(200);
+          pm.expect(s.name).to.eql('Lower Level 111');
+          pm.expect(s.seats).to.have.lengthOf(10);
+      });
+      pm.test('Lower Level seats: not yet on sale, with price and opening time, no ticket ID', () => {
+          [['1', 1], ['1', 5], ['2', 1], ['2', 3]].forEach(([row, n]) => {
+              const x = seat(row, n);
+              pm.expect(x.status).to.eql('not_yet_on_sale');
+              pm.expect(x.price).to.eql(12950);
+              pm.expect(new Date(x.on_sale_at).getTime()).to.be.above(Date.now());
+              pm.expect(x).to.not.have.property('ticket_id');
+          });
+      });
+      pm.test('Production Hold seats look like any other unavailable seat', () => {
+          [4, 5].forEach(n => {
+              const x = seat('2', n);
+              pm.expect(x.status).to.eql('unavailable');
+              ['ticket_id', 'price', 'release', 'on_sale_at'].forEach(k => pm.expect(x).to.not.have.property(k));
+          });
+      });
+    language: text/javascript
+order: 12000

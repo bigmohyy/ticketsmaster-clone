@@ -13,7 +13,9 @@ package catalog_test
 import (
 	"context"
 	"os"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -178,6 +180,223 @@ func TestEventDataReadsEverything(t *testing.T) {
 	// Windows come back by start time: the VIP presale first.
 	if len(data.Windows) != 2 || !data.Windows[0].IsPresale || data.Windows[1].IsPresale {
 		t.Errorf("windows = %+v, want the presale then the public window", data.Windows)
+	}
+}
+
+// layoutFixture creates a layout with an empty section ("Box") and a section
+// ("Main") whose rows and seats are inserted out of order, with numbers that
+// sort wrongly as plain text ("10" before "2").
+const layoutFixture = `
+INSERT INTO cities (city_name, country) VALUES ('Layout Test City', 'Testland');
+INSERT INTO venues (venue_name, city_id)
+  SELECT 'Layout Test Venue', city_id FROM cities WHERE city_name = 'Layout Test City';
+INSERT INTO layouts (venue_id, layout_name, image_path)
+  SELECT venue_id, 'Layout Test', 'layouts/test.png' FROM venues WHERE venue_name = 'Layout Test Venue';
+INSERT INTO sections (layout_id, section_name)
+  SELECT layout_id, s FROM layouts, (VALUES ('Main'), ('Box')) AS x (s)
+  WHERE layout_name = 'Layout Test';
+INSERT INTO seats (section_id, row_label, seat_number, seat_rating)
+  SELECT s.section_id, v.row_label, v.seat_number, v.rating
+  FROM sections s JOIN layouts l USING (layout_id),
+       (VALUES ('10', '1', 2), ('2', '10', 4), ('2', '2', NULL), ('2', '1', 4)) AS v (row_label, seat_number, rating)
+  WHERE l.layout_name = 'Layout Test' AND s.section_name = 'Main';
+`
+
+func TestLayoutGroupsSeatsInMapOrder(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, layoutFixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var layoutID int64
+	if err := tx.QueryRow(ctx, `SELECT layout_id FROM layouts WHERE layout_name = 'Layout Test'`).Scan(&layoutID); err != nil {
+		t.Fatalf("find layout: %v", err)
+	}
+
+	l, err := catalog.NewRepository(tx).Layout(ctx, layoutID)
+	if err != nil {
+		t.Fatalf("Layout: %v", err)
+	}
+
+	if l.Name != "Layout Test" || l.ImagePath != "layouts/test.png" {
+		t.Errorf("layout = %+v", l)
+	}
+	// Sections by name; the empty one is still listed, with no rows.
+	if len(l.Sections) != 2 || l.Sections[0].Name != "Box" || l.Sections[1].Name != "Main" {
+		t.Fatalf("sections = %+v, want Box then Main", l.Sections)
+	}
+	if rows := l.Sections[0].Rows; rows == nil || len(rows) != 0 {
+		t.Errorf("Box rows = %#v, want an empty (not nil) slice", rows)
+	}
+
+	// Rows and seats in natural order: row 2 before row 10, seat 2 before 10.
+	main := l.Sections[1]
+	if len(main.Rows) != 2 || main.Rows[0].Label != "2" || main.Rows[1].Label != "10" {
+		t.Fatalf("Main rows = %+v, want 2 then 10", main.Rows)
+	}
+	var numbers []string
+	for _, s := range main.Rows[0].Seats {
+		numbers = append(numbers, s.Number)
+	}
+	if len(numbers) != 3 || numbers[0] != "1" || numbers[1] != "2" || numbers[2] != "10" {
+		t.Errorf("row 2 seats = %v, want [1 2 10]", numbers)
+	}
+	if r := main.Rows[0].Seats[1].Rating; r != nil {
+		t.Errorf("seat 2-2 rating = %d, want nil", *r)
+	}
+	if r := main.Rows[0].Seats[0].Rating; r == nil || *r != 4 {
+		t.Errorf("seat 2-1 rating = %v, want 4", r)
+	}
+}
+
+func TestLayoutNotFound(t *testing.T) {
+	tx := testTx(t)
+
+	_, err := catalog.NewRepository(tx).Layout(context.Background(), -1)
+
+	if !apperr.IsKind(err, apperr.KindNotFound) {
+		t.Errorf("err = %v, want NotFound", err)
+	}
+}
+
+// Section detail reads one section with its own query; it must give exactly
+// what the whole layout holds for that section, empty sections included.
+func TestLayoutSectionMatchesTheWholeLayout(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, layoutFixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var layoutID int64
+	if err := tx.QueryRow(ctx, `SELECT layout_id FROM layouts WHERE layout_name = 'Layout Test'`).Scan(&layoutID); err != nil {
+		t.Fatalf("find layout: %v", err)
+	}
+	repo := catalog.NewRepository(tx)
+
+	layout, err := repo.Layout(ctx, layoutID)
+	if err != nil {
+		t.Fatalf("Layout: %v", err)
+	}
+	for _, want := range layout.Sections {
+		got, err := repo.LayoutSection(ctx, layoutID, want.ID)
+		if err != nil {
+			t.Fatalf("LayoutSection(%s): %v", want.Name, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("LayoutSection(%s) =\n%+v\nwant\n%+v", want.Name, got, want)
+		}
+	}
+
+	// A real section, but asked for under another layout, doesn't exist.
+	mainID := layout.Sections[1].ID
+	for name, ids := range map[string][2]int64{
+		"section of another layout": {layoutID + 1000, mainID},
+		"no such section":           {layoutID, -1},
+	} {
+		if _, err := repo.LayoutSection(ctx, ids[0], ids[1]); !apperr.IsKind(err, apperr.KindNotFound) {
+			t.Errorf("%s: err = %v, want NotFound", name, err)
+		}
+	}
+}
+
+func TestEventSalesAndSectionTickets(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, fixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var eventID, sectionID int64
+	if err := tx.QueryRow(ctx, `
+		SELECT e.event_id, s.section_id FROM events e JOIN sections s ON s.layout_id = e.layout_id
+		WHERE e.event_name = 'Repo Test Event'`).Scan(&eventID, &sectionID); err != nil {
+		t.Fatalf("find event and section: %v", err)
+	}
+	repo := catalog.NewRepository(tx)
+
+	sales, err := repo.EventSales(ctx, eventID)
+	if err != nil {
+		t.Fatalf("EventSales: %v", err)
+	}
+	if sales.Status != "published" || sales.LayoutID == 0 {
+		t.Errorf("sales = %+v", sales)
+	}
+	// Releases in release_id order, prices in cents.
+	if len(sales.Releases) != 3 || sales.Releases[0].Name != "Standard" ||
+		sales.Releases[0].PriceCents != 12950 || sales.Releases[1].Type != "vip" {
+		t.Errorf("releases = %+v", sales.Releases)
+	}
+	if len(sales.Windows) != 2 {
+		t.Errorf("windows = %+v, want 2", sales.Windows)
+	}
+
+	tickets, err := repo.SectionTickets(ctx, eventID, sectionID)
+	if err != nil {
+		t.Fatalf("SectionTickets: %v", err)
+	}
+	// The fixture's section has 3 seats, each with an available ticket.
+	if len(tickets) != 3 || tickets[0].Status != "available" || tickets[0].SeatID >= tickets[1].SeatID {
+		t.Errorf("tickets = %+v, want 3, sorted by seat", tickets)
+	}
+
+	// Another section (one with no tickets for this event) returns none.
+	if none, err := repo.SectionTickets(ctx, eventID, -1); err != nil || len(none) != 0 {
+		t.Errorf("unknown section: %+v, %v; want none", none, err)
+	}
+	if _, err := repo.EventSales(ctx, -1); !apperr.IsKind(err, apperr.KindNotFound) {
+		t.Errorf("missing event: err = %v, want NotFound", err)
+	}
+}
+
+func TestEventsOpeningSoon(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, fixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	repo := catalog.NewRepository(tx)
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	// The fixture's public window opens 2029-06-01 10:00 UTC, and its VIP
+	// presale 2029-05-01 10:00 UTC.
+	tests := []struct {
+		name     string
+		from, to string
+		want     int
+	}{
+		{"public window in range", "2029-06-01T09:50:00Z", "2029-06-01T10:05:00Z", 1},
+		{"presale window in range", "2029-05-01T09:55:00Z", "2029-05-01T10:00:00Z", 1},
+		{"nothing opens in range", "2029-06-01T10:00:01Z", "2029-06-02T00:00:00Z", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sales, err := repo.EventsOpeningSoon(ctx, at(tt.from), at(tt.to))
+			if err != nil {
+				t.Fatalf("EventsOpeningSoon: %v", err)
+			}
+			if len(sales) != tt.want {
+				t.Fatalf("got %+v, want %d event(s)", sales, tt.want)
+			}
+			if tt.want == 1 && (sales[0].EventID == 0 || sales[0].LayoutID == 0) {
+				t.Errorf("sale = %+v, want both IDs", sales[0])
+			}
+		})
+	}
+
+	// A postponed event stays on sale, so it is warmed; a draft or a
+	// cancelled event is not on sale to anyone, so it is not.
+	for status, want := range map[string]int{"postponed": 1, "draft": 0, "cancelled": 0} {
+		if _, err := tx.Exec(ctx, `UPDATE events SET event_status = $1 WHERE event_name = 'Repo Test Event'`, status); err != nil {
+			t.Fatal(err)
+		}
+		sales, err := repo.EventsOpeningSoon(ctx, at("2029-06-01T09:50:00Z"), at("2029-06-01T10:05:00Z"))
+		if err != nil || len(sales) != want {
+			t.Errorf("%s: got %+v, %v; want %d event(s)", status, sales, err, want)
+		}
 	}
 }
 

@@ -92,6 +92,212 @@ type SaleWindow struct {
 	IsPresale bool
 }
 
+// ---- Layouts: the seat map drawing ----
+//
+// A layout is the same for every event that uses it, so it holds no
+// statuses or prices: those come from the event's tickets.
+//
+// These types are also stored in the cache as JSON (see cache.go): the
+// whole Layout, and each LayoutSection on its own. A change to their fields
+// changes the cached format: bump layoutCacheVersion and
+// layoutSectionCacheVersion.
+
+// Layout is a seating configuration of a venue, with every section, row and
+// seat, in map order.
+type Layout struct {
+	ID        int64
+	VenueID   int64
+	Name      string
+	ImagePath string // object-storage key of the map image
+	Sections  []LayoutSection
+}
+
+// LayoutSection is one section of a layout and its rows.
+type LayoutSection struct {
+	ID   int64
+	Name string
+	Rows []LayoutRow
+}
+
+// LayoutRow is one row of a section and its seats.
+type LayoutRow struct {
+	Label string
+	Seats []LayoutSeat
+}
+
+// LayoutSeat is one seat. Rating (1 to 5) is nil when the seat has none.
+type LayoutSeat struct {
+	ID     int64
+	Number string
+	Rating *int
+}
+
+// ---- Event sales and tickets: what changes per event ----
+//
+// Like Layout, EventSales and SectionTicket are stored in the cache as JSON:
+// a change to their fields needs a new cache version (see cache.go).
+
+// EventSales is an event's sale setup: its status, its layout, its releases
+// and their windows. It changes only when the organizer edits the event, so
+// it can be cached for long. It holds the raw window times, never a computed
+// status, so a window opening doesn't make a cached copy wrong: every
+// request compares the windows with the current time.
+type EventSales struct {
+	EventID     int64
+	Status      string // draft, published, postponed, cancelled
+	LayoutID    int64
+	TicketLimit int // the most tickets one fan may buy
+	Releases    []Release
+	Windows     []SaleWindow
+}
+
+// Release is a price tier of an event.
+type Release struct {
+	ID         int64
+	Name       string
+	Type       string // standard or vip
+	PriceCents int64
+}
+
+// SectionTicket is one ticket of an event in one section, with its status
+// as stored: available, held or sold. It changes with every hold and sale.
+type SectionTicket struct {
+	TicketID  int64
+	SeatID    int64
+	ReleaseID int64
+	Status    string
+}
+
+// ---- Section detail (returned by the service) ----
+
+// SeatStatus is a seat's status as a fan sees it. Fans never see "held" or
+// "sold": both are "unavailable", so how many seats are held or sold doesn't
+// leak.
+type SeatStatus string
+
+// The seat statuses.
+const (
+	SeatAvailable    SeatStatus = "available"       // a public window is open: anyone can hold it
+	SeatPresale      SeatStatus = "presale"         // only a presale window is open: holding needs the code
+	SeatNotYetOnSale SeatStatus = "not_yet_on_sale" // its sale opens later (see OnSaleAt)
+	SeatUnavailable  SeatStatus = "unavailable"     // sold, held, held back, no ticket, sale ended, or event cancelled
+)
+
+// SectionPage is one section of an event, seat by seat, in map order.
+type SectionPage struct {
+	EventID   int64
+	SectionID int64
+	Name      string
+	Seats     []SeatView
+}
+
+// SeatView is one seat as a fan sees it. Which fields are set depends on
+// Status:
+//
+//	available, presale: TicketID, PriceCents, Release
+//	not_yet_on_sale:    PriceCents, Release, OnSaleAt
+//	unavailable:        none of them (so the reason doesn't leak)
+type SeatView struct {
+	SeatID     int64
+	Row        string
+	Number     string
+	Rating     *int
+	Status     SeatStatus
+	TicketID   *int64
+	PriceCents *int64
+	Release    *Release
+	OnSaleAt   *time.Time
+}
+
+// ---- Availability: sections summary and ticket list ----
+
+// TicketFilters narrow the tickets counted (sections summary) or listed
+// (ticket list). The zero value filters nothing.
+type TicketFilters struct {
+	MinPriceCents *int64 // nil: no lower bound
+	MaxPriceCents *int64 // nil: no upper bound
+	Quantity      int    // 0 or 1: no filter; N: only sections with at least N matching tickets
+	ReleaseType   string // "", "standard" or "vip"
+}
+
+// AvailabilityQuery is what the repository needs for the summary: the
+// filters, plus the event's layout and the moment "buyable now" refers to.
+type AvailabilityQuery struct {
+	EventID  int64
+	LayoutID int64
+	Now      time.Time
+	Filters  TicketFilters
+}
+
+// SectionAvailability is one section in the sections summary.
+type SectionAvailability struct {
+	SectionID        int64
+	Name             string
+	AvailableTickets int64  // buyable now (public or presale) and matching the filters
+	PresaleTickets   int64  // how many of those need a presale code
+	MinPriceCents    *int64 // nil when AvailableTickets is 0
+	MaxPriceCents    *int64
+}
+
+// SectionsSummary is the sections summary of an event: every section of
+// its layout, with or without tickets, so a map can grey out the empty ones.
+type SectionsSummary struct {
+	EventID  int64
+	Sections []SectionAvailability
+}
+
+// TicketSort is the order of the ticket list.
+type TicketSort string
+
+// The allowed sorts. Every sort ends with ticket_id, so the order is total.
+const (
+	SortPrice     TicketSort = "price"  // cheapest first (the default)
+	SortPriceDesc TicketSort = "-price" // most expensive first
+	SortBest      TicketSort = "best"   // highest seat rating first, then cheapest
+)
+
+// TicketListQuery is one request for a page of the ticket list.
+type TicketListQuery struct {
+	Filters TicketFilters
+	Sort    TicketSort
+	Limit   int    // page size
+	Cursor  string // "" for the first page, else a previous page's NextCursor
+}
+
+// TicketPageQuery is what the repository needs for one page: the
+// filters, the sort, where the page starts and its size.
+type TicketPageQuery struct {
+	EventID  int64
+	LayoutID int64 // the event's layout: tickets of seats outside it are left out
+	Now      time.Time
+	Filters  TicketFilters
+	Sort     TicketSort
+	After    *ticketCursor // nil: the first page
+	Limit    int
+}
+
+// BuyableTicket is one ticket in the ticket list: buyable now, with its
+// seat, section and release.
+type BuyableTicket struct {
+	TicketID    int64
+	SectionID   int64
+	SectionName string
+	Row         string
+	Number      string
+	Rating      *int
+	PriceCents  int64
+	Presale     bool // only a presale window is open: holding it needs the code
+	Release     Release
+}
+
+// TicketList is one page of the ticket list. NextCursor is "" on the last
+// page.
+type TicketList struct {
+	EventID    int64
+	Tickets    []BuyableTicket
+	NextCursor string
+}
+
 // ---- The event page (returned by the service) ----
 
 // SaleStatus says whether a fan can buy tickets for an event right now.

@@ -24,6 +24,21 @@ type ArtistTag struct {
 	TagID    int64
 }
 
+type BuyableTicket struct {
+	TicketID    int64
+	SectionID   int64
+	SectionName string
+	RowLabel    string
+	SeatNumber  string
+	SeatRating  *int16
+	RatingKey   int32
+	PriceCents  int64
+	Presale     bool
+	ReleaseID   int64
+	ReleaseName string
+	ReleaseType string
+}
+
 type Category struct {
 	CategoryID   int64
 	CategoryName string

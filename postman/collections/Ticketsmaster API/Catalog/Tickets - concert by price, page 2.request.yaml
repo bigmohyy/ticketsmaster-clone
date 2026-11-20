@@ -1,0 +1,23 @@
+$kind: http-request
+description: "Sends back page 1's cursor. Run it after 'Tickets - concert by price, page 1'."
+url: "{{base_url}}/api/v1/events/1/tickets?limit=5&cursor={{tickets_cursor}}"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      const page1 = JSON.parse(pm.collectionVariables.get('tickets_page1'));
+      pm.test('200, the last 4 tickets and no further cursor', () => {
+          pm.response.to.have.status(200);
+          pm.expect(b.tickets).to.have.lengthOf(4);
+          pm.expect(b.next_cursor).to.eql(null);
+      });
+      pm.test('all VIP presale, none repeated from page 1', () => {
+          b.tickets.forEach(t => {
+              pm.expect(t.price).to.eql(45000);
+              pm.expect(t.presale).to.eql(true);
+              pm.expect(page1).to.not.include(t.ticket_id);
+          });
+      });
+    language: text/javascript
+order: 21000

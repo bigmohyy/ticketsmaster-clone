@@ -81,6 +81,210 @@ func (q *Queries) GetEventPage(ctx context.Context, eventID int64) (GetEventPage
 	return i, err
 }
 
+const getEventSales = `-- name: GetEventSales :one
+SELECT
+  event_id,
+  event_status,
+  layout_id,
+  ticket_limit
+FROM
+  events
+WHERE
+  event_id = $1
+`
+
+type GetEventSalesRow struct {
+	EventID     int64
+	EventStatus string
+	LayoutID    int64
+	TicketLimit int32
+}
+
+// GetEventSales returns what the seat map needs about an event: its status
+// (drafts are hidden by the service), its layout and its ticket limit.
+func (q *Queries) GetEventSales(ctx context.Context, eventID int64) (GetEventSalesRow, error) {
+	row := q.db.QueryRow(ctx, getEventSales, eventID)
+	var i GetEventSalesRow
+	err := row.Scan(
+		&i.EventID,
+		&i.EventStatus,
+		&i.LayoutID,
+		&i.TicketLimit,
+	)
+	return i, err
+}
+
+const getLayout = `-- name: GetLayout :one
+SELECT
+  layout_id,
+  venue_id,
+  layout_name,
+  image_path
+FROM
+  layouts
+WHERE
+  layout_id = $1
+`
+
+type GetLayoutRow struct {
+	LayoutID   int64
+	VenueID    int64
+	LayoutName string
+	ImagePath  string
+}
+
+// GetLayout returns one layout (a seating configuration of a venue).
+func (q *Queries) GetLayout(ctx context.Context, layoutID int64) (GetLayoutRow, error) {
+	row := q.db.QueryRow(ctx, getLayout, layoutID)
+	var i GetLayoutRow
+	err := row.Scan(
+		&i.LayoutID,
+		&i.VenueID,
+		&i.LayoutName,
+		&i.ImagePath,
+	)
+	return i, err
+}
+
+const listBuyableTickets = `-- name: ListBuyableTickets :many
+SELECT
+  b.ticket_id,
+  b.section_id,
+  b.section_name,
+  b.row_label,
+  b.seat_number,
+  b.seat_rating,
+  b.rating_key,
+  b.price_cents,
+  b.presale,
+  b.release_id,
+  b.release_name,
+  b.release_type
+FROM
+  buyable_tickets (
+    $1::bigint,
+    $2::bigint,
+    $3::timestamptz,
+    $4::bigint,
+    $5::bigint,
+    $6::text,
+    $7::int
+  ) b
+WHERE
+  $8::bigint IS NULL
+  OR CASE $9::text
+    WHEN 'price' THEN (b.price_cents, b.ticket_id) > ($10::bigint, $8::bigint)
+    WHEN '-price' THEN (b.price_cents, b.ticket_id) < ($10::bigint, $8::bigint)
+    WHEN 'best' THEN b.rating_key < $11::int
+    OR (
+      b.rating_key = $11::int
+      AND (b.price_cents, b.ticket_id) > ($10::bigint, $8::bigint)
+    )
+    ELSE false -- an unknown sort returns nothing rather than a wrong page
+  END
+ORDER BY
+  CASE
+    WHEN $9::text = 'price' THEN b.price_cents
+  END ASC,
+  CASE
+    WHEN $9::text = '-price' THEN b.price_cents
+  END DESC,
+  CASE
+    WHEN $9::text = '-price' THEN b.ticket_id
+  END DESC,
+  CASE
+    WHEN $9::text = 'best' THEN b.rating_key
+  END DESC,
+  CASE
+    WHEN $9::text = 'best' THEN b.price_cents
+  END ASC,
+  b.ticket_id ASC
+LIMIT
+  $12::int
+`
+
+type ListBuyableTicketsParams struct {
+	EventID     int64
+	LayoutID    int64
+	Now         time.Time
+	MinPrice    *int64
+	MaxPrice    *int64
+	ReleaseType *string
+	Quantity    int32
+	AfterID     *int64
+	Sort        string
+	AfterPrice  *int64
+	AfterRating *int32
+	RowLimit    int32
+}
+
+// ListBuyableTickets returns one page of the tickets buyable now (the
+// buyable_tickets function, shared with ListSectionAvailability), sorted by
+// sort ('price', '-price' or 'best') with ticket_id as the tie-breaker, so
+// the order is total and paging never skips or repeats a ticket.
+//
+// Paging is keyset ("seek") paging: instead of OFFSET, the after_* values
+// are the sort keys of the last ticket of the previous page, and the query
+// starts right after it. The reason is correctness: with OFFSET, a ticket
+// sold between two pages shifts the rows and one is skipped or repeated;
+// with keyset paging every ticket appears once. after_id NULL means the
+// first page.
+//
+// It is NOT faster than OFFSET here: no index can return the rows in
+// order (the price is on releases, the rating on seats, "on sale now"
+// depends on the time, and the quantity filter counts the whole set), so
+// every page computes and sorts all the buyable tickets. Fine for the seed;
+// measured on an 80k-ticket event in Phase 2 (docs/api-design.md → Open
+// decisions). The repository accepts only the sorts listed above.
+//
+// 'best' is the highest seat rating first (no rating counts as 0, i.e. last),
+// then the lowest price.
+func (q *Queries) ListBuyableTickets(ctx context.Context, arg ListBuyableTicketsParams) ([]BuyableTicket, error) {
+	rows, err := q.db.Query(ctx, listBuyableTickets,
+		arg.EventID,
+		arg.LayoutID,
+		arg.Now,
+		arg.MinPrice,
+		arg.MaxPrice,
+		arg.ReleaseType,
+		arg.Quantity,
+		arg.AfterID,
+		arg.Sort,
+		arg.AfterPrice,
+		arg.AfterRating,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BuyableTicket
+	for rows.Next() {
+		var i BuyableTicket
+		if err := rows.Scan(
+			&i.TicketID,
+			&i.SectionID,
+			&i.SectionName,
+			&i.RowLabel,
+			&i.SeatNumber,
+			&i.SeatRating,
+			&i.RatingKey,
+			&i.PriceCents,
+			&i.Presale,
+			&i.ReleaseID,
+			&i.ReleaseName,
+			&i.ReleaseType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEventMatches = `-- name: ListEventMatches :many
 SELECT
   m.match_id,
@@ -229,6 +433,54 @@ func (q *Queries) ListEventReleaseStock(ctx context.Context, eventID int64) ([]L
 	return items, nil
 }
 
+const listEventReleases = `-- name: ListEventReleases :many
+SELECT
+  release_id,
+  release_name,
+  release_type,
+  (price * 100)::bigint AS price_cents
+FROM
+  releases
+WHERE
+  event_id = $1
+ORDER BY
+  release_id
+`
+
+type ListEventReleasesRow struct {
+	ReleaseID   int64
+	ReleaseName string
+	ReleaseType string
+	PriceCents  int64
+}
+
+// ListEventReleases returns the event's releases (price tiers), with the
+// price in cents.
+func (q *Queries) ListEventReleases(ctx context.Context, eventID int64) ([]ListEventReleasesRow, error) {
+	rows, err := q.db.Query(ctx, listEventReleases, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventReleasesRow
+	for rows.Next() {
+		var i ListEventReleasesRow
+		if err := rows.Scan(
+			&i.ReleaseID,
+			&i.ReleaseName,
+			&i.ReleaseType,
+			&i.PriceCents,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEventSaleWindows = `-- name: ListEventSaleWindows :many
 SELECT
   w.release_id,
@@ -268,6 +520,344 @@ func (q *Queries) ListEventSaleWindows(ctx context.Context, eventID int64) ([]Li
 			&i.StartsAt,
 			&i.EndsAt,
 			&i.IsPresale,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEventsOpeningSoon = `-- name: ListEventsOpeningSoon :many
+SELECT DISTINCT
+  e.event_id,
+  e.layout_id
+FROM
+  events e
+  JOIN releases r ON r.event_id = e.event_id
+  JOIN release_windows w ON w.release_id = r.release_id
+WHERE
+  e.event_status IN ('published', 'postponed')
+  AND w.starts_at >= $1
+  AND w.starts_at <= $2
+ORDER BY
+  e.event_id
+`
+
+type ListEventsOpeningSoonParams struct {
+	FromTime time.Time
+	ToTime   time.Time
+}
+
+type ListEventsOpeningSoonRow struct {
+	EventID  int64
+	LayoutID int64
+}
+
+// ListEventsOpeningSoon returns the events on sale (published or
+// postponed: a postponed event stays on sale) with a sale window (public or
+// presale) starting between from_time and to_time, with their layout. Used
+// by the worker to warm the cache before a sale opens.
+func (q *Queries) ListEventsOpeningSoon(ctx context.Context, arg ListEventsOpeningSoonParams) ([]ListEventsOpeningSoonRow, error) {
+	rows, err := q.db.Query(ctx, listEventsOpeningSoon, arg.FromTime, arg.ToTime)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEventsOpeningSoonRow
+	for rows.Next() {
+		var i ListEventsOpeningSoonRow
+		if err := rows.Scan(&i.EventID, &i.LayoutID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLayoutSeats = `-- name: ListLayoutSeats :many
+SELECT
+  s.section_id,
+  s.section_name,
+  st.seat_id,
+  st.row_label,
+  st.seat_number,
+  st.seat_rating
+FROM
+  sections s
+  LEFT JOIN seats st ON st.section_id = s.section_id
+WHERE
+  s.layout_id = $1
+ORDER BY
+  s.section_name,
+  s.section_id,
+  length(st.row_label),
+  st.row_label,
+  length(st.seat_number),
+  st.seat_number,
+  st.seat_id
+`
+
+type ListLayoutSeatsRow struct {
+	SectionID   int64
+	SectionName string
+	SeatID      *int64
+	RowLabel    *string
+	SeatNumber  *string
+	SeatRating  *int16
+}
+
+// ListLayoutSeats returns every seat of a layout, one row per seat, sorted
+// the way a map is read: section, row, seat. The LEFT JOIN keeps a section
+// with no seats yet (its seat columns are NULL). Seat numbers are text, so
+// they are sorted by length first: "2" before "10".
+func (q *Queries) ListLayoutSeats(ctx context.Context, layoutID int64) ([]ListLayoutSeatsRow, error) {
+	rows, err := q.db.Query(ctx, listLayoutSeats, layoutID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLayoutSeatsRow
+	for rows.Next() {
+		var i ListLayoutSeatsRow
+		if err := rows.Scan(
+			&i.SectionID,
+			&i.SectionName,
+			&i.SeatID,
+			&i.RowLabel,
+			&i.SeatNumber,
+			&i.SeatRating,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSectionAvailability = `-- name: ListSectionAvailability :many
+WITH
+  per_section AS (
+    SELECT
+      b.section_id,
+      count(*) AS available_tickets,
+      count(*) FILTER (
+        WHERE
+          b.presale
+      ) AS presale_tickets,
+      min(b.price_cents)::bigint AS min_price,
+      max(b.price_cents)::bigint AS max_price
+    FROM
+      buyable_tickets (
+        $2::bigint,
+        $1::bigint,
+        $3::timestamptz,
+        $4::bigint,
+        $5::bigint,
+        $6::text,
+        $7::int
+      ) b
+    GROUP BY
+      b.section_id
+  )
+SELECT
+  s.section_id,
+  s.section_name,
+  coalesce(p.available_tickets, 0)::bigint AS available_tickets,
+  coalesce(p.presale_tickets, 0)::bigint AS presale_tickets,
+  p.min_price,
+  p.max_price
+FROM
+  sections s
+  LEFT JOIN per_section p ON p.section_id = s.section_id
+WHERE
+  s.layout_id = $1::bigint
+ORDER BY
+  s.section_name,
+  s.section_id
+`
+
+type ListSectionAvailabilityParams struct {
+	LayoutID    int64
+	EventID     int64
+	Now         time.Time
+	MinPrice    *int64
+	MaxPrice    *int64
+	ReleaseType *string
+	Quantity    int32
+}
+
+type ListSectionAvailabilityRow struct {
+	SectionID        int64
+	SectionName      string
+	AvailableTickets int64
+	PresaleTickets   int64
+	MinPrice         *int64
+	MaxPrice         *int64
+}
+
+// ListSectionAvailability returns every section of the layout with how many
+// matching tickets are buyable now, how many of those need a presale code,
+// and their price range. Sections with none come back with 0 and NULLs.
+//
+// The "buyable now" rule, the filters and quantity are all in the
+// buyable_tickets function (see its migration), shared with
+// ListBuyableTickets, so the map and the list can't disagree.
+func (q *Queries) ListSectionAvailability(ctx context.Context, arg ListSectionAvailabilityParams) ([]ListSectionAvailabilityRow, error) {
+	rows, err := q.db.Query(ctx, listSectionAvailability,
+		arg.LayoutID,
+		arg.EventID,
+		arg.Now,
+		arg.MinPrice,
+		arg.MaxPrice,
+		arg.ReleaseType,
+		arg.Quantity,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSectionAvailabilityRow
+	for rows.Next() {
+		var i ListSectionAvailabilityRow
+		if err := rows.Scan(
+			&i.SectionID,
+			&i.SectionName,
+			&i.AvailableTickets,
+			&i.PresaleTickets,
+			&i.MinPrice,
+			&i.MaxPrice,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSectionSeats = `-- name: ListSectionSeats :many
+SELECT
+  s.section_id,
+  s.section_name,
+  st.seat_id,
+  st.row_label,
+  st.seat_number,
+  st.seat_rating
+FROM
+  sections s
+  LEFT JOIN seats st ON st.section_id = s.section_id
+WHERE
+  s.layout_id = $1
+  AND s.section_id = $2
+ORDER BY
+  length(st.row_label),
+  st.row_label,
+  length(st.seat_number),
+  st.seat_number,
+  st.seat_id
+`
+
+type ListSectionSeatsParams struct {
+	LayoutID  int64
+	SectionID int64
+}
+
+type ListSectionSeatsRow struct {
+	SectionID   int64
+	SectionName string
+	SeatID      *int64
+	RowLabel    *string
+	SeatNumber  *string
+	SeatRating  *int16
+}
+
+// ListSectionSeats is ListLayoutSeats for one section: the same columns and
+// order, so the same code groups both. Section detail needs only its own
+// section, and a stadium layout is far too big to load for one section.
+// The layout_id condition makes a section of another layout return no rows.
+func (q *Queries) ListSectionSeats(ctx context.Context, arg ListSectionSeatsParams) ([]ListSectionSeatsRow, error) {
+	rows, err := q.db.Query(ctx, listSectionSeats, arg.LayoutID, arg.SectionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSectionSeatsRow
+	for rows.Next() {
+		var i ListSectionSeatsRow
+		if err := rows.Scan(
+			&i.SectionID,
+			&i.SectionName,
+			&i.SeatID,
+			&i.RowLabel,
+			&i.SeatNumber,
+			&i.SeatRating,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSectionTickets = `-- name: ListSectionTickets :many
+SELECT
+  t.ticket_id,
+  t.seat_id,
+  t.release_id,
+  t.ticket_status
+FROM
+  tickets t
+  JOIN seats st ON st.seat_id = t.seat_id
+WHERE
+  t.event_id = $1
+  AND st.section_id = $2
+ORDER BY
+  t.seat_id
+`
+
+type ListSectionTicketsParams struct {
+	EventID   int64
+	SectionID int64
+}
+
+type ListSectionTicketsRow struct {
+	TicketID     int64
+	SeatID       int64
+	ReleaseID    int64
+	TicketStatus string
+}
+
+// ListSectionTickets returns the event's tickets for the seats of one
+// section. A seat with no ticket for this event has no row here.
+func (q *Queries) ListSectionTickets(ctx context.Context, arg ListSectionTicketsParams) ([]ListSectionTicketsRow, error) {
+	rows, err := q.db.Query(ctx, listSectionTickets, arg.EventID, arg.SectionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSectionTicketsRow
+	for rows.Next() {
+		var i ListSectionTicketsRow
+		if err := rows.Scan(
+			&i.TicketID,
+			&i.SeatID,
+			&i.ReleaseID,
+			&i.TicketStatus,
 		); err != nil {
 			return nil, err
 		}

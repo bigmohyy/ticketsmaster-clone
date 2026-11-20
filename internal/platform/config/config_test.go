@@ -14,7 +14,7 @@ const validURL = "postgres://user:pass@localhost:5433/db?sslmode=disable"
 func setEnv(t *testing.T, vars map[string]string) {
 	t.Helper()
 	for _, key := range []string{
-		"ENV", "PORT", "DATABASE_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
+		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
 	} {
@@ -40,6 +40,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want DEBUG in development", cfg.LogLevel)
+	}
+	if cfg.RedisURL != "" {
+		t.Errorf("RedisURL = %q, want empty (no cache) by default", cfg.RedisURL)
 	}
 }
 
@@ -296,5 +299,29 @@ func TestLoadRejectsInvalidDatabaseURL(t *testing.T) {
 	_, err := Load()
 	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL is invalid") {
 		t.Errorf("err = %v, want DATABASE_URL is invalid", err)
+	}
+}
+
+func TestLoadRedisURL(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": "redis://localhost:6379/0"})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RedisURL != "redis://localhost:6379/0" {
+		t.Errorf("RedisURL = %q", cfg.RedisURL)
+	}
+}
+
+func TestLoadRejectsInvalidRedisURLWithoutEchoingIt(t *testing.T) {
+	const secret = "s3cret"
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": "http://:" + secret + "@localhost:6379"})
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "REDIS_URL is invalid") {
+		t.Fatalf("err = %v, want REDIS_URL is invalid", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Error("the error message contains the password from REDIS_URL")
 	}
 }

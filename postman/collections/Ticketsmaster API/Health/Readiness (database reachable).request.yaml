@@ -1,12 +1,18 @@
 $kind: http-request
+description: "Lists every dependency. Only the database decides the status code; Redis is a cache, so 'down' there still answers 200."
 url: "{{base_url}}/readyz"
 method: GET
 scripts:
   - type: afterResponse
     code: |-
+      const body = pm.response.json();
       pm.test('200 and status ok', () => {
           pm.response.to.have.status(200);
-          pm.expect(pm.response.json().status).to.eql('ok');
+          pm.expect(body.status).to.eql('ok');
+      });
+      pm.test('lists the database and Redis', () => {
+          pm.expect(body.checks.database).to.eql('ok');
+          pm.expect(body.checks.redis).to.be.oneOf(['ok', 'down', 'disabled']);
       });
     language: text/javascript
 order: 1000

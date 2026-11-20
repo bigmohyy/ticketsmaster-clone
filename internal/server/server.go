@@ -21,6 +21,9 @@ var healthPaths = []string{"/healthz", "/readyz"}
 // outside, New fields are added as features arrive (services, auth, ...).
 type Deps struct {
 	DB Pinger
+	// Cache is checked by /readyz. Optional: leave it nil when Redis isn't
+	// configured. (Never a nil pointer in a non-nil interface: see main.)
+	Cache Pinger
 
 	// Limiter stores rate limit buckets. Required.
 	Limiter ratelimit.Limiter

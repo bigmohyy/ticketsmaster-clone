@@ -19,12 +19,15 @@ func TestTimeoutSetsDeadline(t *testing.T) {
 
 	start := time.Now()
 	Timeout(5*time.Second)(next).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	end := time.Now()
 
 	if !hasDeadline {
 		t.Fatal("handler's context has no deadline")
 	}
-	if left := deadline.Sub(start); left < 4*time.Second || left > 5*time.Second {
-		t.Errorf("deadline is %s away, want about 5s", left)
+	// The middleware reads the clock somewhere between start and end, so
+	// the deadline is 5s after a moment in that range.
+	if deadline.Before(start.Add(5*time.Second)) || deadline.After(end.Add(5*time.Second)) {
+		t.Errorf("deadline is %s after start, want 5s after the request (which took %s)", deadline.Sub(start), end.Sub(start))
 	}
 }
 

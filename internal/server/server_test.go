@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,7 +32,11 @@ func testDeps(db Pinger) Deps {
 			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
-		Catalog:        catalog.NewHandler(catalog.NewService(noEvents{}, time.Now)),
+		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
+			Events:  noEvents{},
+			Layouts: noLayouts{},
+			Sales:   noEvents{},
+		}, time.Now)),
 	}
 }
 
@@ -42,6 +47,17 @@ func (noEvents) EventData(context.Context, int64) (catalog.EventData, error) {
 	return catalog.EventData{}, apperr.NotFound("event_not_found", "This event doesn't exist")
 }
 
+func (noEvents) EventSales(context.Context, int64) (catalog.EventSales, error) {
+	return catalog.EventSales{}, apperr.NotFound("event_not_found", "This event doesn't exist")
+}
+
+// noLayouts is a LayoutReader with no layouts at all.
+type noLayouts struct{}
+
+func (noLayouts) Layout(context.Context, int64) (catalog.Layout, error) {
+	return catalog.Layout{}, apperr.NotFound("layout_not_found", "This layout doesn't exist")
+}
+
 func TestAPIRoutesAreMounted(t *testing.T) {
 	tests := []struct {
 		path       string
@@ -50,7 +66,15 @@ func TestAPIRoutesAreMounted(t *testing.T) {
 	}{
 		{"/api/v1/events/42", http.StatusNotFound, "event_not_found"},     // reached the catalog handler
 		{"/api/v1/events/abc", http.StatusBadRequest, "invalid_event_id"}, // handler validated the ID
-		{"/api/v1/nope", http.StatusNotFound, "route_not_found"},          // JSON 404 inside /api/v1 too
+		{"/api/v1/layouts/7", http.StatusNotFound, "layout_not_found"},
+		{"/api/v1/layouts/x", http.StatusBadRequest, "invalid_layout_id"},
+		{"/api/v1/events/42/sections/1", http.StatusNotFound, "event_not_found"},
+		{"/api/v1/events/42/sections/x", http.StatusBadRequest, "invalid_section_id"},
+		{"/api/v1/events/42/sections", http.StatusNotFound, "event_not_found"},
+		{"/api/v1/events/42/sections?nope=1", http.StatusBadRequest, "invalid_query"},
+		{"/api/v1/events/42/tickets", http.StatusNotFound, "event_not_found"},
+		{"/api/v1/events/42/tickets?sort=cheapest", http.StatusBadRequest, "invalid_query"},
+		{"/api/v1/nope", http.StatusNotFound, "route_not_found"}, // JSON 404 inside /api/v1 too
 	}
 	for _, tt := range tests {
 		rec := do(t, fakePinger{}, http.MethodGet, tt.path)
@@ -123,6 +147,47 @@ func TestReadyzReflectsTheDatabase(t *testing.T) {
 		t.Errorf("database down: status = %d, want 503", down.Code)
 	}
 	assertStatusField(t, down, "unavailable")
+}
+
+func TestReadyzListsEveryDependency(t *testing.T) {
+	down := fakePinger{err: errors.New("connection refused")}
+	tests := []struct {
+		name       string
+		db, cache  Pinger
+		wantStatus int
+		wantChecks map[string]string
+	}{
+		{"all up", fakePinger{}, fakePinger{}, http.StatusOK,
+			map[string]string{"database": "ok", "redis": "ok"}},
+		// Redis is only a cache: the API still serves, so still 200.
+		{"redis down", fakePinger{}, down, http.StatusOK,
+			map[string]string{"database": "ok", "redis": "down"}},
+		{"no redis configured", fakePinger{}, nil, http.StatusOK,
+			map[string]string{"database": "ok", "redis": "disabled"}},
+		{"database down", down, fakePinger{}, http.StatusServiceUnavailable,
+			map[string]string{"database": "down", "redis": "ok"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deps := testDeps(tt.db)
+			deps.Cache = tt.cache
+			rec := httptest.NewRecorder()
+			New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			var body healthResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("response is not valid JSON: %v", err)
+			}
+			for dep, want := range tt.wantChecks {
+				if body.Checks[dep] != want {
+					t.Errorf("checks[%s] = %q, want %q", dep, body.Checks[dep], want)
+				}
+			}
+		})
+	}
 }
 
 func TestHealthResponsesAreNotCached(t *testing.T) {
@@ -317,5 +382,67 @@ func assertErrorCode(t *testing.T, rec *httptest.ResponseRecorder, want string) 
 	}
 	if body.Error.Code != want {
 		t.Errorf("error code = %q, want %q", body.Error.Code, want)
+	}
+}
+
+// meetingPinger answers only once every pinger sharing its WaitGroup has
+// been called: it proves the calls overlap, without measuring time. Called
+// one after the other, the first one would wait for the others until its
+// context ends, and fail.
+type meetingPinger struct{ arrived *sync.WaitGroup }
+
+func (p meetingPinger) Ping(ctx context.Context) error {
+	p.arrived.Done()
+	everyone := make(chan struct{})
+	go func() {
+		p.arrived.Wait()
+		close(everyone)
+	}()
+	select {
+	case <-everyone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestReadyzChecksDependenciesAtTheSameTime(t *testing.T) {
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	deps := testDeps(meetingPinger{&arrived})
+	deps.Cache = meetingPinger{&arrived}
+
+	rec := httptest.NewRecorder()
+	New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	var body healthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not valid JSON: %v", err)
+	}
+	if rec.Code != http.StatusOK || body.Checks["database"] != "ok" || body.Checks["redis"] != "ok" {
+		t.Errorf("status %d, checks %v; want both ok (checked at the same time)", rec.Code, body.Checks)
+	}
+}
+
+// panickyPinger panics, like a nil *cache.Redis inside a non-nil interface.
+type panickyPinger struct{}
+
+func (panickyPinger) Ping(context.Context) error { panic("nil client") }
+
+func TestReadyzSurvivesAPanickingCheck(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.Cache = panickyPinger{}
+
+	// Without its own recover, the goroutine's panic would crash this test
+	// binary, just as it would crash the API.
+	rec := httptest.NewRecorder()
+	New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	var body healthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not valid JSON: %v", err)
+	}
+	if rec.Code != http.StatusOK || body.Checks["redis"] != "down" {
+		t.Errorf("status %d, checks %v; want 200 with redis down", rec.Code, body.Checks)
 	}
 }

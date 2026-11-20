@@ -1,0 +1,37 @@
+$kind: http-request
+description: "Seed layout 1: MetLife Stadium's concert layout. Floor (rows A, B) and Lower Level 111 (rows 1, 2), 5 seats per row. Saves the ETag for the next request."
+url: "{{base_url}}/api/v1/layouts/1"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const l = pm.response.json();
+      pm.test('200', () => pm.response.to.have.status(200));
+      pm.test('layout fields', () => {
+          pm.expect(l.layout_id).to.eql(1);
+          pm.expect(l.name).to.eql('Concert - End Stage');
+          pm.expect(l.venue_id).to.be.a('number');
+          pm.expect(l.image_path).to.eql('layouts/metlife-stadium/concert-end-stage.png');
+      });
+      pm.test('sections sorted by name, rows in map order', () => {
+          pm.expect(l.sections.map(s => s.name)).to.eql(['Floor', 'Lower Level 111']);
+          pm.expect(l.sections[0].rows.map(r => r.label)).to.eql(['A', 'B']);
+          pm.expect(l.sections[1].rows.map(r => r.label)).to.eql(['1', '2']);
+      });
+      pm.test('every seat, numbered 1 to 5 in each row', () => {
+          l.sections.forEach(s => s.rows.forEach(r => {
+              pm.expect(r.seats.map(seat => seat.number)).to.eql(['1', '2', '3', '4', '5']);
+          }));
+      });
+      pm.test('seat ratings', () => {
+          pm.expect(l.sections[0].rows[0].seats[0].rating).to.eql(5); // Floor A
+          pm.expect(l.sections[0].rows[1].seats[0].rating).to.eql(4); // Floor B
+      });
+      pm.test('cacheable by browsers and CDNs, with an ETag', () => {
+          pm.expect(pm.response.headers.get('Cache-Control')).to.eql('public, max-age=3600');
+          pm.expect(pm.response.headers.get('ETag')).to.match(/^"[0-9a-f]{32}"$/);
+      });
+      // The next request sends it back, to check the 304.
+      pm.collectionVariables.set('layout_etag', pm.response.headers.get('ETag'));
+    language: text/javascript
+order: 7000

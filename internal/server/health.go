@@ -21,10 +21,20 @@ type Pinger interface {
 }
 
 // healthResponse is the body of both health endpoints. It is deliberately
-// minimal: these endpoints are public, so they reveal nothing else.
+// minimal: these endpoints are public, so each check says only "ok",
+// "down" or "disabled", never an error message or an address.
 type healthResponse struct {
 	Status string `json:"status"`
+	// Checks has one entry per dependency (/readyz only).
+	Checks map[string]string `json:"checks,omitempty"`
 }
+
+// The values of a check in healthResponse.Checks.
+const (
+	checkOK       = "ok"
+	checkDown     = "down"
+	checkDisabled = "disabled" // not configured, e.g. no REDIS_URL
+)
 
 // handleHealthz answers "is the process alive?". It checks nothing else:
 // if this handler runs, the process is alive. Platforms restart the
@@ -37,23 +47,63 @@ func handleHealthz() http.HandlerFunc {
 	}
 }
 
-// handleReadyz answers "can this instance serve requests right now?" by
-// checking the database. Platforms stop sending traffic while it fails,
-// and resume when it passes again, without restarting anything.
-func handleReadyz(db Pinger) http.HandlerFunc {
+// handleReadyz answers "can this instance serve requests right now?".
+// Platforms stop sending traffic while it fails, and resume when it passes
+// again, without restarting anything.
+//
+// It checks every dependency and lists each one in "checks", but only the
+// database decides the status code: the API can't work without it. Redis is
+// only a cache, and the API works (more slowly) while it is down, so a Redis
+// outage shows as "down" in the body while the status stays 200. cache is
+// nil when Redis isn't configured.
+func handleReadyz(db, cache Pinger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 
-		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
-		defer cancel()
+		// Both checks run at the same time, so the probe takes as long as the
+		// slowest one, not the sum of them.
+		redisCheck := make(chan string, 1)
+		go func() {
+			// A panic here would crash the whole API: the Recover middleware
+			// only protects the request's own goroutine. So this goroutine
+			// recovers its own panics and reports Redis as down.
+			defer func() {
+				if p := recover(); p != nil {
+					slog.ErrorContext(r.Context(), "readiness check panicked", "dependency", "redis", "panic", p)
+					redisCheck <- checkDown
+				}
+			}()
+			if cache == nil {
+				redisCheck <- checkDisabled
+				return
+			}
+			redisCheck <- ping(r, "redis", cache)
+		}()
+		dbCheck := ping(r, "database", db)
 
-		if err := db.Ping(ctx); err != nil {
-			// The reason is logged for us, never sent to the caller.
-			slog.WarnContext(r.Context(), "readiness check failed", "error", err)
-			httpx.WriteJSON(w, r, http.StatusServiceUnavailable, healthResponse{Status: "unavailable"})
-			return
+		resp := healthResponse{Status: "ok", Checks: map[string]string{
+			"database": dbCheck,
+			"redis":    <-redisCheck,
+		}}
+		status := http.StatusOK
+		if dbCheck != checkOK {
+			resp.Status = "unavailable"
+			status = http.StatusServiceUnavailable
 		}
-
-		httpx.WriteJSON(w, r, http.StatusOK, healthResponse{Status: "ok"})
+		httpx.WriteJSON(w, r, status, resp)
 	}
+}
+
+// ping checks one dependency, with its own deadline, so a slow database
+// can't use up the time of the checks after it. The reason for a failure is
+// logged for us, never sent to the caller.
+func ping(r *http.Request, name string, p Pinger) string {
+	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+	defer cancel()
+
+	if err := p.Ping(ctx); err != nil {
+		slog.WarnContext(r.Context(), "readiness check failed", "dependency", name, "error", err)
+		return checkDown
+	}
+	return checkOK
 }

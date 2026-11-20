@@ -1,0 +1,48 @@
+$kind: http-request
+description: "Seed event 1, section Floor. Row A is the VIP release (presale open: status presale). B1 to B4 are Floor Reserved (on sale: available). B5 has no ticket for this event (unavailable)."
+url: "{{base_url}}/api/v1/events/1/sections/1"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const s = pm.response.json();
+      const seat = (row, n) => s.seats.find(x => x.row === row && x.number === String(n));
+      pm.test('200', () => pm.response.to.have.status(200));
+      pm.test('section fields', () => {
+          pm.expect(s.event_id).to.eql(1);
+          pm.expect(s.section_id).to.eql(1);
+          pm.expect(s.name).to.eql('Floor');
+          pm.expect(s.currency).to.eql('USD');
+      });
+      pm.test('every seat of the section, in map order', () => {
+          pm.expect(s.seats.map(x => x.row + x.number)).to.eql(
+              ['A1', 'A2', 'A3', 'A4', 'A5', 'B1', 'B2', 'B3', 'B4', 'B5']);
+      });
+      pm.test('row A: VIP presale, holdable with a code', () => {
+          [1, 2, 3, 4, 5].forEach(n => {
+              const x = seat('A', n);
+              pm.expect(x.status).to.eql('presale');
+              pm.expect(x.ticket_id).to.be.a('number');
+              pm.expect(x.price).to.eql(45000);
+              pm.expect(x.release.type).to.eql('vip');
+          });
+      });
+      pm.test('B1 to B4: on sale', () => {
+          [1, 2, 3, 4].forEach(n => {
+              const x = seat('B', n);
+              pm.expect(x.status).to.eql('available');
+              pm.expect(x.ticket_id).to.be.a('number');
+              pm.expect(x.price).to.eql(19900);
+              pm.expect(x.release.name).to.eql('Floor Reserved');
+          });
+      });
+      pm.test('B5 (no ticket): unavailable, and nothing hints at why', () => {
+          const x = seat('B', 5);
+          pm.expect(x.status).to.eql('unavailable');
+          ['ticket_id', 'price', 'release', 'on_sale_at'].forEach(k => pm.expect(x).to.not.have.property(k));
+      });
+      pm.test('never cached: statuses change all the time', () => {
+          pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store');
+      });
+    language: text/javascript
+order: 11000

@@ -1,0 +1,22 @@
+$kind: http-request
+description: "Seed event 3 (football): the best-rated seats (Lower Level 111 row 1, rating 5) come first."
+url: "{{base_url}}/api/v1/events/3/tickets?sort=best&limit=7"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      pm.test('200, ratings never go up', () => {
+          pm.response.to.have.status(200);
+          const ratings = b.tickets.map(t => t.rating);
+          for (let i = 1; i < ratings.length; i++) {
+              pm.expect(ratings[i]).to.be.at.most(ratings[i - 1]);
+          }
+      });
+      pm.test('rating 5 first: the Sideline Club seats', () => {
+          pm.expect(b.tickets[0].rating).to.eql(5);
+          pm.expect(b.tickets[0].release.name).to.eql('Sideline Club');
+          pm.expect(b.next_cursor).to.be.a('string');
+      });
+    language: text/javascript
+order: 22000

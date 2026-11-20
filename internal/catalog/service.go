@@ -2,33 +2,296 @@ package catalog
 
 import (
 	"context"
+	"fmt"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 )
 
-// EventReader loads event data. *Repository implements it; tests pass a fake,
-// so the business rules can be tested without a database.
+// errSectionNotFound is returned for a section that doesn't exist, and for
+// one that isn't in the event's layout.
+var errSectionNotFound = apperr.NotFound("section_not_found", "This section doesn't exist for this event")
+
+// The service's readers. *Repository implements all of them; *CachedStore
+// implements the seat map ones in front of it. Tests pass fakes, so the
+// business rules can be tested without a database.
+
+// EventReader loads everything the event page needs.
 type EventReader interface {
 	EventData(ctx context.Context, eventID int64) (EventData, error)
+}
+
+// LayoutReader loads layouts.
+type LayoutReader interface {
+	Layout(ctx context.Context, layoutID int64) (Layout, error)
+}
+
+// LayoutSectionReader loads one section of a layout. A section that isn't
+// in the layout returns errSectionNotFound.
+type LayoutSectionReader interface {
+	LayoutSection(ctx context.Context, layoutID, sectionID int64) (LayoutSection, error)
+}
+
+// EventSalesReader loads an event's sale setup (releases and windows).
+type EventSalesReader interface {
+	EventSales(ctx context.Context, eventID int64) (EventSales, error)
+}
+
+// SectionTicketsReader loads an event's tickets in one section.
+type SectionTicketsReader interface {
+	SectionTickets(ctx context.Context, eventID, sectionID int64) ([]SectionTicket, error)
+}
+
+// AvailabilityReader counts and lists the tickets buyable now, with
+// filters. These need counting and paging over many tickets, so they run in
+// SQL and are not cached (decision 13).
+type AvailabilityReader interface {
+	SectionAvailability(ctx context.Context, q AvailabilityQuery) ([]SectionAvailability, error)
+	BuyableTickets(ctx context.Context, q TicketPageQuery) ([]BuyableTicket, error)
+}
+
+// Sources is where the service reads from. main fills the seat map readers
+// with the cache (or the repository when there is no Redis); the service
+// can't tell which one it was given.
+type Sources struct {
+	Events       EventReader
+	Layouts      LayoutReader
+	Sections     LayoutSectionReader
+	Sales        EventSalesReader
+	Tickets      SectionTicketsReader
+	Availability AvailabilityReader
 }
 
 // Service applies the catalog's business rules. It knows nothing about HTTP
 // or SQL: plain values in, results or apperr errors out.
 type Service struct {
-	events EventReader
-	now    func() time.Time
+	src Sources
+	now func() time.Time
 }
 
-// NewService returns a Service reading from events. now tells the current
+// NewService returns a Service reading from src. now tells the current
 // time; main passes time.Now, tests pass a fixed time.
-func NewService(events EventReader, now func() time.Time) *Service {
-	return &Service{events: events, now: now}
+func NewService(src Sources, now func() time.Time) *Service {
+	return &Service{src: src, now: now}
+}
+
+// Layout returns a layout with all its sections and seats. Layouts are
+// public: they are the venue's map, the same for every event using them.
+func (s *Service) Layout(ctx context.Context, layoutID int64) (Layout, error) {
+	return s.src.Layouts.Layout(ctx, layoutID)
+}
+
+// SectionPage returns every seat of one section of an event, in map order,
+// each with its status as a fan sees it (see SeatView). Drafts return the
+// same not-found error as a missing event; a section outside the event's
+// layout returns errSectionNotFound.
+func (s *Service) SectionPage(ctx context.Context, eventID, sectionID int64) (SectionPage, error) {
+	sales, err := s.visibleEventSales(ctx, eventID)
+	if err != nil {
+		return SectionPage{}, err
+	}
+
+	// Only this section is loaded, never the whole layout: a stadium layout
+	// is megabytes, a section a few kilobytes. Asking within the event's
+	// layout also stops a fan asking for event 1 with a section from
+	// another venue: that returns errSectionNotFound.
+	section, err := s.src.Sections.LayoutSection(ctx, sales.LayoutID, sectionID)
+	if err != nil {
+		return SectionPage{}, err
+	}
+
+	tickets, err := s.src.Tickets.SectionTickets(ctx, eventID, sectionID)
+	if err != nil {
+		return SectionPage{}, err
+	}
+
+	page := SectionPage{EventID: eventID, SectionID: section.ID, Name: section.Name, Seats: []SeatView{}}
+	seatViews(&page, section, sales, tickets, s.now())
+	return page, nil
+}
+
+// SectionsSummary returns every section of the event's layout with how many
+// tickets matching the filters are buyable now, for coloring the map.
+// Sections with none are included, with 0.
+func (s *Service) SectionsSummary(ctx context.Context, eventID int64, f TicketFilters) (SectionsSummary, error) {
+	sales, err := s.visibleEventSales(ctx, eventID)
+	if err != nil {
+		return SectionsSummary{}, err
+	}
+	if err := checkQuantity(f.Quantity, sales.TicketLimit); err != nil {
+		return SectionsSummary{}, err
+	}
+
+	sections, err := s.src.Availability.SectionAvailability(ctx, AvailabilityQuery{
+		EventID:  eventID,
+		LayoutID: sales.LayoutID,
+		Now:      s.now(),
+		Filters:  f,
+	})
+	if err != nil {
+		return SectionsSummary{}, err
+	}
+	return SectionsSummary{EventID: eventID, Sections: sections}, nil
+}
+
+// TicketList returns one page of the tickets buyable now that match the
+// filters, in the requested order. NextCursor is set when there may be more.
+func (s *Service) TicketList(ctx context.Context, eventID int64, q TicketListQuery) (TicketList, error) {
+	// The handler never sends a limit below 1. If a caller ever did, the
+	// page logic below would index tickets[-1] and panic, so it is refused
+	// as our bug (a 500) instead.
+	if q.Limit < 1 {
+		return TicketList{}, fmt.Errorf("ticket list of event %d: limit %d, want at least 1", eventID, q.Limit)
+	}
+
+	sales, err := s.visibleEventSales(ctx, eventID)
+	if err != nil {
+		return TicketList{}, err
+	}
+	if err := checkQuantity(q.Filters.Quantity, sales.TicketLimit); err != nil {
+		return TicketList{}, err
+	}
+
+	var after *ticketCursor
+	if q.Cursor != "" {
+		c, err := decodeCursor(q.Cursor)
+		// A cursor from another event or another sort would start the page
+		// at a meaningless place, so it is refused rather than guessed at.
+		if err != nil || c.EventID != eventID || c.Sort != q.Sort {
+			return TicketList{}, errInvalidCursor
+		}
+		after = &c
+	}
+
+	// Ask for one ticket more than the page holds: if it comes back, there
+	// is a next page. This avoids a separate count query.
+	tickets, err := s.src.Availability.BuyableTickets(ctx, TicketPageQuery{
+		EventID:  eventID,
+		LayoutID: sales.LayoutID,
+		Now:      s.now(),
+		Filters:  q.Filters,
+		Sort:     q.Sort,
+		After:    after,
+		Limit:    q.Limit + 1,
+	})
+	if err != nil {
+		return TicketList{}, err
+	}
+
+	list := TicketList{EventID: eventID, Tickets: tickets}
+	if len(tickets) > q.Limit {
+		list.Tickets = tickets[:q.Limit]
+		last := list.Tickets[q.Limit-1]
+		list.NextCursor = ticketCursor{
+			EventID:    eventID,
+			Sort:       q.Sort,
+			PriceCents: last.PriceCents,
+			RatingKey:  ratingKey(last.Rating),
+			TicketID:   last.TicketID,
+		}.encode()
+	}
+	return list, nil
+}
+
+// visibleEventSales loads an event's sale setup, hiding drafts behind the
+// same not-found error as a missing event.
+func (s *Service) visibleEventSales(ctx context.Context, eventID int64) (EventSales, error) {
+	sales, err := s.src.Sales.EventSales(ctx, eventID)
+	if err != nil {
+		return EventSales{}, err
+	}
+	if sales.Status == "draft" {
+		return EventSales{}, errEventNotFound
+	}
+	return sales, nil
+}
+
+// checkQuantity refuses a quantity no fan could ever buy (decision 12).
+func checkQuantity(quantity, ticketLimit int) error {
+	if quantity <= ticketLimit {
+		return nil
+	}
+	e := apperr.Invalid("quantity_above_limit",
+		fmt.Sprintf("You can buy at most %d tickets for this event.", ticketLimit))
+	e.Fields = map[string]string{"quantity": fmt.Sprintf("must be at most %d", ticketLimit)}
+	return e
+}
+
+// seatViews fills page.Seats: one SeatView per seat of the section, in map
+// order (row by row), combining the layout, the event's releases and windows
+// at time now, and the tickets.
+func seatViews(page *SectionPage, section LayoutSection, sales EventSales, tickets []SectionTicket, now time.Time) {
+	bySeat := make(map[int64]SectionTicket, len(tickets))
+	for _, t := range tickets {
+		bySeat[t.SeatID] = t
+	}
+	releases := make(map[int64]Release, len(sales.Releases))
+	for _, r := range sales.Releases {
+		releases[r.ID] = r
+	}
+	states := windowsByRelease(sales.Windows, now)
+
+	for _, row := range section.Rows {
+		for _, seat := range row.Seats {
+			view := SeatView{SeatID: seat.ID, Row: row.Label, Number: seat.Number, Rating: seat.Rating}
+
+			ticket, hasTicket := bySeat[seat.ID]
+			var st windowState
+			if hasTicket {
+				st = states[ticket.ReleaseID]
+			}
+			view.Status = seatStatus(sales.Status, hasTicket, ticket.Status, st)
+
+			// Fill in only what the status allows (see SeatView).
+			if view.Status != SeatUnavailable {
+				release := releases[ticket.ReleaseID]
+				price := release.PriceCents
+				view.Release = &release
+				view.PriceCents = &price
+			}
+			switch view.Status {
+			case SeatAvailable, SeatPresale:
+				id := ticket.TicketID
+				view.TicketID = &id
+			case SeatNotYetOnSale:
+				opens := st.nextStart
+				view.OnSaleAt = &opens
+			}
+			page.Seats = append(page.Seats, view)
+		}
+	}
+}
+
+// seatStatus decides what a fan sees for one seat. The first rule that
+// applies wins:
+//
+//  1. the event is cancelled, the seat has no ticket, or its ticket is
+//     held or sold: unavailable;
+//  2. a public window of its release is open: available;
+//  3. only a presale window is open: presale;
+//  4. a window opens later: not_yet_on_sale;
+//  5. otherwise (no window at all, i.e. held back, or every window has
+//     closed): unavailable.
+func seatStatus(eventStatus string, hasTicket bool, ticketStatus string, st windowState) SeatStatus {
+	switch {
+	case eventStatus == "cancelled" || !hasTicket || ticketStatus != "available":
+		return SeatUnavailable
+	case st.publicOpen:
+		return SeatAvailable
+	case st.presaleOpen:
+		return SeatPresale
+	case st.later:
+		return SeatNotYetOnSale
+	default:
+		return SeatUnavailable
+	}
 }
 
 // EventPage returns the event as a fan sees it. Drafts are private to their
 // organizer, so a draft returns the same not-found error as a missing event:
 // a fan can't even tell that it exists.
 func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, error) {
-	data, err := s.events.EventData(ctx, eventID)
+	data, err := s.src.Events.EventData(ctx, eventID)
 	if err != nil {
 		return EventPage{}, err
 	}
@@ -71,10 +334,11 @@ func saleDates(windows []SaleWindow) (onSaleAt, presaleAt *time.Time) {
 
 // windowState says where a set of windows stands at one moment.
 type windowState struct {
-	publicOpen  bool // a public window is open now
-	presaleOpen bool // a presale window is open now
-	later       bool // a window opens later
-	any         bool // the release has at least one window, at any time
+	publicOpen  bool      // a public window is open now
+	presaleOpen bool      // a presale window is open now
+	later       bool      // a window opens later
+	nextStart   time.Time // when the earliest later window opens (if later)
+	any         bool      // the release has at least one window, at any time
 }
 
 // windowsByRelease groups the windows' state per release at time now.
@@ -86,6 +350,9 @@ func windowsByRelease(windows []SaleWindow, now time.Time) map[int64]windowState
 		st.any = true
 		switch {
 		case now.Before(w.StartsAt):
+			if !st.later || w.StartsAt.Before(st.nextStart) {
+				st.nextStart = w.StartsAt
+			}
 			st.later = true
 		case now.Before(w.EndsAt): // started, not ended: open now
 			if w.IsPresale {

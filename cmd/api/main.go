@@ -16,6 +16,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
@@ -80,28 +81,65 @@ func run() error {
 	limiter := ratelimit.NewMemory(cfg.RateLimit.MaxKeys)
 	go limiter.RunCleanup(ctx, time.Minute)
 
+	// The seat map is read through Redis when it is configured, and straight
+	// from Postgres when it isn't. (The event page is not cached.)
+	catalogRepo := catalog.NewRepository(pool)
+	var seatMap catalog.Store = catalogRepo
+
+	// cachePinger stays a nil interface when there is no Redis. Assigning a
+	// nil *cache.Redis to it would make it non-nil (an interface holding a
+	// nil pointer), and /readyz would call Ping on nil and panic.
+	var cachePinger server.Pinger
+	if cfg.RedisURL != "" {
+		redisCache, err := cache.NewRedis(cfg.RedisURL)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = redisCache.Close()
+			logger.Info("redis connections closed")
+		}()
+		// Not fatal: the API works without the cache, only more slowly. Ping
+		// gives up after 200ms by itself (cache.opTimeout).
+		if err := redisCache.Ping(ctx); err != nil {
+			logger.Warn("redis unreachable at startup; serving from the database until it is back", "error", err)
+		}
+
+		seatMap = catalog.NewCachedStore(catalogRepo, redisCache)
+		cachePinger = redisCache
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr(),
 		Handler: server.New(server.Deps{
 			DB:             pool,
+			Cache:          cachePinger,
 			Limiter:        limiter,
 			TrustedProxies: cfg.TrustedProxies,
 			RateLimit:      cfg.RateLimit,
 			// Only production is served over HTTPS (see SecurityHeaders).
-			HSTS: cfg.Env == "production",
+			HSTS:           cfg.Env == "production",
 			CORS:           cfg.CORS,
 			RequestTimeout: cfg.RequestTimeout,
 			// Each feature is built from the inside out:
 			// repository (database) → service (rules) → handler (HTTP).
-			Catalog: catalog.NewHandler(catalog.NewService(catalog.NewRepository(pool), time.Now)),
+			Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
+				Events:   catalogRepo,
+				Layouts:  seatMap,
+				Sections: seatMap,
+				Sales:    seatMap,
+				Tickets:  seatMap,
+				// Counting and paging run in SQL and are not cached.
+				Availability: catalogRepo,
+			}, time.Now)),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or
 		// malicious clients can hold connections open indefinitely.
-		ReadHeaderTimeout: 5 * time.Second,  // sending the request headers
-		ReadTimeout:       10 * time.Second, // reading the whole request
+		ReadHeaderTimeout: 5 * time.Second,     // sending the request headers
+		ReadTimeout:       10 * time.Second,    // reading the whole request
 		WriteTimeout:      config.WriteTimeout, // writing the response (15s); REQUEST_TIMEOUT stays below it
-		IdleTimeout:       60 * time.Second, // keeping an unused connection open
+		IdleTimeout:       60 * time.Second,    // keeping an unused connection open
 
 		// The server's own internal errors go through our logger too.
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
@@ -125,6 +163,8 @@ func run() error {
 			"cors_allowed_origins", cfg.CORS.AllowedOrigins,
 			"cors_max_age", cfg.CORS.MaxAge.String(),
 			"request_timeout", cfg.RequestTimeout.String(),
+			// Only whether it is on: the URL can contain a password.
+			"redis_cache", cfg.RedisURL != "",
 		)
 		// ErrServerClosed means Shutdown was called, which is not a failure.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

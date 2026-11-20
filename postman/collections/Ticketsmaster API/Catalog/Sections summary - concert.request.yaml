@@ -1,0 +1,31 @@
+$kind: http-request
+description: "Seed event 1: Floor has 9 tickets buyable now (5 VIP on presale + 4 Floor Reserved on sale); Lower Level 111 has none yet (its sale opens later, and Production Hold is never on sale), but is still listed so the map can grey it out."
+url: "{{base_url}}/api/v1/events/1/sections"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      const sec = name => b.sections.find(s => s.name === name);
+      pm.test('200, every section of the layout, sorted by name', () => {
+          pm.response.to.have.status(200);
+          pm.expect(b.event_id).to.eql(1);
+          pm.expect(b.currency).to.eql('USD');
+          pm.expect(b.sections.map(s => s.name)).to.eql(['Floor', 'Lower Level 111']);
+      });
+      pm.test('Floor: 9 buyable, 5 of them presale, 199.00 to 450.00', () => {
+          const f = sec('Floor');
+          pm.expect(f.available_tickets).to.eql(9);
+          pm.expect(f.presale_tickets).to.eql(5);
+          pm.expect(f.min_price).to.eql(19900);
+          pm.expect(f.max_price).to.eql(45000);
+      });
+      pm.test('Lower Level 111: nothing buyable now, prices null', () => {
+          const l = sec('Lower Level 111');
+          pm.expect(l.available_tickets).to.eql(0);
+          pm.expect(l.presale_tickets).to.eql(0);
+          pm.expect(l.min_price).to.eql(null);
+          pm.expect(l.max_price).to.eql(null);
+      });
+    language: text/javascript
+order: 16000

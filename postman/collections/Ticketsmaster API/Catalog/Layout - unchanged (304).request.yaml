@@ -1,0 +1,20 @@
+$kind: http-request
+description: "Sends back the ETag saved by the previous request, like a browser that already has this map. The layout hasn't changed, so the answer is 304 with no body. Run it after 'Layout - concert map'."
+url: "{{base_url}}/api/v1/layouts/1"
+method: GET
+headers:
+  - key: If-None-Match
+    value: "{{layout_etag}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('304 Not Modified, with no body', () => {
+          pm.response.to.have.status(304);
+          pm.expect(pm.response.text()).to.eql('');
+      });
+      pm.test('still carries the ETag and Cache-Control', () => {
+          pm.expect(pm.response.headers.get('ETag')).to.eql(pm.collectionVariables.get('layout_etag'));
+          pm.expect(pm.response.headers.get('Cache-Control')).to.eql('public, max-age=3600');
+      });
+    language: text/javascript
+order: 8000

@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Parameters are strict: a typo (min_prise) is reported rather than silently ignored, together with any other problem."
+url: "{{base_url}}/api/v1/events/1/sections?min_prise=100&release_type=gold"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json().error;
+      pm.test('400 invalid_query, every problem listed', () => {
+          pm.response.to.have.status(400);
+          pm.expect(e.code).to.eql('invalid_query');
+          pm.expect(e.fields).to.have.property('min_prise');
+          pm.expect(e.fields).to.have.property('release_type');
+      });
+    language: text/javascript
+order: 19000

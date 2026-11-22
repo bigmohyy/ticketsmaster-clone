@@ -310,7 +310,7 @@ The password hash is never sent. Every endpoint below that changes state needs a
 
 Any protected endpoint without a valid session: **401 `unauthenticated`**, the same answer for no cookie, an unknown token and an expired session (nothing to learn from the difference).
 
-**Validation (proposal)**, in each body's `Validate()`:
+**Validation (agreed 2026-11-22)**, in each body's `Validate()`:
 - `email`: trimmed and lowercased (the schema requires lowercase), at most 254 characters, a plain address (`net/mail`, no display name).
 - `password` / `new_password`: follows **NIST SP 800-63B revision 4** (agreed 2026-11-22): **at least 15 characters** (the minimum when a password is the only login factor), at most 128 (NIST asks to allow at least 64; the cap bounds the hashing work); **no composition rules** ("must contain a digit, an uppercase letter, a symbol"): NIST forbids them ("SHALL NOT"), because people meet them with predictable patterns like `Summer2024!`; digits and symbols are allowed, just never required; every printable character and Unicode allowed, Unicode-normalized (NFKC) before hashing; **checked against a list of common passwords**, kept simple for now (agreed 2026-11-22): a small list embedded in the program, plus the user's own email and name and "ticketsmaster"; checking leaked-password services (Have I Been Pwned) is a possible later upgrade; no forced periodic changes, no hints, no security questions. Length is counted in characters, not bytes.
 - `first_name`, `last_name`: trimmed, 1 to 100 characters.
@@ -321,12 +321,14 @@ Any protected endpoint without a valid session: **401 `unauthenticated`**, the s
 
 ```sql
 CREATE TABLE sessions (
-  token_hash          bytea PRIMARY KEY CHECK (length(token_hash) = 32),  -- SHA-256 of the token
+  token_hash          bytea PRIMARY KEY,      -- SHA-256 of the token
   user_id             bigint NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
-  created_at          timestamptz NOT NULL DEFAULT now(),
+  created_at          timestamptz NOT NULL,   -- from the service's clock, like the other two
   expires_at          timestamptz NOT NULL,   -- when it stops working: min(idle, absolute)
   absolute_expires_at timestamptz NOT NULL,   -- created_at + SESSION_ABSOLUTE_TIMEOUT, never moves
-  CHECK (expires_at <= absolute_expires_at)
+  CONSTRAINT sessions_token_hash_is_sha256    CHECK (length(token_hash) = 32),
+  CONSTRAINT sessions_expires_after_creation  CHECK (created_at < expires_at),
+  CONSTRAINT sessions_expires_within_limit    CHECK (expires_at <= absolute_expires_at)
 );
 CREATE INDEX sessions_user_id_idx ON sessions (user_id);       -- log out everywhere, password change
 CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup job
@@ -336,6 +338,8 @@ CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup jo
 - **Sliding:** when a request uses a session whose `expires_at` was last pushed more than an hour ago (`now + idle − expires_at > 1h`), it becomes `least(now + idle, absolute_expires_at)`. So at most one write per session per hour, and never past the 30-day limit.
 - `ON DELETE CASCADE`: deleting a user removes their sessions with them.
 - No IP or browser stored yet: the "your devices" list (Phase 4) adds them.
+- **Built (build step 2):** migration `20261122150000_sessions.sql`; queries in `db/queries/auth.sql`. **All session times come from the service's clock** and are passed in (`now`, `expires_at`, `created_at`), like the catalog's `Now`: tests put a session exactly at its expiry without waiting, and the Redis cache's expiry comes from the same clock as the check. The checks are named, so tests and errors say which rule a row broke.
+- **Queries:** users: `CreateUser` (a taken email is a unique violation on `users_email_key` → 409 `email_taken`), `GetUserByEmail` (login, with the hash), `GetUser` (`/me`, never the hash), `GetUserPasswordHash`, `UpdateUserProfile` (only the given fields), `UpdateUserPasswordHash`. Sessions: `CreateSession`, `GetSession` (valid strictly before `expires_at`), `SlideSession` (capped at the absolute limit; no row = gone), `DeleteSession`, `DeleteUserSessions` and `DeleteOtherUserSessions` (both return the deleted hashes, so their Redis entries can be deleted too), `DeleteExpiredSessions` (in batches, for the hourly job).
 
 ## 3.3 Following a logged-in request
 
@@ -411,7 +415,7 @@ RequestID → RealIP → LogRequests → Recover → SecurityHeaders → CORS
 | `RATE_LIMIT_REDIS_URL` | empty | empty = the in-memory limiter only; validated like `REDIS_URL`, never logged |
 | `RATE_LIMIT_USER`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_LOGIN` | see 3.6 | `LIMIT/PERIOD` |
 | `LOGIN_LOCKOUT_FAILURES`, `LOGIN_LOCKOUT_DURATION` | `5`, `15m` | |
-| `RATE_LIMIT_KEY_SECRET` | empty | the HMAC key for emails in rate limit keys (B5): at least 32 random bytes, base64. **Required when `RATE_LIMIT_REDIS_URL` is set**, never logged. Without the limits Redis, an empty one is replaced by a random secret at startup: in-memory keys never leave the process, so nothing has to match across restarts. **(proposal)** |
+| `RATE_LIMIT_KEY_SECRET` | empty | the HMAC key for emails in rate limit keys (B5): at least 32 random bytes, base64. **Required when `RATE_LIMIT_REDIS_URL` is set**, never logged. Without the limits Redis, an empty one is replaced by a random secret at startup: in-memory keys never leave the process, so nothing has to match across restarts. (agreed 2026-11-22) |
 | `PASSWORD_HASH_CONCURRENCY` | number of CPUs | |
 | `CORS_ALLOWED_ORIGINS` | (exists) | `.env.example` gets the dev frontend origin (agreed: `http://localhost:5173`, Vite's default) |
 
@@ -439,7 +443,7 @@ postman/…/Auth/                  signup, login (saves the token), me, patch me
 Each step is small, tested, and walked through before the next:
 
 1. **Redis rate limiting:** the `redis-limits` container, config, `ratelimit.Redis` (Lua), `Fallback`; tests against a real Redis and with Redis down; wired into `main` (behaviour for fans unchanged). ✓ (The lockout counter moved to step 5, which uses it.)
-2. **Schema:** the `sessions` migration and the sqlc queries for users and sessions.
+2. **Schema:** the `sessions` migration and the sqlc queries for users and sessions. ✓
 3. **Passwords:** argon2id hashing, checking, re-hash detection, the semaphore; tests.
 4. **Session store:** create, look up (Redis then Postgres), slide, delete one, delete all, delete all others; tests including Redis down.
 5. **Signup, login, logout, logout-all:** handlers, service, the lockout counter (fixed window, HMAC'd email key, `RATE_LIMIT_KEY_SECRET`) and limits; the first Postman requests, including the `Secure`-cookie-over-localhost check.

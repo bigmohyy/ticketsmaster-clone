@@ -168,6 +168,14 @@ type Section struct {
 	UpdatedAt   time.Time
 }
 
+type Session struct {
+	TokenHash         []byte
+	UserID            int64
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	AbsoluteExpiresAt time.Time
+}
+
 type Subcategory struct {
 	SubcategoryID   int64
 	CategoryID      int64

@@ -503,3 +503,90 @@ func equalIDs(a, b []int64) bool {
 	}
 	return true
 }
+
+// The "buyable now" rule, the filters and quantity are written twice in SQL
+// (ListSectionAvailability and ListBuyableTickets). This test fails as soon
+// as the two copies drift apart: for every filter combination, and at the
+// moments windows open and close, the summary's numbers for each section
+// must be exactly what the ticket list returns for it.
+func TestSummaryAndListAgree(t *testing.T) {
+	tx, eventID, _ := loadAvailFixture(t)
+	p := func(n int64) *int64 { return &n }
+
+	filters := map[string]catalog.TicketFilters{
+		"none":           {},
+		"min price":      {MinPriceCents: p(15000)},
+		"max price":      {MaxPriceCents: p(10000)},
+		"price range":    {MinPriceCents: p(10000), MaxPriceCents: p(20000)},
+		"vip":            {ReleaseType: "vip"},
+		"standard":       {ReleaseType: "standard"},
+		"quantity 2":     {Quantity: 2},
+		"quantity 3":     {Quantity: 3},
+		"quantity + vip": {Quantity: 2, ReleaseType: "vip"},
+		"nothing left":   {MinPriceCents: p(99999999)},
+	}
+	moments := []time.Time{availNow}
+	for _, edge := range []string{"2029-05-01T00:00:00Z", "2029-05-10T00:00:00Z", "2029-05-20T00:00:00Z", "2029-06-01T00:00:00Z"} {
+		at, err := time.Parse(time.RFC3339, edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moments = append(moments, at.Add(-time.Microsecond), at)
+	}
+
+	for _, moment := range moments {
+		svc := serviceAt(tx, moment)
+		for name, f := range filters {
+			t.Run(moment.Format(time.RFC3339Nano)+"/"+name, func(t *testing.T) {
+				summary, err := svc.SectionsSummary(context.Background(), eventID, f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				list, err := svc.TicketList(context.Background(), eventID, catalog.TicketListQuery{Filters: f, Sort: catalog.SortPrice, Limit: 100})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// What the list says, per section.
+				type stats struct {
+					count, presale int64
+					min, max       int64
+				}
+				fromList := map[int64]*stats{}
+				for _, tk := range list.Tickets {
+					s := fromList[tk.SectionID]
+					if s == nil {
+						s = &stats{min: tk.PriceCents, max: tk.PriceCents}
+						fromList[tk.SectionID] = s
+					}
+					s.count++
+					if tk.Presale {
+						s.presale++
+					}
+					s.min = min(s.min, tk.PriceCents)
+					s.max = max(s.max, tk.PriceCents)
+				}
+
+				for _, sec := range summary.Sections {
+					want := fromList[sec.SectionID]
+					if want == nil {
+						if sec.AvailableTickets != 0 || sec.MinPriceCents != nil {
+							t.Errorf("section %s: summary %+v, but the list has nothing in it", sec.Name, sec)
+						}
+						continue
+					}
+					if sec.AvailableTickets != want.count || sec.PresaleTickets != want.presale ||
+						sec.MinPriceCents == nil || *sec.MinPriceCents != want.min || *sec.MaxPriceCents != want.max {
+						t.Errorf("section %s: summary %d tickets (%d presale) %v..%v, list %d (%d presale) %d..%d",
+							sec.Name, sec.AvailableTickets, sec.PresaleTickets, sec.MinPriceCents, sec.MaxPriceCents,
+							want.count, want.presale, want.min, want.max)
+					}
+					delete(fromList, sec.SectionID)
+				}
+				if len(fromList) != 0 {
+					t.Errorf("the list has tickets in sections the summary doesn't show: %v", fromList)
+				}
+			})
+		}
+	}
+}

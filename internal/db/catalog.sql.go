@@ -147,6 +147,70 @@ func (q *Queries) GetLayout(ctx context.Context, layoutID int64) (GetLayoutRow, 
 }
 
 const listBuyableTickets = `-- name: ListBuyableTickets :many
+WITH
+  open_releases AS (
+    SELECT
+      w.release_id,
+      bool_or(w.presale_code IS NULL) AS public_open
+    FROM
+      release_windows w
+      JOIN releases r ON r.release_id = w.release_id
+    WHERE
+      r.event_id = $6
+      AND w.starts_at <= $7
+      AND w.ends_at > $7
+    GROUP BY
+      w.release_id
+  ),
+  buyable AS (
+    SELECT
+      t.ticket_id,
+      st.section_id,
+      sec.section_name,
+      st.row_label,
+      st.seat_number,
+      st.seat_rating,
+      coalesce(st.seat_rating, 0)::int AS rating_key,
+      (r.price * 100)::bigint AS price_cents,
+      coalesce(NOT o.public_open, false)::boolean AS presale,
+      r.release_id,
+      r.release_name,
+      r.release_type
+    FROM
+      tickets t
+      JOIN events e ON e.event_id = t.event_id
+      JOIN releases r ON r.release_id = t.release_id
+      JOIN open_releases o ON o.release_id = t.release_id
+      JOIN seats st ON st.seat_id = t.seat_id
+      JOIN sections sec ON sec.section_id = st.section_id
+    WHERE
+      t.event_id = $6
+      AND sec.layout_id = $8
+      AND t.ticket_status = 'available'
+      AND e.event_status <> 'cancelled'
+      AND (
+        $9::bigint IS NULL
+        OR (r.price * 100)::bigint >= $9::bigint
+      )
+      AND (
+        $10::bigint IS NULL
+        OR (r.price * 100)::bigint <= $10::bigint
+      )
+      AND (
+        $11::text IS NULL
+        OR r.release_type = $11::text
+      )
+  ),
+  big_enough AS (
+    SELECT
+      section_id
+    FROM
+      buyable
+    GROUP BY
+      section_id
+    HAVING
+      count(*) >= $12::int
+  )
 SELECT
   b.ticket_id,
   b.section_id,
@@ -161,65 +225,73 @@ SELECT
   b.release_name,
   b.release_type
 FROM
-  buyable_tickets (
-    $1::bigint,
-    $2::bigint,
-    $3::timestamptz,
-    $4::bigint,
-    $5::bigint,
-    $6::text,
-    $7::int
-  ) b
+  buyable b
+  JOIN big_enough USING (section_id)
 WHERE
-  $8::bigint IS NULL
-  OR CASE $9::text
-    WHEN 'price' THEN (b.price_cents, b.ticket_id) > ($10::bigint, $8::bigint)
-    WHEN '-price' THEN (b.price_cents, b.ticket_id) < ($10::bigint, $8::bigint)
-    WHEN 'best' THEN b.rating_key < $11::int
+  $1::bigint IS NULL
+  OR CASE $2::text
+    WHEN 'price' THEN (b.price_cents, b.ticket_id) > ($3::bigint, $1::bigint)
+    WHEN '-price' THEN (b.price_cents, b.ticket_id) < ($3::bigint, $1::bigint)
+    WHEN 'best' THEN b.rating_key < $4::int
     OR (
-      b.rating_key = $11::int
-      AND (b.price_cents, b.ticket_id) > ($10::bigint, $8::bigint)
+      b.rating_key = $4::int
+      AND (b.price_cents, b.ticket_id) > ($3::bigint, $1::bigint)
     )
     ELSE false -- an unknown sort returns nothing rather than a wrong page
   END
 ORDER BY
   CASE
-    WHEN $9::text = 'price' THEN b.price_cents
+    WHEN $2::text = 'price' THEN b.price_cents
   END ASC,
   CASE
-    WHEN $9::text = '-price' THEN b.price_cents
+    WHEN $2::text = '-price' THEN b.price_cents
   END DESC,
   CASE
-    WHEN $9::text = '-price' THEN b.ticket_id
+    WHEN $2::text = '-price' THEN b.ticket_id
   END DESC,
   CASE
-    WHEN $9::text = 'best' THEN b.rating_key
+    WHEN $2::text = 'best' THEN b.rating_key
   END DESC,
   CASE
-    WHEN $9::text = 'best' THEN b.price_cents
+    WHEN $2::text = 'best' THEN b.price_cents
   END ASC,
   b.ticket_id ASC
 LIMIT
-  $12::int
+  $5::int
 `
 
 type ListBuyableTicketsParams struct {
-	EventID     int64
-	LayoutID    int64
-	Now         time.Time
-	MinPrice    *int64
-	MaxPrice    *int64
-	ReleaseType *string
-	Quantity    int32
 	AfterID     *int64
 	Sort        string
 	AfterPrice  *int64
 	AfterRating *int32
 	RowLimit    int32
+	EventID     int64
+	Now         time.Time
+	LayoutID    int64
+	MinPrice    *int64
+	MaxPrice    *int64
+	ReleaseType *string
+	Quantity    int32
 }
 
-// ListBuyableTickets returns one page of the tickets buyable now (the
-// buyable_tickets function, shared with ListSectionAvailability), sorted by
+type ListBuyableTicketsRow struct {
+	TicketID    int64
+	SectionID   int64
+	SectionName string
+	RowLabel    string
+	SeatNumber  string
+	SeatRating  *int16
+	RatingKey   int32
+	PriceCents  int64
+	Presale     bool
+	ReleaseID   int64
+	ReleaseName string
+	ReleaseType string
+}
+
+// ListBuyableTickets returns one page of the tickets buyable now (the same
+// rule and filters as ListSectionAvailability, copied: see there), sorted by
 // sort ('price', '-price' or 'best') with ticket_id as the tie-breaker, so
 // the order is total and paging never skips or repeats a ticket.
 //
@@ -239,28 +311,28 @@ type ListBuyableTicketsParams struct {
 //
 // 'best' is the highest seat rating first (no rating counts as 0, i.e. last),
 // then the lowest price.
-func (q *Queries) ListBuyableTickets(ctx context.Context, arg ListBuyableTicketsParams) ([]BuyableTicket, error) {
+func (q *Queries) ListBuyableTickets(ctx context.Context, arg ListBuyableTicketsParams) ([]ListBuyableTicketsRow, error) {
 	rows, err := q.db.Query(ctx, listBuyableTickets,
-		arg.EventID,
-		arg.LayoutID,
-		arg.Now,
-		arg.MinPrice,
-		arg.MaxPrice,
-		arg.ReleaseType,
-		arg.Quantity,
 		arg.AfterID,
 		arg.Sort,
 		arg.AfterPrice,
 		arg.AfterRating,
 		arg.RowLimit,
+		arg.EventID,
+		arg.Now,
+		arg.LayoutID,
+		arg.MinPrice,
+		arg.MaxPrice,
+		arg.ReleaseType,
+		arg.Quantity,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []BuyableTicket
+	var items []ListBuyableTicketsRow
 	for rows.Next() {
-		var i BuyableTicket
+		var i ListBuyableTicketsRow
 		if err := rows.Scan(
 			&i.TicketID,
 			&i.SectionID,
@@ -646,28 +718,66 @@ func (q *Queries) ListLayoutSeats(ctx context.Context, layoutID int64) ([]ListLa
 
 const listSectionAvailability = `-- name: ListSectionAvailability :many
 WITH
+  open_releases AS (
+    SELECT
+      w.release_id,
+      bool_or(w.presale_code IS NULL) AS public_open
+    FROM
+      release_windows w
+      JOIN releases r ON r.release_id = w.release_id
+    WHERE
+      r.event_id = $2
+      AND w.starts_at <= $3
+      AND w.ends_at > $3
+    GROUP BY
+      w.release_id
+  ),
+  buyable AS (
+    SELECT
+      st.section_id,
+      (r.price * 100)::bigint AS price_cents,
+      NOT o.public_open AS presale
+    FROM
+      tickets t
+      JOIN events e ON e.event_id = t.event_id
+      JOIN releases r ON r.release_id = t.release_id
+      JOIN open_releases o ON o.release_id = t.release_id
+      JOIN seats st ON st.seat_id = t.seat_id
+      JOIN sections sec ON sec.section_id = st.section_id
+    WHERE
+      t.event_id = $2
+      AND sec.layout_id = $1
+      AND t.ticket_status = 'available'
+      AND e.event_status <> 'cancelled'
+      AND (
+        $4::bigint IS NULL
+        OR (r.price * 100)::bigint >= $4::bigint
+      )
+      AND (
+        $5::bigint IS NULL
+        OR (r.price * 100)::bigint <= $5::bigint
+      )
+      AND (
+        $6::text IS NULL
+        OR r.release_type = $6::text
+      )
+  ),
   per_section AS (
     SELECT
-      b.section_id,
+      section_id,
       count(*) AS available_tickets,
       count(*) FILTER (
         WHERE
-          b.presale
+          presale
       ) AS presale_tickets,
-      min(b.price_cents)::bigint AS min_price,
-      max(b.price_cents)::bigint AS max_price
+      min(price_cents)::bigint AS min_price,
+      max(price_cents)::bigint AS max_price
     FROM
-      buyable_tickets (
-        $2::bigint,
-        $1::bigint,
-        $3::timestamptz,
-        $4::bigint,
-        $5::bigint,
-        $6::text,
-        $7::int
-      ) b
+      buyable
     GROUP BY
-      b.section_id
+      section_id
+    HAVING
+      count(*) >= $7::int
   )
 SELECT
   s.section_id,
@@ -680,7 +790,7 @@ FROM
   sections s
   LEFT JOIN per_section p ON p.section_id = s.section_id
 WHERE
-  s.layout_id = $1::bigint
+  s.layout_id = $1
 ORDER BY
   s.section_name,
   s.section_id
@@ -709,9 +819,21 @@ type ListSectionAvailabilityRow struct {
 // matching tickets are buyable now, how many of those need a presale code,
 // and their price range. Sections with none come back with 0 and NULLs.
 //
-// The "buyable now" rule, the filters and quantity are all in the
-// buyable_tickets function (see its migration), shared with
-// ListBuyableTickets, so the map and the list can't disagree.
+// The "buyable now" rule (open_releases and buyable below), the filters and
+// quantity are written twice: here and in ListBuyableTickets (decided
+// 2026-11-21: two copies for now, rather than a shared SQL function, which
+// sqlc 1.29 can't type without a workaround). A change to one must be made
+// to the other, and to the Go rule in service.go (seatStatus). Database
+// tests check all three agree: the summary's counts against the list, and
+// SQL against Go, including when a window opens or closes.
+//   - the ticket is 'available' and the event is not cancelled;
+//   - its seat is in the event's layout;
+//   - its release has a window open at now: starts_at <= now < ends_at;
+//   - it is a presale ticket when only presale windows are open (a public
+//     window open at the same time wins).
+//
+// Filters are optional: NULL means "no filter". quantity keeps only
+// sections with at least that many matching tickets (1 = no filter).
 func (q *Queries) ListSectionAvailability(ctx context.Context, arg ListSectionAvailabilityParams) ([]ListSectionAvailabilityRow, error) {
 	rows, err := q.db.Query(ctx, listSectionAvailability,
 		arg.LayoutID,

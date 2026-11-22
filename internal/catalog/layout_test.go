@@ -61,12 +61,15 @@ func (f *fakeStore) SectionTickets(context.Context, int64, int64) ([]SectionTick
 }
 
 // fakeCache is an in-memory Cache. getErr and setErr make it act like a
-// Redis that is down.
+// Redis that is down. setManyErr makes SetMany fail partway: it stores
+// every value and still returns the error, the worst case of a pipeline
+// whose answer was lost.
 type fakeCache struct {
 	data         map[string][]byte
 	ttls         map[string]time.Duration // time left per key
 	getErr       error
 	setErr       error
+	setManyErr   error
 	setCalls     int // calls to Set, failed ones included
 	setManyCalls int // round trips used by SetMany
 }
@@ -100,7 +103,7 @@ func (c *fakeCache) SetMany(_ context.Context, values map[string][]byte, ttl tim
 		c.data[k] = v
 		c.setTTL(k, ttl)
 	}
-	return nil
+	return c.setManyErr
 }
 
 // TTL returns the time left as stored by Set/SetMany (or set by a test):

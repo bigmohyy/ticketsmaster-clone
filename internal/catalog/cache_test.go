@@ -210,6 +210,7 @@ func TestCacheKeys(t *testing.T) {
 	tests := map[string]string{
 		layoutCacheKey(1):            "catalog:layout:v1:1",
 		layoutSectionCacheKey(1, 2):  "catalog:layout-section:v1:1:2",
+		layoutWarmMarkerKey(1):       "catalog:layout-warm:v1-v1:1",
 		eventSalesCacheKey(1):        "catalog:event-sales:v2:1",
 		sectionTicketsCacheKey(1, 2): "catalog:section-tickets:v1:1:2",
 	}
@@ -223,20 +224,28 @@ func TestCacheKeys(t *testing.T) {
 func TestWarmLayoutReloadsOnlyWhenAboutToExpire(t *testing.T) {
 	tests := []struct {
 		name         string
-		cached       bool
-		left         time.Duration
+		marker       bool          // the worker's marker is cached
+		left         time.Duration // time left on the marker
+		fanLayout    bool          // a fan's request cached the layout (24h), without its sections
 		wantReloaded bool
 	}{
-		{"not cached", false, 0, true},
-		{"cached, little time left", true, time.Hour, true},
-		{"cached for long enough", true, 20 * time.Hour, false},
+		{"nothing cached", false, 0, false, true},
+		{"marker with little time left", true, time.Hour, false, true},
+		{"marker with long enough left", true, 20 * time.Hour, false, false},
+		// The bug the marker fixes: the layout key alone looks fresh, but
+		// the sections were never cached.
+		{"a fan cached the layout, no marker", false, 0, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newFakeCache()
-			if tt.cached {
+			if tt.marker {
+				c.data[layoutWarmMarkerKey(1)] = []byte("1")
+				c.setTTL(layoutWarmMarkerKey(1), tt.left)
+			}
+			if tt.fanLayout {
 				c.data[layoutCacheKey(1)] = []byte(`{"ID":1}`)
-				c.setTTL(layoutCacheKey(1), tt.left)
+				c.setTTL(layoutCacheKey(1), 24*time.Hour)
 			}
 			store := &fakeStore{layout: testLayout()}
 
@@ -248,5 +257,41 @@ func TestWarmLayoutReloadsOnlyWhenAboutToExpire(t *testing.T) {
 				t.Errorf("reloaded = %v, database reads = %d; want reloaded = %v", reloaded, store.calls["Layout"], tt.wantReloaded)
 			}
 		})
+	}
+}
+
+// RefreshLayout writes the marker after the layout and every section, with
+// the same lifetime, so a fresh marker proves all of them were written.
+func TestRefreshLayoutWritesTheMarker(t *testing.T) {
+	c := newFakeCache()
+	if err := NewCachedStore(&fakeStore{layout: testLayout()}, c).RefreshLayout(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{layoutWarmMarkerKey(1), layoutCacheKey(1), layoutSectionCacheKey(1, 1)} {
+		if _, ok := c.data[key]; !ok {
+			t.Errorf("%s was not written", key)
+		}
+		if c.ttls[key] != layoutCacheTTL {
+			t.Errorf("%s lives %s, want %s like the others", key, c.ttls[key], layoutCacheTTL)
+		}
+	}
+	if c.setManyCalls != 1 || c.setCalls != 1 {
+		t.Errorf("%d SetMany and %d Set calls, want 1 of each: the entries, then the marker", c.setManyCalls, c.setCalls)
+	}
+}
+
+// SetMany is not all-or-nothing. When it fails, some sections may be
+// missing, so the marker must not be written: the worker would then skip
+// the layout for 12 hours with sections missing.
+func TestRefreshLayoutWritesNoMarkerAfterAFailedWrite(t *testing.T) {
+	c := newFakeCache()
+	c.setManyErr = errors.New("redis: i/o timeout")
+
+	err := NewCachedStore(&fakeStore{layout: testLayout()}, c).RefreshLayout(context.Background(), 1)
+	if !errors.Is(err, c.setManyErr) {
+		t.Errorf("RefreshLayout err = %v, want the SetMany error", err)
+	}
+	if _, ok := c.data[layoutWarmMarkerKey(1)]; ok {
+		t.Error("the marker was written although the entries may not all have been")
 	}
 }

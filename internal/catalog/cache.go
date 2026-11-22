@@ -55,7 +55,9 @@ const (
 // Cache key versions. Bump one whenever its type's fields change, so new
 // code never reads entries in the old format: they are never asked for
 // again and expire on their own. LayoutSection is part of Layout, so a
-// change to it bumps both layout versions.
+// change to it bumps both layout versions. The worker's warm marker has
+// both layout versions in its key, so bumping either one also makes the
+// old marker invisible, and the new entries are written at once.
 const (
 	layoutCacheVersion         = "v1"
 	layoutSectionCacheVersion  = "v1"
@@ -102,17 +104,21 @@ func (c *CachedStore) LayoutSection(ctx context.Context, layoutID, sectionID int
 // so a layout that passes the check can't expire during one.
 const layoutRefreshBelow = 12 * time.Hour
 
-// WarmLayout makes sure a layout and its sections are cached for at least
-// layoutRefreshBelow more. It reloads them (RefreshLayout) only when the
-// layout entry is missing or has less time left, so the worker, which runs
-// every minute for each sale opening soon, doesn't re-read a whole stadium
-// from Postgres every time. reloaded says whether it did.
+// WarmLayout makes sure a layout and all its sections are cached for at
+// least layoutRefreshBelow more. It reloads them (RefreshLayout) only when
+// the worker's marker is missing or has less time left, so the worker,
+// which runs every minute for each sale opening soon, doesn't re-read a
+// whole stadium from Postgres every time. reloaded says whether it did.
 //
-// Only the layout's own entry is checked. If Redis evicted a single
-// section (LFU), that section is reloaded by the first request needing it.
-// If the TTL can't be read, it reloads anyway.
+// It checks the marker, not the layout's own key (decided 2026-11-22): a
+// fan's GET /layouts caches the layout without its sections, so a fresh
+// layout key doesn't mean the sections are cached. Only RefreshLayout
+// writes the marker, right after the layout and every section were all
+// written, so a fresh marker does. If Redis evicted one section later (LFU), the first
+// request needing it reloads it; if it evicted the marker, everything is
+// reloaded, the safe direction. If the TTL can't be read, it reloads too.
 func (c *CachedStore) WarmLayout(ctx context.Context, layoutID int64) (reloaded bool, err error) {
-	left, found, err := c.cache.TTL(ctx, layoutCacheKey(layoutID))
+	left, found, err := c.cache.TTL(ctx, layoutWarmMarkerKey(layoutID))
 	if err == nil && found && left >= layoutRefreshBelow {
 		return false, nil
 	}
@@ -125,8 +131,14 @@ func (c *CachedStore) WarmLayout(ctx context.Context, layoutID int64) (reloaded 
 // opens (cache warming), so the opening rush starts with a warm cache and
 // the entries can't expire in the middle of it.
 //
-// All the entries are written in one round trip (SetMany): a stadium has
-// about 150 sections, and this runs every minute before a sale.
+// The entries are written in one round trip (SetMany): a stadium has about
+// 150 sections, and this runs every minute before a sale.
+//
+// Then, only if all of them were written, the worker's marker (see
+// WarmLayout): SetMany is not all-or-nothing, and a marker saved next to
+// half the sections would make the worker skip this layout for 12 hours.
+// The marker is written a moment after the others, so it outlives them by
+// that moment; WarmLayout reloads 12 hours early, so that never matters.
 func (c *CachedStore) RefreshLayout(ctx context.Context, layoutID int64) error {
 	layout, err := c.next.Layout(ctx, layoutID)
 	if err != nil {
@@ -142,7 +154,11 @@ func (c *CachedStore) RefreshLayout(ctx context.Context, layoutID int64) error {
 			return err
 		}
 	}
-	return c.cache.SetMany(ctx, values, layoutCacheTTL)
+	if err := c.cache.SetMany(ctx, values, layoutCacheTTL); err != nil {
+		return err
+	}
+	// Its value doesn't matter, only that it exists and how long it has left.
+	return c.cache.Set(ctx, layoutWarmMarkerKey(layoutID), []byte("1"), layoutCacheTTL)
 }
 
 // EventSales returns an event's sale setup, from the cache when it holds it.
@@ -249,6 +265,14 @@ func encode[T any](key string, v T) ([]byte, error) {
 // layoutCacheKey is e.g. "catalog:layout:v1:1".
 func layoutCacheKey(layoutID int64) string {
 	return "catalog:layout:" + layoutCacheVersion + ":" + strconv.FormatInt(layoutID, 10)
+}
+
+// layoutWarmMarkerKey is e.g. "catalog:layout-warm:v1-v1:1": written only
+// by the worker, once it has cached layout 1 and all its sections. Its
+// version is the layout's and the section's together (see the versions).
+func layoutWarmMarkerKey(layoutID int64) string {
+	return "catalog:layout-warm:" + layoutCacheVersion + "-" + layoutSectionCacheVersion + ":" +
+		strconv.FormatInt(layoutID, 10)
 }
 
 // layoutSectionCacheKey is e.g. "catalog:layout-section:v1:1:2" (layout 1,

@@ -35,7 +35,7 @@ Limited responses: `429`, `Retry-After` in seconds, and error code `rate_limited
 | 0 | `/healthz`, `/readyz`, payment webhook (signature-checked instead) | | exempt | ✓ health |
 | 1 | Every request, all clients together | none | `RATE_LIMIT_GLOBAL` 1000/1s and `RATE_LIMIT_GLOBAL_CONCURRENCY` 500 in progress | ✓ |
 | 2 | Every request, anonymous | IP (`/64`) | `RATE_LIMIT_ANONYMOUS` 600/1m | ✓ |
-| 2 | Every request, logged in | user | `RATE_LIMIT_USER` | step 3 |
+| 2 | Every request, logged in | user | `RATE_LIMIT_USER` (1200/1m) | step 3 |
 | 3 | Specific actions (below) | per action | one env variable each | with each feature |
 
 Tier 3 rules are added and reviewed with their feature. Failures-only rules use `Peek` before the action, `Allow` on failure, `Reset` on success; all others count every attempt.
@@ -43,7 +43,7 @@ Tier 3 rules are added and reviewed with their feature. Failures-only rules use 
 | Endpoint | Counts | Key | Phase |
 |---|---|---|---|
 | `POST /auth/signup` | attempts | IP | 1 (step 3) |
-| `POST /auth/login`, `POST /organizer/auth/login` | attempts by IP; **failures** with a timed lockout (keying to decide: email + IP vs email) | IP; email + IP; email | 1 (step 3) |
+| `POST /auth/login`, `POST /organizer/auth/login` | attempts by IP; **failures** with a timed lockout | IP; email + IP (decided 2026-11-22) | 1 (step 3) |
 | `POST /holds` | attempts; **wrong presale codes**; holds per event (seat spinning) | user; user + event | 1 (step 4) |
 | `PATCH /holds/{hold_id}` | attempts | user | 1 (step 4) |
 | `POST /payments` | attempts | user | 1 (step 5) |
@@ -59,8 +59,9 @@ Tier 3 rules are added and reviewed with their feature. Failures-only rules use 
 | Method | Path | Purpose | Phase |
 |---|---|---|---|
 | POST | `/api/v1/auth/signup` | Create a user. Returns `201`. | 1 |
-| POST | `/api/v1/auth/login` | Returns tokens | 1 |
-| POST | `/api/v1/auth/logout` | Ends the session on the server | 1 |
+| POST | `/api/v1/auth/login` | Starts a session (cookie) | 1 |
+| POST | `/api/v1/auth/logout` | Ends this device's session | 1 |
+| POST | `/api/v1/auth/logout-all` | Ends every session of the user | 1 |
 | GET | `/api/v1/me` | My profile | 1 |
 | PATCH | `/api/v1/me` | Edit my profile | 1 |
 
@@ -270,8 +271,176 @@ Every organizer request checks that the resource belongs to the signed-in organi
 
 - **Artists and teams:** created by organizers, or by a platform admin (`/admin/...`)?
 - **`/me` for orders and tickets:** keep as is, or move to `/me/orders` and `/me/tickets`?
-- **Token refresh and password reset:** add `POST /auth/refresh` and the password reset pair.
+- **Password reset:** add the password reset pair. (Token refresh is not needed: sessions are stateful with a sliding lifetime, see "Decided: fan auth".)
 - **Insurance and delivery method:** drop, or add later as order fields.
+
+# Decided: fan auth (2026-11-22, step 3)
+
+1. **Stateful sessions in a cookie.** Login creates a session on the server; the cookie holds only a random token (32 bytes from `crypto/rand`, base64url) that points to it. No JWT.
+2. **Cookie:** `HttpOnly` (page JavaScript can't read it), `Secure` (HTTPS only), `SameSite=Strict` (never sent on requests started by another site), `Path=/`, no `Domain` (only our own host). Named **`__Host-session`**: with the `__Host-` prefix the browser itself enforces `Secure`, `Path=/` and no `Domain`, so no subdomain can plant or overwrite it.
+3. **CSRF protection:** `SameSite=Strict`, plus an `Origin` check on every state-changing request (`POST`, `PUT`, `PATCH`, `DELETE`) that carries the session cookie. It **fails closed**: a missing `Origin`, or one not in the allowed list, is refused (`403`). The allowed list is the one in config, `CORS_ALLOWED_ORIGINS`, shared by CORS and this check; development includes the local frontend's origin. CORS sends `Access-Control-Allow-Credentials` for those origins only. Postman requests that change state send an `Origin` header. **Postman and curl send the cookie by hand** (decided 2026-11-22): the login request's test script saves the token from `Set-Cookie` into a collection variable, and later requests send `Cookie: __Host-session={{session_token}}` themselves, so plain `http://localhost` works without relaxing `Secure` on the server.
+4. **Where sessions live (A3):** Postgres `sessions` table is the truth (new migration), with a Redis cache in front for the per-request lookup. Only a **SHA-256 hash** of the token is stored, in Postgres and in the Redis key, so a leaked copy of either can't be used to log in. Logout deletes the row, then the cache key. If Redis is down, the lookup reads Postgres (Redis stays optional).
+5. **Lifetime (B2): sliding.** An idle timeout and an absolute limit, set in config: `SESSION_IDLE_TIMEOUT` (default `168h`, 7 days) and `SESSION_ABSOLUTE_TIMEOUT` (default `720h`, 30 days); idle must not exceed absolute. Activity pushes the expiry forward, written at most once an hour, not on every request. A **new token at every login** (prevents session fixation). Changing the password or email asks for the current password. No refresh tokens.
+6. **Passwords: argon2id** with OWASP's settings (m=19 MiB, t=2, p=1), stored in the standard `$argon2id$v=19$m=…,t=…,p=…$salt$hash` format with a constant-time compare. A small semaphore caps how many hashes run at once (each needs 19 MiB). On login, a hash made with older settings is re-hashed. An unknown email still runs one hash against a dummy, so login takes the same time either way and doesn't reveal which emails have accounts.
+7. **Logout and revocation:** log out this device (delete the session, send an expired cookie); log out everywhere (delete all of the user's sessions); a password change ends all the user's *other* sessions; an hourly worker job deletes expired sessions. Sessions are deleted, not marked revoked. A "your devices" list comes in Phase 4.
+8. **Rate limiting moves to Redis** (decided 2026-11-22), so limits are shared by every API server and survive restarts. Built **first in step 3**, before the login limits that use it. Login lockout is keyed by **email + IP** (email alone would let anyone lock a fan out). If that Redis is down or full, the limiter **falls back to the in-memory limiter** (capped at `RATE_LIMIT_MAX_KEYS` buckets), so limits stay on, per server, and the API stays up (decided 2026-11-22). Limits live in **their own Redis, `redis-limits`** (decided 2026-11-22), because the cache Redis evicts least-used keys and a lockout key is exactly that: `noeviction` (when full it refuses writes, and the limiter falls back to memory), `maxmemory 128mb` (worst case ≈ 1000 new keys/s × 15 min × ~100 bytes ≈ 90 MB), and **AOF persistence saved every second** (`appendonly yes`, `appendfsync everysec`, a Docker volume), so counters and lockouts survive a restart; a crash loses at most the last second of counts. Counters are never written to Postgres. Configured by `RATE_LIMIT_REDIS_URL`.
+
+# Step 3 design: fan auth (2026-11-22, for review)
+
+Everything in "Decided: fan auth" above is agreed. This section turns it into a buildable design. Items marked **(proposal)** are new details for review; change any of them before code starts.
+
+## 3.1 Endpoints
+
+All under `/api/v1`, JSON in and out. `user` in a response is always:
+
+```json
+{"user_id": 42, "email": "fan@example.com", "first_name": "Mohy", "last_name": "Fan", "created_at": "2026-11-22T10:00:00Z"}
+```
+
+The password hash is never sent. Every endpoint below that changes state needs an allowed `Origin` when it carries the session cookie (403 `origin_not_allowed` otherwise).
+
+| Endpoint | Auth | Body | Success | Errors |
+|---|---|---|---|---|
+| `POST /auth/signup` | none | `email`, `password`, `first_name`, `last_name` | **201** `{"user": …}` + `Set-Cookie` (signup also logs in, agreed) | 400 `invalid_body` / validation `fields`; **409 `email_taken`** (agreed); 429 `rate_limited` |
+| `POST /auth/login` | none | `email`, `password` | **200** `{"user": …}` + `Set-Cookie` (a new session every time) | **401 `invalid_credentials`** (same for unknown email and wrong password); 429 `login_locked` + `Retry-After`; 429 `server_busy` (hashing cap full, `Retry-After: 1`) |
+| `POST /auth/logout` | cookie, if any | none | **204** + expired cookie. Also 204 with no or an unknown cookie: logging out is always safe to repeat. | — |
+| `POST /auth/logout-all` | **required** | none | **204** + expired cookie; every session of the user is deleted (D2) | 401 `unauthenticated` |
+| `GET /me` | **required** | — | **200** `{"user": …}` | 401 `unauthenticated` |
+| `PATCH /me` | **required** | any of `first_name`, `last_name`, `email`, `new_password`; **`current_password` required with `email` or `new_password`** | **200** `{"user": …}`; a password change ends the user's *other* sessions (D3) | 400 validation; 403 `wrong_current_password` (agreed); 409 `email_taken` |
+
+Any protected endpoint without a valid session: **401 `unauthenticated`**, the same answer for no cookie, an unknown token and an expired session (nothing to learn from the difference).
+
+**Validation (proposal)**, in each body's `Validate()`:
+- `email`: trimmed and lowercased (the schema requires lowercase), at most 254 characters, a plain address (`net/mail`, no display name).
+- `password` / `new_password`: follows **NIST SP 800-63B revision 4** (agreed 2026-11-22): **at least 15 characters** (the minimum when a password is the only login factor), at most 128 (NIST asks to allow at least 64; the cap bounds the hashing work); **no composition rules** ("must contain a digit, an uppercase letter, a symbol"): NIST forbids them ("SHALL NOT"), because people meet them with predictable patterns like `Summer2024!`; digits and symbols are allowed, just never required; every printable character and Unicode allowed, Unicode-normalized (NFKC) before hashing; **checked against a list of common passwords**, kept simple for now (agreed 2026-11-22): a small list embedded in the program, plus the user's own email and name and "ticketsmaster"; checking leaked-password services (Have I Been Pwned) is a possible later upgrade; no forced periodic changes, no hints, no security questions. Length is counted in characters, not bytes.
+- `first_name`, `last_name`: trimmed, 1 to 100 characters.
+
+**Accepted trade-off (agreed):** `409 email_taken` on signup tells a visitor that an email has an account. The usual fix is to email the owner instead, and we have no email service yet. The signup rate limit (by IP) slows anyone collecting emails this way.
+
+## 3.2 The `sessions` table (new migration)
+
+```sql
+CREATE TABLE sessions (
+  token_hash          bytea PRIMARY KEY CHECK (length(token_hash) = 32),  -- SHA-256 of the token
+  user_id             bigint NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  expires_at          timestamptz NOT NULL,   -- when it stops working: min(idle, absolute)
+  absolute_expires_at timestamptz NOT NULL,   -- created_at + SESSION_ABSOLUTE_TIMEOUT, never moves
+  CHECK (expires_at <= absolute_expires_at)
+);
+CREATE INDEX sessions_user_id_idx ON sessions (user_id);       -- log out everywhere, password change
+CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup job
+```
+
+- **One expiry to check:** `expires_at` is always the earlier of "idle limit" and "absolute limit", so every check is just `expires_at > now()`.
+- **Sliding:** when a request uses a session whose `expires_at` was last pushed more than an hour ago (`now + idle − expires_at > 1h`), it becomes `least(now + idle, absolute_expires_at)`. So at most one write per session per hour, and never past the 30-day limit.
+- `ON DELETE CASCADE`: deleting a user removes their sessions with them.
+- No IP or browser stored yet: the "your devices" list (Phase 4) adds them.
+
+## 3.3 Following a logged-in request
+
+```
+cookie __Host-session=<token>
+  → SHA-256 → hash
+  → Redis GET auth:session:v1:<hash hex>
+       hit  → {user_id, expires_at}
+       miss → Postgres: SELECT … WHERE token_hash = $1 AND expires_at > now()
+              → found: Redis SET with TTL = min(5 min, time until expires_at)   (agreed: 5 min)
+              → not found: no session (nothing is cached for unknown tokens)
+  → expired?            → no session
+  → due for sliding?    → Postgres UPDATE expires_at, then Redis DEL (the next request caches the new value)
+  → the user ID goes into the request context (reqctx.WithUserID)
+```
+
+- **The 5-minute cache TTL (agreed)** caps the one race explicit deletes can't stop: a request reading Postgres just before a logout and caching what it read just after. Logout and the other deletes always remove the Postgres row first, then the Redis key.
+- Redis down or failing: read Postgres every time (Redis stays optional), as the catalog does.
+- The user ID is stored in `reqctx`, next to the request ID and client IP, so platform code (logging, rate limiting) can read it without importing the `auth` package. Request log lines gain `user_id` (agreed). Services use it for **authorization**: every query on a fan's own data filters by it (`WHERE user_id = $me`), so someone else's hold or order answers 404.
+
+## 3.4 Middleware
+
+New middlewares, and where they go in the existing chain:
+
+```
+RequestID → RealIP → LogRequests → Recover → SecurityHeaders → CORS
+  → CheckOrigin (new)   POST/PUT/PATCH/DELETE carrying the session cookie: Origin must be in CORS_ALLOWED_ORIGINS, else 403
+  → LoadSession (new)   a valid session puts the user ID in the context; a missing or bad one does NOT reject
+  → GlobalLimit → RateLimit (now keyed ByClient: user ID when logged in, IP otherwise) → EndPreflight → Timeout
+  → routes; protected ones are in a group with RequireUser (new): no user in the context → 401 unauthenticated
+```
+
+- **CheckOrigin before LoadSession:** a forged request is refused before any session work is done.
+- **LoadSession before the rate limiter:** so logged-in fans are limited per user (`RATE_LIMIT_USER`) and not per IP. A whole office behind one IP isn't limited as one person.
+- **LoadSession doesn't reject** (public pages work with or without a login); **RequireUser** rejects, only on protected routes.
+- CORS gains `AllowCredentials: true`, still only for the allowed origins.
+
+## 3.5 Passwords (`internal/auth/password.go`)
+
+- `HashPassword(pw) → "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>"`: a 16-byte random salt, a 32-byte key.
+- `CheckPassword(pw, encoded) → (ok, needsRehash)`: reads the settings from the stored string, compares with `subtle.ConstantTimeCompare`, and reports when the stored settings are older than the current ones (login then saves a fresh hash).
+- **Semaphore:** at most `PASSWORD_HASH_CONCURRENCY` hashes at once (agreed: default = the number of CPUs). When it's full, the request gets **429 `server_busy`** with `Retry-After: 1` at once, instead of waiting and piling up memory.
+- **Unknown email at login:** `CheckPassword` runs against a fixed dummy hash, then the answer is the same 401 `invalid_credentials`.
+
+## 3.6 Rate limiting in Redis
+
+- **`ratelimit.Redis`** implements the existing `Limiter` interface (`Allow` / `Peek` / `Reset`) with the same token bucket, as **one Lua script** per call, so the read-refill-take is atomic even with several API servers. Keys `rl:v1:<rule>:<key>`, each expiring once its bucket would be full again (a full bucket and a missing key mean the same).
+- **`ratelimit.Fallback`** wraps it (a decorator again): it calls Redis and, on any error (down, full, timeout), answers from the in-memory limiter and logs a warning. The middleware sees one `Limiter` and doesn't know which answered.
+- **Login lockout: a fixed-window counter, not a token bucket** (agreed). A token bucket would *throttle* (one more guess every few minutes); the decision was a *fixed-time lockout*. So: each failed login for an email + IP does `INCR` on `rl:v1:login_fail:<hash(email)>:<ip key>` with a 15-minute expiry set on the first failure; at **5 failures** that email + IP is locked until the key expires (429 `login_locked`, `Retry-After` = the time left). A **successful login deletes the key**. The check happens **before** the password is hashed, so a locked attacker costs no CPU. Emails are hashed in keys (no addresses in Redis).
+
+**New rules (agreed, all in config):**
+
+| Rule | Key | Default |
+|---|---|---|
+| `RATE_LIMIT_USER` | user | `1200/1m` (twice the anonymous limit: logged-in fans are known) |
+| `RATE_LIMIT_SIGNUP` | IP | `10/1h` |
+| `RATE_LIMIT_LOGIN` | IP | `30/10m` (all attempts, success or not) |
+| `LOGIN_LOCKOUT_FAILURES`, `LOGIN_LOCKOUT_DURATION` | email + IP | `5`, `15m` |
+
+## 3.7 Config keys (new)
+
+| Key | Default | Notes |
+|---|---|---|
+| `SESSION_IDLE_TIMEOUT` | `168h` | must be > 0 and ≤ absolute |
+| `SESSION_ABSOLUTE_TIMEOUT` | `720h` | |
+| `RATE_LIMIT_REDIS_URL` | empty | empty = the in-memory limiter only; validated like `REDIS_URL`, never logged |
+| `RATE_LIMIT_USER`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_LOGIN` | see 3.6 | `LIMIT/PERIOD` |
+| `LOGIN_LOCKOUT_FAILURES`, `LOGIN_LOCKOUT_DURATION` | `5`, `15m` | |
+| `PASSWORD_HASH_CONCURRENCY` | number of CPUs | |
+| `CORS_ALLOWED_ORIGINS` | (exists) | `.env.example` gets the dev frontend origin (agreed: `http://localhost:5173`, Vite's default) |
+
+## 3.8 Code layout
+
+```
+docker-compose.yml               + redis-limits (noeviction, 128mb, AOF everysec, volume)
+db/migrations/<new>_sessions.sql
+db/queries/auth.sql              users and sessions queries (sqlc)
+internal/auth/                   new feature package: handler, service, repository, model
+  password.go                    argon2id + semaphore
+  session.go                     the session store: Postgres + Redis cache (a decorator, like CachedStore)
+  middleware.go                  LoadSession, RequireUser
+  cleaner.go                     the expired-session cleanup (D5)
+internal/platform/ratelimit/     + redis.go (Lua token bucket), fallback.go, lockout
+internal/platform/httpx/         + origin.go (CheckOrigin), ByClient key function
+internal/platform/reqctx/        + WithUserID / UserID
+cmd/api/main.go                  wire auth, the limits Redis, the new middlewares
+cmd/worker/main.go               + the session-cleanup job, every hour
+postman/…/Auth/                  signup, login (saves the token), me, patch me, logout, logout-all, origin refused, lockout
+```
+
+## 3.9 Build order
+
+Each step is small, tested, and walked through before the next:
+
+1. **Redis rate limiting:** the `redis-limits` container, config, `ratelimit.Redis` (Lua), `Fallback`, the lockout counter; tests against a real Redis and with Redis down; wired into `main` (behaviour for fans unchanged).
+2. **Schema:** the `sessions` migration and the sqlc queries for users and sessions.
+3. **Passwords:** argon2id hashing, checking, re-hash detection, the semaphore; tests.
+4. **Session store:** create, look up (Redis then Postgres), slide, delete one, delete all, delete all others; tests including Redis down.
+5. **Signup, login, logout, logout-all:** handlers, service, lockout and limits; the first Postman requests, including the `Secure`-cookie-over-localhost check.
+6. **Middleware:** CheckOrigin, LoadSession, RequireUser, ByClient.
+7. **`GET /me`, `PATCH /me`**, with the password change ending other sessions.
+8. **Worker:** the hourly expired-session cleanup.
+9. **Docs and CLAUDE.md**, the full Postman run.
+
+Estimate: about 3 to 3½ days.
 
 # Decided: seat map and availability (2026-11-19)
 
@@ -287,7 +456,7 @@ Every organizer request checks that the resource belongs to the signed-in organi
 10. *(see Caching plan)*
 11. *(see Caching plan)*
 12. `quantity` above the event's `ticket_limit` returns `400 quantity_above_limit`: a fan could never buy that many.
-13. For the sections summary and the ticket list, the "buyable now" rule (ticket `available`, event not cancelled, a window of its release open now) runs **in SQL**, so Postgres filters, counts and pages without sending every ticket to Go. Section detail applies the same rule in Go (`seatStatus`); a database test checks the two agree on the same data, including at the exact moment a window opens or closes. In SQL the rule, the filters and `quantity` live in **one function, `buyable_tickets(...)`** (migration `20261120230000`, decided 2026-11-20), which both queries read from, so the map and the list can't drift apart. Postgres inlines it, so it costs nothing. Its row type is declared by an empty view, `buyable_ticket`, because sqlc 1.29 can only read the columns of a function returning the rows of a table or view (`RETURNS TABLE` comes out as `interface{}`).
+13. For the sections summary and the ticket list, the "buyable now" rule (ticket `available`, event not cancelled, a window of its release open now) runs **in SQL**, so Postgres filters, counts and pages without sending every ticket to Go. Section detail applies the same rule in Go (`seatStatus`); a database test checks the two agree on the same data, including at the exact moment a window opens or closes. In SQL the rule, the filters and `quantity` are **written twice**, in `ListSectionAvailability` and `ListBuyableTickets` (decided 2026-11-21, for now); a database test checks that the summary's numbers per section always equal what the list returns, for every filter combination and at window edges, so the copies can't drift unnoticed. A shared SQL function was tried and set aside: sqlc 1.29 can only type a function's columns if it returns the rows of a table or view, which needed an empty placeholder view. Migration `20261120230000` created that function and view and was already pushed, so it stays (committed migrations are frozen); `20261122120000` drops them.
 14. Query parameters are **strict** on these endpoints: a bad value **or an unknown parameter name** returns `400 invalid_query`, with `fields` naming each problem. Each parameter may appear once.
 15. A cancelled event answers `200` with nothing for sale: every section at 0, an empty ticket list. Drafts are `404 event_not_found`, as everywhere.
 

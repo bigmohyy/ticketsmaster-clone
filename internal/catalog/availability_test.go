@@ -65,7 +65,7 @@ func TestSectionsSummaryPassesTheLayoutTimeAndFilters(t *testing.T) {
 		t.Errorf("summary = %+v", got)
 	}
 	q := avail.lastSummary
-	if q.EventID != 1 || q.LayoutID != 7 || !q.Now.Equal(now) || q.Filters.Quantity != 2 || q.Filters.ReleaseType != "vip" {
+	if q.EventID != 1 || !q.Now.Equal(now) || q.Filters.Quantity != 2 || q.Filters.ReleaseType != "vip" {
 		t.Errorf("query = %+v", q)
 	}
 }
@@ -378,18 +378,6 @@ func TestTicketListRefusesALimitBelowOne(t *testing.T) {
 	}
 	if _, isAppErr := apperr.As(err); isAppErr {
 		t.Errorf("err = %v is an apperr; want a plain error (our bug, a 500)", err)
-	}
-}
-
-func TestTicketListAsksOnlyForTheEventsLayout(t *testing.T) {
-	avail := &fakeAvailability{}
-	svc := NewService(Sources{Sales: &fakeStore{sales: publishedEvent}, Availability: avail}, func() time.Time { return now })
-
-	if _, err := svc.TicketList(context.Background(), 1, TicketListQuery{Sort: SortPrice, Limit: 5}); err != nil {
-		t.Fatal(err)
-	}
-	if avail.lastPage.LayoutID != publishedEvent.LayoutID {
-		t.Errorf("LayoutID = %d, want the event's layout %d", avail.lastPage.LayoutID, publishedEvent.LayoutID)
 	}
 }
 

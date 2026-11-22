@@ -204,7 +204,7 @@ ORDER BY
 -- tests check all three agree: the summary's counts against the list, and
 -- SQL against Go, including when a window opens or closes.
 --   - the ticket is 'available' and the event is not cancelled;
---   - its seat is in the event's layout;
+--   - its seat is in the event's layout (events.layout_id, read in the query);
 --   - its release has a window open at now: starts_at <= now < ends_at;
 --   - it is a presale ticket when only presale windows are open (a public
 --     window open at the same time wins).
@@ -239,7 +239,9 @@ WITH
       JOIN sections sec ON sec.section_id = st.section_id
     WHERE
       t.event_id = sqlc.arg (event_id)
-      AND sec.layout_id = sqlc.arg (layout_id)
+      -- The event's own layout, read here, never passed in: a cached copy
+      -- of it could be out of date.
+      AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
       AND e.event_status <> 'cancelled'
       AND (
@@ -283,7 +285,14 @@ FROM
   sections s
   LEFT JOIN per_section p ON p.section_id = s.section_id
 WHERE
-  s.layout_id = sqlc.arg (layout_id)
+  s.layout_id = (
+    SELECT
+      ev.layout_id
+    FROM
+      events ev
+    WHERE
+      ev.event_id = sqlc.arg (event_id)
+  )
 ORDER BY
   s.section_name,
   s.section_id;
@@ -348,7 +357,9 @@ WITH
       JOIN sections sec ON sec.section_id = st.section_id
     WHERE
       t.event_id = sqlc.arg (event_id)
-      AND sec.layout_id = sqlc.arg (layout_id)
+      -- The event's own layout, read here, never passed in: a cached copy
+      -- of it could be out of date.
+      AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
       AND e.event_status <> 'cancelled'
       AND (

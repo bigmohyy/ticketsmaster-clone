@@ -223,10 +223,9 @@ type TicketFilters struct {
 // AvailabilityQuery is what the repository needs for the summary: the
 // filters, plus the event's layout and the moment "buyable now" refers to.
 type AvailabilityQuery struct {
-	EventID  int64
-	LayoutID int64
-	Now      time.Time
-	Filters  TicketFilters
+	EventID int64
+	Now     time.Time
+	Filters TicketFilters
 }
 
 // SectionAvailability is one section in the sections summary.
@@ -267,13 +266,12 @@ type TicketListQuery struct {
 // TicketPageQuery is what the repository needs for one page: the
 // filters, the sort, where the page starts and its size.
 type TicketPageQuery struct {
-	EventID  int64
-	LayoutID int64 // the event's layout: tickets of seats outside it are left out
-	Now      time.Time
-	Filters  TicketFilters
-	Sort     TicketSort
-	After    *ticketCursor // nil: the first page
-	Limit    int
+	EventID int64
+	Now     time.Time
+	Filters TicketFilters
+	Sort    TicketSort
+	After   *ticketCursor // nil: the first page
+	Limit   int
 }
 
 // BuyableTicket is one ticket in the ticket list: buyable now, with its

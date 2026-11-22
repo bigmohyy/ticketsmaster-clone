@@ -123,10 +123,9 @@ func (s *Service) SectionsSummary(ctx context.Context, eventID int64, f TicketFi
 	}
 
 	sections, err := s.src.Availability.SectionAvailability(ctx, AvailabilityQuery{
-		EventID:  eventID,
-		LayoutID: sales.LayoutID,
-		Now:      s.now(),
-		Filters:  f,
+		EventID: eventID,
+		Now:     s.now(),
+		Filters: f,
 	})
 	if err != nil {
 		return SectionsSummary{}, err
@@ -166,13 +165,12 @@ func (s *Service) TicketList(ctx context.Context, eventID int64, q TicketListQue
 	// Ask for one ticket more than the page holds: if it comes back, there
 	// is a next page. This avoids a separate count query.
 	tickets, err := s.src.Availability.BuyableTickets(ctx, TicketPageQuery{
-		EventID:  eventID,
-		LayoutID: sales.LayoutID,
-		Now:      s.now(),
-		Filters:  q.Filters,
-		Sort:     q.Sort,
-		After:    after,
-		Limit:    q.Limit + 1,
+		EventID: eventID,
+		Now:     s.now(),
+		Filters: q.Filters,
+		Sort:    q.Sort,
+		After:   after,
+		Limit:   q.Limit + 1,
 	})
 	if err != nil {
 		return TicketList{}, err

@@ -275,7 +275,6 @@ func groupSections(seats []db.ListLayoutSeatsRow) []LayoutSection {
 // query for the rule).
 func (r *Repository) SectionAvailability(ctx context.Context, q AvailabilityQuery) ([]SectionAvailability, error) {
 	rows, err := r.q.ListSectionAvailability(ctx, db.ListSectionAvailabilityParams{
-		LayoutID:    q.LayoutID,
 		EventID:     q.EventID,
 		Now:         q.Now,
 		MinPrice:    q.Filters.MinPriceCents,
@@ -315,7 +314,6 @@ func (r *Repository) BuyableTickets(ctx context.Context, q TicketPageQuery) ([]B
 
 	params := db.ListBuyableTicketsParams{
 		EventID:     q.EventID,
-		LayoutID:    q.LayoutID,
 		Now:         q.Now,
 		MinPrice:    q.Filters.MinPriceCents,
 		MaxPrice:    q.Filters.MaxPriceCents,

@@ -590,3 +590,54 @@ func TestSummaryAndListAgree(t *testing.T) {
 		}
 	}
 }
+
+// "A ticket's seat is in its event's layout" is a rule the database can't
+// enforce. If it is ever broken (a bad import, an organizer bug), the
+// summary and the list must still only count the event's own layout, read
+// from events.layout_id in the query, never a value passed in.
+func TestTicketsOutsideTheEventsLayoutAreIgnored(t *testing.T) {
+	tx, svc, eventID, ids := availSetup(t)
+	ctx := context.Background()
+
+	// A second layout at the same venue, with one seat, and a ticket for
+	// this event on that seat, in a release that is on sale now.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO layouts (venue_id, layout_name, image_path)
+		  SELECT venue_id, 'Avail Other Layout', 'y.png' FROM venues WHERE venue_name = 'Avail Venue';
+		INSERT INTO sections (layout_id, section_name)
+		  SELECT layout_id, 'OTHER' FROM layouts WHERE layout_name = 'Avail Other Layout';
+		INSERT INTO seats (section_id, row_label, seat_number)
+		  SELECT s.section_id, 'Z', '1' FROM sections s JOIN layouts l USING (layout_id)
+		  WHERE l.layout_name = 'Avail Other Layout';
+		INSERT INTO tickets (event_id, seat_id, release_id)
+		  SELECT e.event_id, st.seat_id, r.release_id
+		  FROM events e
+		  JOIN releases r ON r.event_id = e.event_id AND r.release_name = 'Public'
+		  JOIN seats st ON st.row_label = 'Z'
+		  JOIN sections s ON s.section_id = st.section_id AND s.section_name = 'OTHER'
+		  WHERE e.event_name = 'Avail Event';
+	`); err != nil {
+		t.Fatalf("plant a ticket outside the layout: %v", err)
+	}
+
+	summary, err := svc.SectionsSummary(ctx, eventID, catalog.TicketFilters{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.Sections) != 3 {
+		t.Errorf("summary has %d sections, want only the event's own 3", len(summary.Sections))
+	}
+	var total int64
+	for _, s := range summary.Sections {
+		total += s.AvailableTickets
+	}
+	if total != 5 {
+		t.Errorf("summary counts %d tickets, want the 5 in the event's layout", total)
+	}
+
+	got := listAll(t, svc, eventID, catalog.TicketListQuery{Sort: catalog.SortPrice, Limit: 100})
+	want := []int64{ids["S1A1"], ids["S2A2"], ids["S1A2"], ids["S2A3"], ids["S2A1"]}
+	if !equalIDs(got, want) {
+		t.Errorf("list = %v, want only the event's layout %v", got, want)
+	}
+}

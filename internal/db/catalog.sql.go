@@ -185,20 +185,22 @@ WITH
       JOIN sections sec ON sec.section_id = st.section_id
     WHERE
       t.event_id = $6
-      AND sec.layout_id = $8
+      -- The event's own layout, read here, never passed in: a cached copy
+      -- of it could be out of date.
+      AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
       AND e.event_status <> 'cancelled'
       AND (
+        $8::bigint IS NULL
+        OR (r.price * 100)::bigint >= $8::bigint
+      )
+      AND (
         $9::bigint IS NULL
-        OR (r.price * 100)::bigint >= $9::bigint
+        OR (r.price * 100)::bigint <= $9::bigint
       )
       AND (
-        $10::bigint IS NULL
-        OR (r.price * 100)::bigint <= $10::bigint
-      )
-      AND (
-        $11::text IS NULL
-        OR r.release_type = $11::text
+        $10::text IS NULL
+        OR r.release_type = $10::text
       )
   ),
   big_enough AS (
@@ -209,7 +211,7 @@ WITH
     GROUP BY
       section_id
     HAVING
-      count(*) >= $12::int
+      count(*) >= $11::int
   )
 SELECT
   b.ticket_id,
@@ -268,7 +270,6 @@ type ListBuyableTicketsParams struct {
 	RowLimit    int32
 	EventID     int64
 	Now         time.Time
-	LayoutID    int64
 	MinPrice    *int64
 	MaxPrice    *int64
 	ReleaseType *string
@@ -320,7 +321,6 @@ func (q *Queries) ListBuyableTickets(ctx context.Context, arg ListBuyableTickets
 		arg.RowLimit,
 		arg.EventID,
 		arg.Now,
-		arg.LayoutID,
 		arg.MinPrice,
 		arg.MaxPrice,
 		arg.ReleaseType,
@@ -726,9 +726,9 @@ WITH
       release_windows w
       JOIN releases r ON r.release_id = w.release_id
     WHERE
-      r.event_id = $2
-      AND w.starts_at <= $3
-      AND w.ends_at > $3
+      r.event_id = $1
+      AND w.starts_at <= $2
+      AND w.ends_at > $2
     GROUP BY
       w.release_id
   ),
@@ -745,21 +745,23 @@ WITH
       JOIN seats st ON st.seat_id = t.seat_id
       JOIN sections sec ON sec.section_id = st.section_id
     WHERE
-      t.event_id = $2
-      AND sec.layout_id = $1
+      t.event_id = $1
+      -- The event's own layout, read here, never passed in: a cached copy
+      -- of it could be out of date.
+      AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
       AND e.event_status <> 'cancelled'
       AND (
+        $3::bigint IS NULL
+        OR (r.price * 100)::bigint >= $3::bigint
+      )
+      AND (
         $4::bigint IS NULL
-        OR (r.price * 100)::bigint >= $4::bigint
+        OR (r.price * 100)::bigint <= $4::bigint
       )
       AND (
-        $5::bigint IS NULL
-        OR (r.price * 100)::bigint <= $5::bigint
-      )
-      AND (
-        $6::text IS NULL
-        OR r.release_type = $6::text
+        $5::text IS NULL
+        OR r.release_type = $5::text
       )
   ),
   per_section AS (
@@ -777,7 +779,7 @@ WITH
     GROUP BY
       section_id
     HAVING
-      count(*) >= $7::int
+      count(*) >= $6::int
   )
 SELECT
   s.section_id,
@@ -790,14 +792,20 @@ FROM
   sections s
   LEFT JOIN per_section p ON p.section_id = s.section_id
 WHERE
-  s.layout_id = $1
+  s.layout_id = (
+    SELECT
+      ev.layout_id
+    FROM
+      events ev
+    WHERE
+      ev.event_id = $1
+  )
 ORDER BY
   s.section_name,
   s.section_id
 `
 
 type ListSectionAvailabilityParams struct {
-	LayoutID    int64
 	EventID     int64
 	Now         time.Time
 	MinPrice    *int64
@@ -827,7 +835,7 @@ type ListSectionAvailabilityRow struct {
 // tests check all three agree: the summary's counts against the list, and
 // SQL against Go, including when a window opens or closes.
 //   - the ticket is 'available' and the event is not cancelled;
-//   - its seat is in the event's layout;
+//   - its seat is in the event's layout (events.layout_id, read in the query);
 //   - its release has a window open at now: starts_at <= now < ends_at;
 //   - it is a presale ticket when only presale windows are open (a public
 //     window open at the same time wins).
@@ -836,7 +844,6 @@ type ListSectionAvailabilityRow struct {
 // sections with at least that many matching tickets (1 = no filter).
 func (q *Queries) ListSectionAvailability(ctx context.Context, arg ListSectionAvailabilityParams) ([]ListSectionAvailabilityRow, error) {
 	rows, err := q.db.Query(ctx, listSectionAvailability,
-		arg.LayoutID,
 		arg.EventID,
 		arg.Now,
 		arg.MinPrice,

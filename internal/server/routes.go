@@ -8,7 +8,10 @@ func registerRoutes(r chi.Router, deps Deps) {
 	// Infrastructure: called by Docker, load balancers and monitoring.
 	// Kept outside /api/v1, because they are not part of the versioned API.
 	r.Get("/healthz", handleHealthz())
-	r.Get("/readyz", handleReadyz(deps.DB, deps.Cache))
+	r.Get("/readyz", handleReadyz(deps.DB, map[string]Pinger{
+		"redis":        deps.Cache,
+		"redis_limits": deps.RateLimitStore,
+	}))
 
 	// The versioned API. Paths follow docs/api-design.md.
 	r.Route("/api/v1", func(r chi.Router) {

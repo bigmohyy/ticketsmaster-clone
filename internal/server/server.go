@@ -25,8 +25,17 @@ type Deps struct {
 	// configured. (Never a nil pointer in a non-nil interface: see main.)
 	Cache Pinger
 
-	// Limiter stores rate limit buckets. Required.
+	// RateLimitStore is the rate limit Redis, checked by /readyz. Optional:
+	// nil when RATE_LIMIT_REDIS_URL isn't set (same nil rule as Cache).
+	RateLimitStore Pinger
+
+	// Limiter stores the per-client rate limit buckets: shared by every
+	// instance (Redis, with a memory fallback) or in memory. Required.
 	Limiter ratelimit.Limiter
+	// GlobalLimiter stores the global limit's bucket. Always this server's
+	// own memory: the global limit protects this server's capacity, like
+	// the in-progress cap next to it (decided 2026-11-22). Required.
+	GlobalLimiter ratelimit.Limiter
 	// TrustedProxies whose X-Forwarded-For is believed (empty: none).
 	TrustedProxies []netip.Prefix
 	// RateLimit holds the global and per-client limits.
@@ -44,8 +53,8 @@ type Deps struct {
 }
 
 func New(deps Deps) http.Handler {
-	if deps.Limiter == nil {
-		panic("server.New: Deps.Limiter is required") // a wiring bug in main
+	if deps.Limiter == nil || deps.GlobalLimiter == nil {
+		panic("server.New: Deps.Limiter and Deps.GlobalLimiter are required") // a wiring bug in main
 	}
 	if deps.RequestTimeout <= 0 {
 		// A zero deadline would cancel every request at once.
@@ -76,7 +85,7 @@ func New(deps Deps) http.Handler {
 	// limiters, and are answered by EndPreflight below.
 	r.Use(httpx.CORS(deps.CORS.AllowedOrigins, deps.CORS.MaxAge))
 	// Whole-server protection first, then each client's own limit.
-	r.Use(httpx.GlobalLimit(deps.Limiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
+	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
 	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID
 	// with their own RATE_LIMIT_USER rule; anonymous requests stay by IP.
 	r.Use(httpx.RateLimit(deps.Limiter, rl.Anonymous, httpx.ByIP, healthPaths...))

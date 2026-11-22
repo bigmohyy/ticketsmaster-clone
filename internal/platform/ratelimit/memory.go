@@ -17,7 +17,8 @@ const evictionSample = 5
 //
 // It is safe for concurrent use. Counts are per process: with several API
 // instances, each has its own, so a client effectively gets the limit once
-// per instance. A Redis-backed Limiter fixes that when it is needed.
+// per instance. Redis (redis.go) is shared by every instance; Fallback
+// uses Memory when Redis is unavailable.
 //
 // Memory use is bounded two ways: buckets that have refilled completely are
 // removed by RunCleanup (a full bucket is the same as no bucket), and the
@@ -113,14 +114,21 @@ func (b *bucket) refill(now time.Time) {
 
 // result describes the bucket's current state.
 func (b *bucket) result(limit int, allowed bool) Result {
+	return newResult(limit, b.rate, b.tokens, allowed)
+}
+
+// newResult describes a bucket of size limit, refilling at rate tokens per
+// second, that holds tokens now. Memory and Redis both use it, so they
+// answer with exactly the same numbers.
+func newResult(limit int, rate, tokens float64, allowed bool) Result {
 	r := Result{
 		Allowed:   allowed,
 		Limit:     limit,
-		Remaining: int(b.tokens), // whole tokens only
-		Reset:     seconds((b.limit - b.tokens) / b.rate),
+		Remaining: int(tokens), // whole tokens only
+		Reset:     seconds((float64(limit) - tokens) / rate),
 	}
 	if !allowed {
-		r.RetryAfter = seconds((1 - b.tokens) / b.rate)
+		r.RetryAfter = seconds((1 - tokens) / rate)
 	}
 	return r
 }

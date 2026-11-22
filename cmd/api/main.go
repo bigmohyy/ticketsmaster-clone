@@ -21,8 +21,13 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/redisx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/server"
 )
+
+// limitsIdleConns is how many connections to the rate limit Redis are kept
+// open while idle (see redisx.NewClient).
+const limitsIdleConns = 4
 
 // shutdownTimeout is how long in-flight requests get to finish once a stop
 // signal arrives. Requests still running after that are cut off.
@@ -76,10 +81,49 @@ func run() error {
 		logger.Info("database pool closed")
 	}()
 
-	// Rate limit buckets live in memory. The cleanup goroutine removes
-	// refilled buckets every minute and stops when ctx is cancelled.
-	limiter := ratelimit.NewMemory(cfg.RateLimit.MaxKeys)
-	go limiter.RunCleanup(ctx, time.Minute)
+	// Rate limits. The in-memory limiter always exists: it is the only one
+	// without RATE_LIMIT_REDIS_URL, and the fallback while that Redis is
+	// down. Its cleanup goroutine removes refilled buckets every minute and
+	// stops when ctx is cancelled.
+	memoryLimiter := ratelimit.NewMemory(cfg.RateLimit.MaxKeys)
+	go memoryLimiter.RunCleanup(ctx, time.Minute)
+	var limiter ratelimit.Limiter = memoryLimiter
+	// The global limit is per server, so it is always in this server's
+	// memory, in a table of its own: in the shared table, a flood of client
+	// keys could evict its bucket, which would hand it a full one. It holds
+	// one bucket, so it needs no cleanup.
+	globalLimiter := ratelimit.NewMemory(1)
+	// rateLimitStore stays a nil interface without the limits Redis, for
+	// /readyz (the same nil-interface rule as cachePinger below).
+	var rateLimitStore server.Pinger
+
+	// With RATE_LIMIT_REDIS_URL, buckets live in the limits Redis, shared by
+	// every API instance and kept across restarts; Fallback answers from
+	// memory whenever that Redis fails.
+	if cfg.RateLimit.RedisURL != "" {
+		// A few connections are kept open and ready: every request checks a
+		// limit, so a burst right after startup shouldn't have to open them
+		// all at once (measured: that can take longer than a call may wait).
+		limitsClient, err := redisx.NewClient(cfg.RateLimit.RedisURL, limitsIdleConns)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = limitsClient.Close()
+			logger.Info("rate limit redis connections closed")
+		}()
+		redisLimiter := ratelimit.NewRedis(limitsClient)
+		fallback := ratelimit.NewFallback(redisLimiter, memoryLimiter)
+		// Prepare loads the limit script. Not fatal: limits work in memory
+		// until that Redis is back, and the fallback starts in that state,
+		// so the first requests don't each wait for it to time out.
+		if err := redisLimiter.Prepare(ctx); err != nil {
+			logger.Warn("rate limit redis unreachable at startup; limits are in memory until it is back", "error", err)
+			fallback.MarkUnavailable(ctx, err)
+		}
+		limiter = fallback
+		rateLimitStore = redisLimiter
+	}
 
 	// The seat map is read through Redis when it is configured, and straight
 	// from Postgres when it isn't. (The event page is not cached.)
@@ -114,7 +158,9 @@ func run() error {
 		Handler: server.New(server.Deps{
 			DB:             pool,
 			Cache:          cachePinger,
+			RateLimitStore: rateLimitStore,
 			Limiter:        limiter,
+			GlobalLimiter:  globalLimiter,
 			TrustedProxies: cfg.TrustedProxies,
 			RateLimit:      cfg.RateLimit,
 			// Only production is served over HTTPS (see SecurityHeaders).
@@ -163,8 +209,9 @@ func run() error {
 			"cors_allowed_origins", cfg.CORS.AllowedOrigins,
 			"cors_max_age", cfg.CORS.MaxAge.String(),
 			"request_timeout", cfg.RequestTimeout.String(),
-			// Only whether it is on: the URL can contain a password.
+			// Only whether they are on: the URLs can contain a password.
 			"redis_cache", cfg.RedisURL != "",
+			"redis_rate_limits", cfg.RateLimit.RedisURL != "",
 		)
 		// ErrServerClosed means Shutdown was called, which is not a failure.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

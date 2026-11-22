@@ -9,12 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/redisx"
 )
 
 // opTimeout bounds each Redis call a request waits for. Redis normally
@@ -35,34 +35,16 @@ type Redis struct {
 }
 
 // NewRedis returns a cache for the server at url, e.g.
-// "redis://localhost:6379/0". It doesn't connect yet: connections are opened
-// on first use, so a Redis outage at startup doesn't stop the API.
+// "redis://localhost:6379/0". It doesn't connect yet (no idle connections
+// are kept): connections are opened on first use, so a Redis outage at
+// startup doesn't stop the API. The client settings (fail fast, no
+// retries, logs through slog) come from redisx.
 func NewRedis(url string) (*Redis, error) {
-	opts, err := redis.ParseURL(url)
+	client, err := redisx.NewClient(url, 0)
 	if err != nil {
-		return nil, fmt.Errorf("parse redis url: %w", err)
+		return nil, err
 	}
-	// Each call's own deadline (opTimeout or bulkTimeout, see withTimeout)
-	// is the real limit. go-redis applies it to the network reads and
-	// writes only with ContextTimeoutEnabled; without it, the context is
-	// ignored there and only Read/WriteTimeout count. Those are set to the
-	// longest limit, as a backstop.
-	opts.ContextTimeoutEnabled = true
-	opts.DialTimeout = opTimeout
-	opts.ReadTimeout = bulkTimeout
-	opts.WriteTimeout = bulkTimeout
-	opts.PoolTimeout = opTimeout
-	// go-redis retries in two places, and either would multiply the wait
-	// when Redis is down, while a miss is cheap:
-	//   - MaxRetries: resending a failed command. -1 means none (0 would mean
-	//     the default, 3).
-	//   - DialerRetries: opening a connection. 1 means one attempt; 0 or
-	//     less would mean the default, 5 attempts with 100ms pauses, which
-	//     made a request wait seconds for an unreachable Redis.
-	opts.MaxRetries = -1
-	opts.DialerRetries = 1
-	routeLogsToSlog()
-	return &Redis{client: redis.NewClient(opts)}, nil
+	return &Redis{client: client}, nil
 }
 
 // withTimeout gives one call at most d in total: dial, write and read
@@ -155,22 +137,4 @@ func (r *Redis) Ping(ctx context.Context) error {
 // Close closes the connections to Redis.
 func (r *Redis) Close() error {
 	return r.client.Close()
-}
-
-// slogAdapter sends go-redis's own log lines (e.g. "failed to dial") to
-// slog, so they get our format (JSON in production) instead of being
-// printed to stderr in go-redis's own format. They rarely carry a request
-// ID: go-redis opens connections with its own context, not the request's.
-type slogAdapter struct{}
-
-func (slogAdapter) Printf(ctx context.Context, format string, v ...any) {
-	slog.WarnContext(ctx, fmt.Sprintf(format, v...), "component", "go-redis")
-}
-
-var routeLogsOnce sync.Once
-
-// routeLogsToSlog installs slogAdapter. go-redis has one logger for the
-// whole program, so it is set once, however many clients are created.
-func routeLogsToSlog() {
-	routeLogsOnce.Do(func() { redis.SetLogger(slogAdapter{}) })
 }

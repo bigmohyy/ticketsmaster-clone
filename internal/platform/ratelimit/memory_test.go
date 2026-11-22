@@ -10,11 +10,24 @@ import (
 
 var ctx = context.Background()
 
-// fakeClock is a clock the test moves by hand.
-type fakeClock struct{ t time.Time }
+// fakeClock is a clock the test moves by hand. It is safe for concurrent
+// use, so concurrency tests can move it while goroutines read it.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
 
-func (c *fakeClock) now() time.Time          { return c.t }
-func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
 
 // newTestMemory returns a limiter on a fake clock.
 func newTestMemory(maxKeys int) (*Memory, *fakeClock) {

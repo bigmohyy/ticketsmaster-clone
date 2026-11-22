@@ -52,39 +52,44 @@ func handleHealthz() http.HandlerFunc {
 // again, without restarting anything.
 //
 // It checks every dependency and lists each one in "checks", but only the
-// database decides the status code: the API can't work without it. Redis is
-// only a cache, and the API works (more slowly) while it is down, so a Redis
-// outage shows as "down" in the body while the status stays 200. cache is
-// nil when Redis isn't configured.
-func handleReadyz(db, cache Pinger) http.HandlerFunc {
+// database decides the status code: the API can't work without it. The
+// optional ones (the cache Redis, the rate limit Redis) each have a
+// fallback, so the API works while they are down: they show as "down" in
+// the body while the status stays 200, which still makes a silent fallback
+// visible. A nil Pinger means not configured ("disabled").
+func handleReadyz(db Pinger, optional map[string]Pinger) http.HandlerFunc {
+	type result struct{ name, check string }
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 
-		// Both checks run at the same time, so the probe takes as long as the
-		// slowest one, not the sum of them.
-		redisCheck := make(chan string, 1)
-		go func() {
-			// A panic here would crash the whole API: the Recover middleware
-			// only protects the request's own goroutine. So this goroutine
-			// recovers its own panics and reports Redis as down.
-			defer func() {
-				if p := recover(); p != nil {
-					slog.ErrorContext(r.Context(), "readiness check panicked", "dependency", "redis", "panic", p)
-					redisCheck <- checkDown
+		// Every check runs at the same time, so the probe takes as long as
+		// the slowest one, not the sum of them.
+		results := make(chan result, len(optional))
+		for name, p := range optional {
+			go func() {
+				// A panic here would crash the whole API: the Recover
+				// middleware only protects the request's own goroutine. So
+				// each goroutine recovers its own panics and reports "down".
+				defer func() {
+					if v := recover(); v != nil {
+						slog.ErrorContext(r.Context(), "readiness check panicked", "dependency", name, "panic", v)
+						results <- result{name, checkDown}
+					}
+				}()
+				if p == nil {
+					results <- result{name, checkDisabled}
+					return
 				}
+				results <- result{name, ping(r, name, p)}
 			}()
-			if cache == nil {
-				redisCheck <- checkDisabled
-				return
-			}
-			redisCheck <- ping(r, "redis", cache)
-		}()
+		}
 		dbCheck := ping(r, "database", db)
 
-		resp := healthResponse{Status: "ok", Checks: map[string]string{
-			"database": dbCheck,
-			"redis":    <-redisCheck,
-		}}
+		resp := healthResponse{Status: "ok", Checks: map[string]string{"database": dbCheck}}
+		for range optional {
+			res := <-results
+			resp.Checks[res.name] = res.check
+		}
 		status := http.StatusOK
 		if dbCheck != checkOK {
 			resp.Status = "unavailable"

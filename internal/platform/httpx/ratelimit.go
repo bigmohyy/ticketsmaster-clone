@@ -73,7 +73,7 @@ func RateLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, key KeyFunc, exem
 
 			res, err := limiter.Allow(r.Context(), rule, k)
 			if err != nil {
-				slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
+				logLimiterError(r, rule, err)
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -137,7 +137,7 @@ func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, maxInFlight int
 
 			res, err := limiter.Allow(r.Context(), rule, "all")
 			if err != nil {
-				slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
+				logLimiterError(r, rule, err)
 			} else if !res.Allowed {
 				refuseChallenge(w, r, res.RetryAfter)
 				return
@@ -145,6 +145,16 @@ func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, maxInFlight int
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// logLimiterError logs a limiter failure; the request is let through
+// either way (fail open). A request that ended by itself (the client went
+// away, or its deadline passed) is not a limiter failure: nothing to report.
+func logLimiterError(r *http.Request, rule ratelimit.Rule, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
+	slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
 }
 
 // refuseChallenge sends the global limit's response.

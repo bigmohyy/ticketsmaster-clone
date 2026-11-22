@@ -24,8 +24,9 @@ func (f fakePinger) Ping(context.Context) error { return f.err }
 // testDeps returns dependencies with limits high enough never to trip.
 func testDeps(db Pinger) Deps {
 	return Deps{
-		DB:      db,
-		Limiter: ratelimit.NewMemory(1000),
+		DB:            db,
+		Limiter:       ratelimit.NewMemory(1000),
+		GlobalLimiter: ratelimit.NewMemory(10),
 		RateLimit: config.RateLimitConfig{
 			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
 			GlobalConcurrency: 100,
@@ -444,5 +445,36 @@ func TestReadyzSurvivesAPanickingCheck(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || body.Checks["redis"] != "down" {
 		t.Errorf("status %d, checks %v; want 200 with redis down", rec.Code, body.Checks)
+	}
+}
+
+// The rate limit Redis is listed too, so a silent fallback to memory shows.
+// Like the cache, it has a fallback, so it never decides the status code.
+func TestReadyzListsTheRateLimitStore(t *testing.T) {
+	down := fakePinger{err: errors.New("connection refused")}
+	tests := []struct {
+		name  string
+		store Pinger
+		want  string
+	}{
+		{"up", fakePinger{}, "ok"},
+		{"down", down, "down"},
+		{"not configured", nil, "disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deps := testDeps(fakePinger{})
+			deps.RateLimitStore = tt.store
+			rec := httptest.NewRecorder()
+			New(deps).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+			var body healthResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("response is not valid JSON: %v", err)
+			}
+			if rec.Code != http.StatusOK || body.Checks["redis_limits"] != tt.want {
+				t.Errorf("status %d, checks %v; want 200 with redis_limits %q", rec.Code, body.Checks, tt.want)
+			}
+		})
 	}
 }

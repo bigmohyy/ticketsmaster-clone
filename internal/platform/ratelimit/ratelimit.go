@@ -105,8 +105,8 @@ type Result struct {
 //	  Peek → if not allowed, refuse without counting.
 //	  Do the action. On failure call Allow (counts it); on success, Reset.
 //
-// The in-memory implementation is Memory. A Redis one, shared by every API
-// instance, can implement the same interface later.
+// Implementations: Memory (this process only), Redis (shared by every API
+// instance), and Fallback (Redis, or Memory while Redis is unavailable).
 type Limiter interface {
 	// Allow counts one action and reports whether it is allowed.
 	// A refused action is not counted.

@@ -16,6 +16,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
+		"RATE_LIMIT_REDIS_URL",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
 	} {
 		t.Setenv(key, vars[key])
@@ -323,5 +324,59 @@ func TestLoadRejectsInvalidRedisURLWithoutEchoingIt(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Error("the error message contains the password from REDIS_URL")
+	}
+}
+
+func TestLoadRateLimitRedisURL(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimit.RedisURL != "redis://localhost:6380/0" {
+		t.Errorf("RateLimit.RedisURL = %q", cfg.RateLimit.RedisURL)
+	}
+
+	// Optional: empty means in-memory limits only.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	if cfg, err := Load(); err != nil || cfg.RateLimit.RedisURL != "" {
+		t.Errorf("unset: RedisURL = %q, err = %v; want empty, no error", cfg.RateLimit.RedisURL, err)
+	}
+}
+
+func TestLoadRejectsInvalidRateLimitRedisURLWithoutEchoingIt(t *testing.T) {
+	const secret = "s3cret"
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "http://:" + secret + "@localhost:6380"})
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "RATE_LIMIT_REDIS_URL is invalid") {
+		t.Fatalf("err = %v, want RATE_LIMIT_REDIS_URL is invalid", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Error("the error message contains the password from RATE_LIMIT_REDIS_URL")
+	}
+}
+
+// Rate limits in the cache Redis would be evicted when it is full, silently
+// resetting limits and lockouts, so the same server is refused.
+func TestLoadRejectsRateLimitsInTheCacheRedis(t *testing.T) {
+	tests := []struct {
+		name          string
+		cache, limits string
+		wantErr       bool
+	}{
+		{"same server and database", "redis://localhost:6379/0", "redis://localhost:6379/0", true},
+		{"same server, other database", "redis://localhost:6379/0", "redis://localhost:6379/1", true},
+		{"separate servers", "redis://localhost:6379/0", "redis://localhost:6380/0", false},
+		{"no cache configured", "", "redis://localhost:6379/0", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": tt.cache, "RATE_LIMIT_REDIS_URL": tt.limits})
+			_, err := Load()
+			if gotErr := err != nil && strings.Contains(err.Error(), "different Redis server"); gotErr != tt.wantErr {
+				t.Errorf("err = %v, want an error: %v", err, tt.wantErr)
+			}
+		})
 	}
 }

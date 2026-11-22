@@ -75,6 +75,10 @@ type RateLimitConfig struct {
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
 	Anonymous         ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)
 	MaxKeys           int            // max buckets kept in memory      (RATE_LIMIT_MAX_KEYS)
+	// RedisURL is the Redis that stores the buckets, shared by every API
+	// instance; it must not evict keys (see docker-compose's redis-limits).
+	// Optional: empty means in-memory limits only. (RATE_LIMIT_REDIS_URL)
+	RedisURL string
 }
 
 // Addr returns the address for the HTTP server to listen on, e.g. ":8081".
@@ -144,6 +148,19 @@ func Load() (Config, error) {
 	cfg.RateLimit.Anonymous = getRule(&errs, "RATE_LIMIT_ANONYMOUS", "client_anonymous", "600/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
+	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).
+	cfg.RateLimit.RedisURL = os.Getenv("RATE_LIMIT_REDIS_URL")
+	if cfg.RateLimit.RedisURL != "" {
+		limits, err := redis.ParseURL(cfg.RateLimit.RedisURL)
+		if err != nil {
+			errs = append(errs, errors.New("RATE_LIMIT_REDIS_URL is invalid: use the form redis://[:password@]host:port/db"))
+		} else if cache, err := redis.ParseURL(cfg.RedisURL); err == nil && cfg.RedisURL != "" && cache.Addr == limits.Addr {
+			// The cache Redis evicts keys when full, which would silently
+			// reset limits and lockouts. Eviction is set per server, so
+			// another database number on the same server doesn't help.
+			errs = append(errs, errors.New("RATE_LIMIT_REDIS_URL must be a different Redis server from REDIS_URL: the cache evicts keys, which would reset limits (use redis-limits)"))
+		}
+	}
 
 	// CORS_ALLOWED_ORIGINS: optional, comma-separated. Empty means no
 	// browser page on another origin may read the API's responses.

@@ -23,13 +23,20 @@ import (
 // database query, but a slow cache would slow down every request using it.
 const opTimeout = 200 * time.Millisecond
 
-// bulkTimeout bounds SetMany, which only the worker calls (cache warming):
-// it writes a whole layout and all its sections, megabytes for a stadium,
-// and no fan is waiting on it. Fan-facing reads of large values keep
-// opTimeout; whether that is enough is measured with k6 in Phase 2.
+// bulkTimeout bounds SetMany. It is sized for the worker's cache warming,
+// which writes a whole layout and all its sections, megabytes for a
+// stadium, with no fan waiting. A caller on a fan's request (log out
+// everywhere marks several sessions deleted) gives its context a shorter
+// deadline, which wins. Fan-facing reads of large values keep opTimeout;
+// whether that is enough is measured with k6 in Phase 2.
 const bulkTimeout = 2 * time.Second
 
 // Redis is a cache backed by a Redis server. It is safe for concurrent use.
+//
+// Its errors never contain a key: a key can hold an identifier, like a
+// session's token hash, that has no business in the logs, and callers log
+// these errors. A caller that wants the key in its log line adds it itself,
+// as its own field, when the key is harmless (the catalog's are).
 type Redis struct {
 	client *redis.Client
 }
@@ -64,7 +71,7 @@ func (r *Redis) Get(ctx context.Context, key string) (value []byte, found bool, 
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("redis get %s: %w", key, err)
+		return nil, false, fmt.Errorf("redis get: %w", err)
 	}
 	return value, true, nil
 }
@@ -75,9 +82,24 @@ func (r *Redis) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 	defer cancel()
 
 	if err := r.client.Set(ctx, key, value, ttl).Err(); err != nil {
-		return fmt.Errorf("redis set %s: %w", key, err)
+		return fmt.Errorf("redis set: %w", err)
 	}
 	return nil
+}
+
+// SetNX stores value at key only if key doesn't exist yet (Redis SET NX),
+// in one atomic command, and reports whether it did. Redis deletes it by
+// itself after ttl. stored is false when the key was already there: that
+// is a normal outcome, not an error.
+func (r *Redis) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (stored bool, err error) {
+	ctx, cancel := withTimeout(ctx, opTimeout)
+	defer cancel()
+
+	stored, err = r.client.SetNX(ctx, key, value, ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("redis set if absent: %w", err)
+	}
+	return stored, nil
 }
 
 // SetMany stores every key in values, each with the same ttl, in one round
@@ -106,6 +128,23 @@ func (r *Redis) SetMany(ctx context.Context, values map[string][]byte, ttl time.
 	return nil
 }
 
+// Delete removes keys, in one command (one round trip however many keys).
+// Keys that don't exist are fine: deleting is "make sure it is gone". The
+// error names how many keys, not which: a key can contain an identifier,
+// like a session's token hash, that has no business in the logs.
+func (r *Redis) Delete(ctx context.Context, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ctx, cancel := withTimeout(ctx, opTimeout)
+	defer cancel()
+
+	if err := r.client.Del(ctx, keys...).Err(); err != nil {
+		return fmt.Errorf("redis delete %d keys: %w", len(keys), err)
+	}
+	return nil
+}
+
 // TTL returns how long key has left before Redis deletes it. found is
 // false when there is no such key. A key with no expiry (we never write
 // one) counts as found, with the longest possible time left.
@@ -115,7 +154,7 @@ func (r *Redis) TTL(ctx context.Context, key string) (left time.Duration, found 
 
 	d, err := r.client.TTL(ctx, key).Result()
 	if err != nil {
-		return 0, false, fmt.Errorf("redis ttl %s: %w", key, err)
+		return 0, false, fmt.Errorf("redis ttl: %w", err)
 	}
 	switch d {
 	case -2: // no such key (go-redis returns Redis's -2 as is)

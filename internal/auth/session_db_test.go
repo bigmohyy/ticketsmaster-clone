@@ -1,0 +1,231 @@
+package auth
+
+// These tests run Sessions against the real Postgres (and the real Redis
+// for the cache), each in a transaction that is rolled back. They skip
+// unless DATABASE_URL (and REDIS_URL) are set.
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
+)
+
+// testTx returns a transaction rolled back when the test ends.
+func testTx(t *testing.T) pgx.Tx {
+	t.Helper()
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set; skipping test that needs a database")
+	}
+	pool, err := database.NewPool(ctx, url, database.DefaultOptions())
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	return tx
+}
+
+// createDBUser inserts a fan with password hash "stored-hash".
+func createDBUser(t *testing.T, tx pgx.Tx) int64 {
+	t.Helper()
+	u, err := db.New(tx).CreateUser(ctx, db.CreateUserParams{
+		Email:        "sessions-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
+		PasswordHash: "stored-hash", FirstName: "Session", LastName: "Test",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	return u.UserID
+}
+
+// dbClock starts with nanoseconds, which Postgres can't store: Sessions
+// must round to the microsecond, or the times it computes and the ones it
+// reads back wouldn't match.
+func dbClock() *testClock { return &testClock{t: t0.Add(123456789 * time.Nanosecond)} }
+
+func TestSessionsAgainstPostgres(t *testing.T) {
+	tx := testTx(t)
+	userID := createDBUser(t, tx)
+	repo := NewRepository(tx)
+	clock := dbClock()
+	s, err := NewSessions(repo, nil, testLifetime, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token, created, err := s.Create(ctx, userID, "stored-hash")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	got, err := s.Lookup(ctx, token)
+	if err != nil || got != created {
+		t.Fatalf("Lookup = %+v, %v; want exactly what Create returned, %+v", got, err, created)
+	}
+
+	// Two hours later the lookup slides the expiry, in Postgres.
+	clock.advance(2 * time.Hour)
+	got, err = s.Lookup(ctx, token)
+	want := clock.t.Truncate(time.Microsecond).Add(testLifetime.Idle)
+	if err != nil || !got.ExpiresAt.Equal(want) {
+		t.Fatalf("after 2h: %+v, %v; want expires %s", got, err, want)
+	}
+	row, err := db.New(tx).GetSession(ctx, db.GetSessionParams{TokenHash: hashToken(token), Now: clock.t})
+	if err != nil || !row.ExpiresAt.Equal(want) {
+		t.Errorf("Postgres has %s, %v; want %s", row.ExpiresAt, err, want)
+	}
+
+	// A login whose verified hash is no longer stored creates nothing.
+	if _, _, err := s.Create(ctx, userID, "an outdated hash"); !errors.Is(err, errPasswordChanged) {
+		t.Errorf("Create with an outdated hash: %v, want errPasswordChanged", err)
+	}
+
+	// A password change from this device ends the others.
+	other, _, _ := s.Create(ctx, userID, "stored-hash")
+	hashes, err := repo.DeleteOtherSessions(ctx, userID, hashToken(token))
+	if err != nil || len(hashes) != 1 {
+		t.Fatalf("DeleteOtherSessions = %d hashes, %v; want 1", len(hashes), err)
+	}
+	if _, err := s.Lookup(ctx, other); !errors.Is(err, ErrNoSession) {
+		t.Errorf("the other device: %v, want ErrNoSession", err)
+	}
+
+	if err := s.Delete(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+		t.Errorf("after logout: %v, want ErrNoSession", err)
+	}
+}
+
+// The whole path with the real Redis: the first lookup caches the session
+// under its hash, for at most 5 minutes; logout removes the entry.
+func TestSessionsWithTheRealRedisCache(t *testing.T) {
+	tx := testTx(t)
+	url := os.Getenv("REDIS_URL")
+	if url == "" {
+		t.Skip("REDIS_URL not set; skipping test that needs Redis")
+	}
+	redisCache, err := cache.NewRedis(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { redisCache.Close() })
+	// Open the first connection before the test, retrying: under the whole
+	// suite at once, opening it can take longer than one call's 200ms. The
+	// lookups below would then quietly use Postgres and the cache checks
+	// would fail for the wrong reason. Once a Ping works, the connection
+	// stays in the pool.
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		err := redisCache.Ping(ctx)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Redis: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	userID := createDBUser(t, tx)
+	clock := dbClock()
+	repo := NewRepository(tx)
+	s, err := NewSessions(repo, redisCache, testLifetime, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, created, err := s.Create(ctx, userID, "stored-hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sessionCacheKey(hashToken(token))
+	t.Cleanup(func() { _ = redisCache.Delete(ctx, key) }) // if the test fails midway
+
+	if got, err := s.Lookup(ctx, token); err != nil || got != created {
+		t.Fatalf("first Lookup = %+v, %v; want %+v", got, err, created)
+	}
+	left, found, err := redisCache.TTL(ctx, key)
+	if err != nil || !found || left <= 0 || left > sessionCacheTTL {
+		t.Fatalf("cache entry: found %v, %s left, %v; want cached for at most %s", found, left, err, sessionCacheTTL)
+	}
+	if got, err := s.Lookup(ctx, token); err != nil || got != created {
+		t.Errorf("Lookup from the cache = %+v, %v; want %+v (times included)", got, err, created)
+	}
+
+	if err := s.Delete(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := redisCache.Get(ctx, key); string(v) != string(deletedMarker) {
+		t.Errorf("cache entry after the logout %q, want the deleted marker", v)
+	}
+	if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+		t.Errorf("after logout: %v, want ErrNoSession", err)
+	}
+
+	// Log out everywhere: both devices' cache entries go too.
+	phone, _, _ := s.Create(ctx, userID, "stored-hash")
+	laptop, _, _ := s.Create(ctx, userID, "stored-hash")
+	cacheEntries(t, s, redisCache, phone, laptop)
+	if err := s.DeleteAll(ctx, userID); err != nil {
+		t.Fatal(err)
+	}
+	expectLoggedOut(t, s, redisCache, phone, laptop)
+
+	// The password change: DeleteOtherSessions in its transaction, then
+	// MarkDeleted with the hashes it returned.
+	keep, _, _ := s.Create(ctx, userID, "stored-hash")
+	other, _, _ := s.Create(ctx, userID, "stored-hash")
+	cacheEntries(t, s, redisCache, keep, other)
+	hashes, err := repo.DeleteOtherSessions(ctx, userID, hashToken(keep))
+	if err != nil || len(hashes) != 1 {
+		t.Fatalf("DeleteOtherSessions = %d hashes, %v; want 1", len(hashes), err)
+	}
+	s.MarkDeleted(ctx, hashes)
+	expectLoggedOut(t, s, redisCache, other)
+	if _, err := s.Lookup(ctx, keep); err != nil {
+		t.Errorf("the session that changed the password: %v, want still logged in", err)
+	}
+	_ = s.Delete(ctx, keep)
+}
+
+// cacheEntries looks each token up, so its session is cached, and checks
+// that it is.
+func cacheEntries(t *testing.T, s *Sessions, c *cache.Redis, tokens ...string) {
+	t.Helper()
+	for _, token := range tokens {
+		key := sessionCacheKey(hashToken(token))
+		t.Cleanup(func() { _ = c.Delete(ctx, key) })
+		if _, err := s.Lookup(ctx, token); err != nil {
+			t.Fatalf("Lookup: %v", err)
+		}
+		if _, found, _ := c.Get(ctx, key); !found {
+			t.Fatal("the session wasn't cached")
+		}
+	}
+}
+
+// expectLoggedOut checks that each token's session is gone: marked
+// deleted in Redis, and gone from Postgres.
+func expectLoggedOut(t *testing.T, s *Sessions, c *cache.Redis, tokens ...string) {
+	t.Helper()
+	for i, token := range tokens {
+		if v, _, _ := c.Get(ctx, sessionCacheKey(hashToken(token))); string(v) != string(deletedMarker) {
+			t.Errorf("token %d: cache entry %q, want the deleted marker", i+1, v)
+		}
+		if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+			t.Errorf("token %d: %v, want ErrNoSession", i+1, err)
+		}
+	}
+}

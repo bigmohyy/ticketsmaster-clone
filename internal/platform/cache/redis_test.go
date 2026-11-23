@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -201,5 +202,81 @@ func TestRedisTTL(t *testing.T) {
 	left, found, err := c.TTL(ctx, key)
 	if err != nil || !found || left <= 59*time.Minute || left > time.Hour {
 		t.Errorf("TTL = %s, found=%v, err=%v; want about 1h", left, found, err)
+	}
+}
+
+func TestRedisDelete(t *testing.T) {
+	c := newTestRedis(t)
+	ctx := context.Background()
+	prefix := "test:cache:delete:" + strconv.FormatInt(time.Now().UnixNano(), 10) + ":"
+	a, b, missing := prefix+"a", prefix+"b", prefix+"never-set"
+	for _, key := range []string{a, b} {
+		if err := c.Set(ctx, key, []byte("v"), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Several keys at once, including one that doesn't exist: not an error.
+	if err := c.Delete(ctx, a, b, missing); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for _, key := range []string{a, b} {
+		if _, found, err := c.Get(ctx, key); err != nil || found {
+			t.Errorf("%s after Delete: found=%v err=%v, want gone", key, found, err)
+		}
+	}
+	if err := c.Delete(ctx); err != nil {
+		t.Errorf("Delete with no keys: %v", err)
+	}
+}
+
+// No error may repeat a key: a session's key holds its token hash, and
+// callers log these errors (on every request, while Redis is down).
+func TestRedisErrorsNameNoKey(t *testing.T) {
+	c, err := cache.NewRedis("redis://localhost:1/0") // nothing listens on port 1
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	const key = "auth:session:v1:secret-looking-hash"
+	calls := map[string]func() error{
+		"Get":     func() error { _, _, err := c.Get(ctx, key); return err },
+		"Set":     func() error { return c.Set(ctx, key, []byte("v"), time.Minute) },
+		"SetMany": func() error { return c.SetMany(ctx, map[string][]byte{key: []byte("v")}, time.Minute) },
+		"SetNX":   func() error { _, err := c.SetNX(ctx, key, []byte("v"), time.Minute); return err },
+		"Delete":  func() error { return c.Delete(ctx, key) },
+		"TTL":     func() error { _, _, err := c.TTL(ctx, key); return err },
+	}
+	for name, call := range calls {
+		err := call()
+		if err == nil {
+			t.Errorf("%s on an unreachable Redis returned no error", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret-looking-hash") {
+			t.Errorf("%s: the error contains the key: %v", name, err)
+		}
+	}
+}
+
+// SetNX writes only into an empty key, and never overwrites.
+func TestRedisSetNX(t *testing.T) {
+	c := newTestRedis(t)
+	ctx := context.Background()
+	key := "test:cache:setnx:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	t.Cleanup(func() { _ = c.Delete(context.Background(), key) })
+
+	if stored, err := c.SetNX(ctx, key, []byte("first"), time.Minute); err != nil || !stored {
+		t.Fatalf("SetNX on an empty key = %v, %v; want stored", stored, err)
+	}
+	if stored, err := c.SetNX(ctx, key, []byte("second"), time.Minute); err != nil || stored {
+		t.Errorf("SetNX on a taken key = %v, %v; want not stored, no error", stored, err)
+	}
+	if v, _, _ := c.Get(ctx, key); string(v) != "first" {
+		t.Errorf("value = %q, want the first one kept", v)
+	}
+	if left, found, _ := c.TTL(ctx, key); !found || left <= 0 || left > time.Minute {
+		t.Errorf("TTL = %s, found %v; want at most a minute", left, found)
 	}
 }

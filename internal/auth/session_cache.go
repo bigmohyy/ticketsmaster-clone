@@ -1,0 +1,236 @@
+package auth
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"time"
+)
+
+// SessionCache stores bytes for a limited time. *cache.Redis implements it
+// (the cache Redis, decided 2026-11-23: entries are pure cache, Postgres
+// has the truth, so an evicted entry only costs one Postgres read).
+type SessionCache interface {
+	Get(ctx context.Context, key string) (value []byte, found bool, err error)
+	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// SetNX stores value only if key doesn't exist yet (Redis SET NX).
+	SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (stored bool, err error)
+	// SetMany stores several keys in one round trip.
+	SetMany(ctx context.Context, values map[string][]byte, ttl time.Duration) error
+	Delete(ctx context.Context, keys ...string) error
+}
+
+// sessionCacheTTL is the longest a session stays cached (agreed), and how
+// long a "deleted" marker stays.
+const sessionCacheTTL = 5 * time.Minute
+
+// deletedMarker is the cache value of a session that was deleted (logout,
+// log out everywhere, password change). See cachedSessionStore. A const
+// string, not a []byte variable, so no code can change it by accident.
+const deletedMarker = "deleted"
+
+// markDeletedTimeout bounds writing the markers. Logout and log out
+// everywhere wait for it on a fan's request, so it gets the same short
+// limit as a single cache call, also when several markers go in one
+// SetMany (whose own limit, meant for the worker's bulk writes, is 2 s).
+const markDeletedTimeout = 200 * time.Millisecond
+
+// sessionCacheKey is e.g. "auth:session:v1:3f5a…" (the token's SHA-256 in
+// hex). Bump the version if Session's fields change.
+func sessionCacheKey(tokenHash []byte) string {
+	return "auth:session:v1:" + hex.EncodeToString(tokenHash)
+}
+
+// cachedSessionStore is a sessionStore that keeps valid sessions in a
+// cache in front of another store (the repository): the decorator pattern,
+// like catalog.CachedStore. Every request with a cookie looks its session
+// up, so most of them never reach Postgres.
+//
+// The cache never makes a request fail (Redis stays optional): if it is
+// down or holds something unreadable, the session is read from Postgres.
+// Changes always go to Postgres first, then to the cache.
+//
+// Deleting leaves a marker, filling never overwrites (decided 2026-11-23).
+// The race this closes: a lookup misses the cache and reads the session
+// from Postgres; a logout deletes it, in Postgres and in the cache; then
+// the lookup writes its copy into the cache, and the deleted token works
+// until that copy expires. That matters most for "log out everywhere" and
+// the password change, whose whole point is to cut someone off now. So:
+//
+//   - A delete writes deletedMarker over the entry (plain SET, which
+//     overwrites a copy written just before), for sessionCacheTTL.
+//   - A lookup fills the cache with SET NX, which never overwrites: a copy
+//     arriving after the delete finds the marker and is dropped.
+//   - A lookup that finds the marker answers ErrNoSession at once.
+//
+// The marker must outlive any lookup still holding a copy. A lookup's
+// read, Postgres included, and its fill share one deadline (lookupTimeout,
+// 2 s): a fill later than that fails with its context. So a copy can only
+// arrive within 2 s of its read, far within the marker's 5 minutes.
+//
+// A slide, which keeps the session valid, still just removes the entry. A
+// lookup that read the old expiry may fill it back right after; that only
+// costs one more slide (see slide), never a session that should be gone.
+//
+// What is left: if writing the marker fails, or Redis evicts it under
+// memory pressure (allkeys-lfu), the race reopens for that session, as it
+// was before: a copy lives at most sessionCacheTTL.
+type cachedSessionStore struct {
+	next  sessionStore
+	cache SessionCache
+}
+
+func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStore {
+	return &cachedSessionStore{next: next, cache: c}
+}
+
+// get returns the cached session if there is one; else it reads it from
+// next and caches it (if nothing is cached by then), for sessionCacheTTL
+// or until it expires, whichever is sooner. Unknown tokens are never
+// cached: there are infinitely many, and made-up cookies must not fill the
+// cache.
+func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error) {
+	key := sessionCacheKey(tokenHash)
+	b, found, err := c.cache.Get(ctx, key)
+	readFailed := err != nil
+	switch {
+	case readFailed:
+		// No key in the log, here or in err (cache.Redis leaves keys out of
+		// its errors): it contains the token's hash.
+		slog.WarnContext(ctx, "session cache read failed, using the database", "error", err)
+	case found && string(b) == deletedMarker:
+		return Session{}, ErrNoSession
+	case found:
+		if s, ok := decodeCachedSession(b); ok {
+			if !s.ExpiresAt.After(now) {
+				return Session{}, ErrNoSession
+			}
+			return s, nil
+		}
+		// Remove it, so the fill below (SET NX, which never overwrites) can
+		// replace it. Before reading Postgres, not after: a logout from
+		// here on writes its marker after this delete, and the fill then
+		// leaves the marker alone.
+		slog.WarnContext(ctx, "session cache entry unreadable, using the database")
+		if err := c.cache.Delete(ctx, key); err != nil {
+			slog.WarnContext(ctx, "session cache delete of an unreadable entry failed", "error", err)
+		}
+	}
+
+	s, err := c.next.get(ctx, tokenHash, now)
+	if err != nil {
+		return Session{}, err
+	}
+	// If the read just failed, Redis is most likely down: writing would
+	// only make the request wait for another timeout.
+	if ttl := min(sessionCacheTTL, s.ExpiresAt.Sub(now)); !readFailed && ttl > 0 {
+		if b, err := json.Marshal(s); err == nil {
+			if _, err := c.cache.SetNX(ctx, key, b, ttl); err != nil {
+				slog.WarnContext(ctx, "session cache write failed", "error", err)
+			}
+		}
+	}
+	return s, nil
+}
+
+// decodeCachedSession reads a cache entry. Anything that isn't a complete
+// session counts as unreadable, including valid JSON like "null" or "{}":
+// those decode to a zero Session, which would otherwise read as "expired"
+// and log the fan out, instead of falling back to Postgres.
+func decodeCachedSession(b []byte) (Session, bool) {
+	var s Session
+	if err := json.Unmarshal(b, &s); err != nil {
+		return Session{}, false
+	}
+	if s.UserID <= 0 || s.ExpiresAt.IsZero() || s.AbsoluteExpiresAt.IsZero() {
+		return Session{}, false
+	}
+	return s, true
+}
+
+// create only writes to next: the first lookup caches the new session.
+func (c *cachedSessionStore) create(ctx context.Context, tokenHash []byte, userID int64, verifiedHash string,
+	createdAt, expiresAt, absoluteExpiresAt time.Time) (bool, error) {
+	return c.next.create(ctx, tokenHash, userID, verifiedHash, createdAt, expiresAt, absoluteExpiresAt)
+}
+
+// slide moves the expiry in next, then removes the cache entry, which
+// still holds the old expiry: the next lookup caches the new one. If the
+// session turns out to be gone (ErrNoSession), it is marked deleted.
+//
+// If the removal fails, the entry keeps the old expiry, so every request
+// finds the session due and slides it again, one Postgres write each,
+// until the entry expires: at most sessionCacheTTL (5 minutes). Bounded,
+// and only while Redis fails deletes but answers reads. The same happens
+// if a lookup that read the old expiry fills the cache right after the
+// removal: one more slide.
+func (c *cachedSessionStore) slide(ctx context.Context, tokenHash []byte, expiresAt, now time.Time) (time.Time, error) {
+	got, err := c.next.slide(ctx, tokenHash, expiresAt, now)
+	switch {
+	case err == nil:
+		key := sessionCacheKey(tokenHash)
+		if err := c.cache.Delete(context.WithoutCancel(ctx), key); err != nil {
+			slog.WarnContext(ctx, "session cache delete after a slide failed", "error", err)
+		}
+	case errors.Is(err, ErrNoSession):
+		c.markDeleted(ctx, [][]byte{tokenHash})
+	}
+	return got, err
+}
+
+// delete removes the session from next, then marks it deleted in the
+// cache. If next had no such session, nothing is written: a logout with a
+// made-up token must not fill the cache with markers.
+func (c *cachedSessionStore) delete(ctx context.Context, tokenHash []byte) (bool, error) {
+	deleted, err := c.next.delete(ctx, tokenHash)
+	if err != nil || !deleted {
+		return deleted, err
+	}
+	c.markDeleted(ctx, [][]byte{tokenHash})
+	return true, nil
+}
+
+// deleteUser removes every session of the user from next, then marks
+// those it deleted.
+func (c *cachedSessionStore) deleteUser(ctx context.Context, userID int64) ([][]byte, error) {
+	hashes, err := c.next.deleteUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	c.markDeleted(ctx, hashes)
+	return hashes, nil
+}
+
+// markDeleted writes deletedMarker for each session, overwriting whatever
+// is cached, in one call. A failure is only logged (decided 2026-11-23):
+// the change is already in Postgres, and an entry left behind expires
+// within sessionCacheTTL. Failing the logout instead would leave the fan
+// unsure whether they are logged out.
+//
+// It runs even if the request has ended: a fan who closes the tab right
+// after clicking logout must not leave a cached session behind just
+// because the request's context was cancelled between the Postgres delete
+// and this write. It gets its own limit instead (markDeletedTimeout).
+func (c *cachedSessionStore) markDeleted(ctx context.Context, hashes [][]byte) {
+	if len(hashes) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markDeletedTimeout)
+	defer cancel()
+	var err error
+	if len(hashes) == 1 {
+		err = c.cache.Set(ctx, sessionCacheKey(hashes[0]), []byte(deletedMarker), sessionCacheTTL)
+	} else {
+		markers := make(map[string][]byte, len(hashes))
+		for _, h := range hashes {
+			markers[sessionCacheKey(h)] = []byte(deletedMarker)
+		}
+		err = c.cache.SetMany(ctx, markers, sessionCacheTTL)
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "session cache update after a delete failed; cached entries expire within the cache TTL",
+			"sessions", len(hashes), "ttl", sessionCacheTTL.String(), "error", err)
+	}
+}

@@ -347,9 +347,9 @@ CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup jo
 cookie __Host-session=<token>
   → SHA-256 → hash
   → Redis GET auth:session:v1:<hash hex>
-       hit  → {user_id, expires_at, absolute_expires_at}
+       hit  → {user_id, expires_at, absolute_expires_at}, or the "deleted" marker → no session
        miss → Postgres: SELECT … WHERE token_hash = $1 AND expires_at > now()
-              → found: Redis SET with TTL = min(5 min, time until expires_at)   (agreed: 5 min)
+              → found: Redis SET NX (never overwrites) with TTL = min(5 min, time until expires_at)   (agreed: 5 min)
               → not found: no session (nothing is cached for unknown tokens)
   → expired?            → no session
   → due for sliding?    (pushed over 1h ago AND expires_at < absolute_expires_at)
@@ -357,7 +357,7 @@ cookie __Host-session=<token>
   → the user ID goes into the request context (reqctx.WithUserID)
 ```
 
-- **The 5-minute cache TTL (agreed)** caps the one race explicit deletes can't stop: a request reading Postgres just before a logout and caching what it read just after. Logout and the other deletes always remove the Postgres row first, then the Redis key.
+- **The refill race is closed (decided 2026-11-23, option b):** a request reads the session from Postgres just before a logout and caches its copy just after; the deleted token would then work for up to 5 more minutes. That matters most for log out everywhere and the password change, which exist to cut someone off now. So logout, log out everywhere and the password change delete the Postgres row first, then write a **"deleted" marker** over the cache entry (plain SET, 5 minutes), and lookups fill the cache with **SET NX**, which never overwrites: a late copy finds the marker and is dropped, and a lookup that finds the marker answers "no session" without Postgres. A marker is written only when Postgres actually deleted a row (made-up tokens write nothing). A slide still just removes the entry: the session stays valid, and a lookup that read the old expiry and fills it back only costs one more slide. A lookup's reads and its fill share a **2 s** deadline (`lookupTimeout`), so a copy can only arrive within 2 s of its Postgres read, far within the marker's 5 minutes; this also keeps a stuck database from holding every request with a cookie, since the lookup runs before the request's timeout middleware (3.4). Left open: if the marker write fails or Redis evicts it, that session falls back to the 5-minute cap.
 - Redis down or failing: read Postgres every time (Redis stays optional), as the catalog does.
 - The user ID is stored in `reqctx`, next to the request ID and client IP, so platform code (logging, rate limiting) can read it without importing the `auth` package. Request log lines gain `user_id` (agreed). Services use it for **authorization**: every query on a fan's own data filters by it (`WHERE user_id = $me`), so someone else's hold or order answers 404.
 
@@ -419,7 +419,7 @@ All of it is `auth.PasswordHasher`, made by `NewPasswordHasher(concurrency)`:
 
 | Key | Default | Notes |
 |---|---|---|
-| `SESSION_IDLE_TIMEOUT` | `168h` | must be > 0 and ≤ absolute |
+| `SESSION_IDLE_TIMEOUT` | `168h` | must be **over 1h** (sliding happens at most once an hour, so a shorter idle timeout would never slide in time; the same rule as `auth.NewSessions`) and ≤ absolute |
 | `SESSION_ABSOLUTE_TIMEOUT` | `720h` | |
 | `RATE_LIMIT_REDIS_URL` | empty | empty = the in-memory limiter only; validated like `REDIS_URL`, never logged |
 | `RATE_LIMIT_USER`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_LOGIN` | see 3.6 | `LIMIT/PERIOD` |
@@ -454,7 +454,7 @@ Each step is small, tested, and walked through before the next:
 1. **Redis rate limiting:** the `redis-limits` container, config, `ratelimit.Redis` (Lua), `Fallback`; tests against a real Redis and with Redis down; wired into `main` (behaviour for fans unchanged). ✓ (The lockout counter moved to step 5, which uses it.)
 2. **Schema:** the `sessions` migration and the sqlc queries for users and sessions. ✓
 3. **Passwords:** argon2id hashing, checking, re-hash detection, the semaphore; tests. ✓ (`auth.PasswordHasher`: `Hash`, `Check` → ok + needsRehash, `CheckNoAccount`, `ErrHasherBusy`. Checked against hashes from the reference C implementation. Measured on the dev laptop (i7-1255U, 12 CPUs), one check alone takes **20–35 ms** (it varies with the power plan and heat: 21–26 ms in our runs, 34 ms in the review's) and 19 MiB. With the default limit of 12 at once, memory stays under about 230 MiB; throughput is at most roughly 350–550 checks a second, and less in practice, since 12 hashes at once don't each run at one hash's speed on a laptop chip. Measure on the real server before relying on a number.)
-4. **Session store:** create, look up (Redis then Postgres), slide, delete one, delete all, delete all others; tests including Redis down.
+4. **Session store:** create, look up (Redis then Postgres), slide, delete one, delete all, delete all others; tests including Redis down. ✓ (`auth.Sessions` on `auth.Repository` (the package's one repository; the users queries join it in step 5), with `cachedSessionStore` in front when Redis is configured; wire it in `main` with the nil-interface pattern of `cachePinger`: pass a nil `SessionCache`, never a nil `*cache.Redis`. Decided 2026-11-23: sessions are cached in **the cache Redis** (pure cache, Postgres is the truth); a **failed slide lets the request through** with the session as it is; a logout whose **cache update (the "deleted" marker) fails still succeeds** (logged; a cached entry left behind expires within 5 minutes). Malformed tokens are refused before any lookup; unknown tokens are never cached; cache entries that aren't a complete session count as unreadable (fall back to Postgres); times are UTC to the microsecond, like Postgres. After review: the lookup has its own **2 s** deadline and the markers **200 ms** (log out everywhere writes them in one `SetMany`, whose own limit is the worker's 2 s); the slide has its own **500 ms** deadline (a database outage must not make cached requests wait for the 5 s connect timeout); cache writes after a delete run with `context.WithoutCancel`, so a fan closing the tab right after logout doesn't leave the session cached; deletes leave a "deleted" marker and fills use SET NX (the refill race, see 3.3); an unreadable entry is removed before Postgres is read, so the fill can replace it; `DeleteOtherSessions` takes the token's hash, never the token. `cache.Redis` gained `Delete` and `SetNX`, and **none of its errors contains a key** (a session key holds the token's hash, and these errors are logged).)
 5. **Signup, login, logout, logout-all:** handlers, service, the lockout counter (fixed window, HMAC'd email key, `RATE_LIMIT_KEY_SECRET`) and limits; the first Postman requests, including the `Secure`-cookie-over-localhost check.
 6. **Middleware:** CheckOrigin, LoadSession, RequireUser, ByClient.
 7. **`GET /me`, `PATCH /me`**, with the password change ending other sessions.

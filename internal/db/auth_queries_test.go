@@ -16,26 +16,34 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 )
 
-// testTxQueries returns sqlc's Queries inside a transaction that is rolled
-// back when the test ends.
-func testTxQueries(t *testing.T) *db.Queries {
+// testPool connects to the test database, or skips the test. The pool is
+// closed when the test ends.
+func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		t.Skip("DATABASE_URL not set; skipping test that needs a database")
 	}
-	ctx := context.Background()
-	pool, err := database.NewPool(ctx, url, database.DefaultOptions())
+	pool, err := database.NewPool(context.Background(), url, database.DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewPool: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	tx, err := pool.Begin(ctx)
+	return pool
+}
+
+// testTxQueries returns sqlc's Queries inside a transaction that is rolled
+// back when the test ends.
+func testTxQueries(t *testing.T) *db.Queries {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := testPool(t).Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
@@ -52,7 +60,7 @@ func createTestUser(t *testing.T, q *db.Queries, name string) db.CreateUserRow {
 	t.Helper()
 	u, err := q.CreateUser(context.Background(), db.CreateUserParams{
 		Email:        testEmail(name),
-		PasswordHash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+		PasswordHash: testPasswordHash,
 		FirstName:    "Test",
 		LastName:     name,
 	})
@@ -61,6 +69,10 @@ func createTestUser(t *testing.T, q *db.Queries, name string) db.CreateUserRow {
 	}
 	return u
 }
+
+// testPasswordHash is every test user's stored hash; sessions are created
+// as if a login had just verified it.
+const testPasswordHash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
 
 // tokenHash stands in for the SHA-256 of a session token.
 func tokenHash(token string) []byte {
@@ -76,15 +88,16 @@ var base = time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC)
 // with a hard limit after absolute.
 func createTestSession(t *testing.T, q *db.Queries, userID int64, token string, idle, absolute time.Duration) {
 	t.Helper()
-	err := q.CreateSession(context.Background(), db.CreateSessionParams{
+	n, err := q.CreateSession(context.Background(), db.CreateSessionParams{
 		TokenHash:         tokenHash(token),
 		UserID:            userID,
+		VerifiedHash:      testPasswordHash,
 		CreatedAt:         base,
 		ExpiresAt:         base.Add(idle),
 		AbsoluteExpiresAt: base.Add(absolute),
 	})
-	if err != nil {
-		t.Fatalf("CreateSession: %v", err)
+	if err != nil || n != 1 {
+		t.Fatalf("CreateSession = %d rows, %v; want 1", n, err)
 	}
 }
 
@@ -129,6 +142,32 @@ func TestCreateUserRefusesATakenEmail(t *testing.T) {
 	}
 }
 
+// Emails are stored lowercased, so one address can't have two accounts that
+// differ only in case. The service lowercases first; the schema refuses
+// anything it missed (a check violation, 23514, on users_email_check).
+func TestCreateUserRefusesAnUppercaseEmail(t *testing.T) {
+	q := testTxQueries(t)
+
+	_, err := q.CreateUser(context.Background(), db.CreateUserParams{
+		Email: "Fan-" + testEmail("upper"), PasswordHash: "x", FirstName: "Upper", LastName: "Case",
+	})
+	if code, constraint := pgCode(err); code != "23514" || constraint != "users_email_check" {
+		t.Errorf("err = %v (code %q, constraint %q), want 23514 on users_email_check", err, code, constraint)
+	}
+}
+
+// PATCH /me's 409 email_taken depends on the same error as signup's.
+func TestUpdateUserProfileRefusesATakenEmail(t *testing.T) {
+	q := testTxQueries(t)
+	taken := createTestUser(t, q, "owner")
+	mover := createTestUser(t, q, "mover")
+
+	_, err := q.UpdateUserProfile(context.Background(), db.UpdateUserProfileParams{UserID: mover.UserID, Email: &taken.Email})
+	if code, constraint := pgCode(err); code != "23505" || constraint != "users_email_key" {
+		t.Errorf("err = %v (code %q, constraint %q), want 23505 on users_email_key", err, code, constraint)
+	}
+}
+
 func TestUpdateUserProfileChangesOnlyTheGivenFields(t *testing.T) {
 	q := testTxQueries(t)
 	ctx := context.Background()
@@ -160,6 +199,51 @@ func TestUpdateUserPasswordHash(t *testing.T) {
 	}
 	if got, err := q.GetUserPasswordHash(ctx, u.UserID); err != nil || got != "new-hash" {
 		t.Errorf("GetUserPasswordHash = %q, %v; want the new hash", got, err)
+	}
+}
+
+// A login re-hashes the password it just verified. If the password changed
+// in between, the re-hash must not write, or it would put the old password
+// back.
+func TestRehashUserPasswordOnlyWhileTheHashIsUnchanged(t *testing.T) {
+	q := testTxQueries(t)
+	ctx := context.Background()
+	u := createTestUser(t, q, "rehash-race")
+	verified, err := q.GetUserPasswordHash(ctx, u.UserID) // what the login checked
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fan changes the password before the login re-hashes.
+	if _, err := q.UpdateUserPasswordHash(ctx, db.UpdateUserPasswordHashParams{UserID: u.UserID, PasswordHash: "changed"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := q.RehashUserPassword(ctx, db.RehashUserPasswordParams{UserID: u.UserID, OldHash: verified, NewHash: "old-password-rehashed"})
+	if err != nil || n != 0 {
+		t.Errorf("re-hash after a change = %d rows, %v; want 0", n, err)
+	}
+	if got, _ := q.GetUserPasswordHash(ctx, u.UserID); got != "changed" {
+		t.Errorf("stored hash = %q, want the changed password's", got)
+	}
+
+	// Without a change in between, the re-hash applies.
+	n, err = q.RehashUserPassword(ctx, db.RehashUserPasswordParams{UserID: u.UserID, OldHash: "changed", NewHash: "changed-rehashed"})
+	if err != nil || n != 1 {
+		t.Errorf("re-hash of the current hash = %d rows, %v; want 1", n, err)
+	}
+}
+
+// A nil keep is a caller's bug. It must end every session (the safe
+// direction), never silently none.
+func TestDeleteOtherUserSessionsWithoutKeepEndsThemAll(t *testing.T) {
+	q := testTxQueries(t)
+	u := createTestUser(t, q, "nil-keep")
+	createTestSession(t, q, u.UserID, "a", time.Hour, 2*time.Hour)
+	createTestSession(t, q, u.UserID, "b", time.Hour, 2*time.Hour)
+
+	deleted, err := q.DeleteOtherUserSessions(context.Background(), db.DeleteOtherUserSessionsParams{UserID: u.UserID, Keep: nil})
+	if err != nil || len(deleted) != 2 {
+		t.Errorf("DeleteOtherUserSessions(keep nil) deleted %d, %v; want both", len(deleted), err)
 	}
 }
 
@@ -269,30 +353,238 @@ func TestDeleteExpiredSessionsInBatches(t *testing.T) {
 	}
 }
 
-// The table refuses impossible sessions, whatever the code does. Each case
-// gets its own transaction: a failed statement ends the one it ran in.
+// A session is only created with the password hash the login verified: if
+// the password has changed since, nothing is created (the login answers
+// 401).
+func TestCreateSessionOnlyWithTheVerifiedHash(t *testing.T) {
+	q := testTxQueries(t)
+	u := createTestUser(t, q, "verified")
+
+	n, err := q.CreateSession(context.Background(), db.CreateSessionParams{
+		TokenHash: tokenHash("tok"), UserID: u.UserID, VerifiedHash: "a hash from before a password change",
+		CreatedAt: base, ExpiresAt: base.Add(time.Hour), AbsoluteExpiresAt: base.Add(2 * time.Hour),
+	})
+	if err != nil || n != 0 {
+		t.Errorf("CreateSession with an outdated hash = %d rows, %v; want 0", n, err)
+	}
+}
+
+// The race the verified hash exists for: a login has checked the old
+// password, then a password change updates the hash and ends the other
+// sessions, both before committing; then the login creates its session.
+// The login must wait for the change and create nothing. Without the lock,
+// it would read the old (still committed) hash, insert, and commit after
+// the change's delete had already run: the person who knew the old
+// password would keep a session.
+//
+// Like the cleanup race test, it needs two connections and committed rows.
+func TestCreateSessionWaitsForAPasswordChange(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	u := createTestUser(t, q, "change-race")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
+	})
+	token := "change-race-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+
+	// The password change, not committed yet.
+	change, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer change.Rollback(ctx)
+	inChange := db.New(change)
+	if _, err := inChange.UpdateUserPasswordHash(ctx, db.UpdateUserPasswordHashParams{UserID: u.UserID, PasswordHash: "new password"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inChange.DeleteOtherUserSessions(ctx, db.DeleteOtherUserSessionsParams{UserID: u.UserID, Keep: tokenHash("the changer's session")}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The login, which verified the old password, creates its session.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var pid int32
+	if err := conn.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		rows int64
+		err  error
+	}
+	created := make(chan result, 1)
+	done := make(chan error, 1)
+	go func() {
+		n, err := db.New(conn).CreateSession(ctx, db.CreateSessionParams{
+			TokenHash: tokenHash(token), UserID: u.UserID, VerifiedHash: testPasswordHash,
+			CreatedAt: base, ExpiresAt: base.Add(time.Hour), AbsoluteExpiresAt: base.Add(2 * time.Hour),
+		})
+		created <- result{n, err}
+		done <- err
+	}()
+
+	waitUntilBlockedOrDone(t, pool, pid, done)
+	if err := change.Commit(ctx); err != nil {
+		t.Fatalf("commit the password change: %v", err)
+	}
+	res := <-created
+	if res.err != nil || res.rows != 0 {
+		t.Errorf("CreateSession during a password change = %d rows, %v; want 0", res.rows, res.err)
+	}
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), Now: base}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("the login's session exists after the password change (err = %v); want none", err)
+	}
+}
+
+// The cleanup must never delete a session that was extended while it ran.
+// The race: SlideSession has updated the row (and holds its lock, not yet
+// committed) when the cleanup reaches it, still expired in the cleanup's
+// snapshot. The cleanup waits for the lock; once the slide commits, it must
+// see the new expiry and leave the row alone. The fan would otherwise be
+// logged out right after being kept in.
+//
+// Unlike the other tests, this one needs two connections and committed
+// rows, so it cleans up after itself instead of rolling back.
+func TestDeleteExpiredSessionsSparesASessionExtendedMeanwhile(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	u := createTestUser(t, q, "slide-race")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
+	})
+	token := "slide-race-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	createTestSession(t, q, u.UserID, token, time.Minute, 2*time.Hour) // expires at base+1m
+
+	// A request extends the session to base+1h, in a transaction that is
+	// still open: the row stays locked.
+	slide, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slide.Rollback(ctx)
+	if _, err := db.New(slide).SlideSession(ctx, db.SlideSessionParams{
+		TokenHash: tokenHash(token), Now: base.Add(30 * time.Second), ExpiresAt: base.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SlideSession: %v", err)
+	}
+
+	// Meanwhile the cleanup runs at base+5m, when the old expiry has passed.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var pid int32
+	if err := conn.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.New(conn).DeleteExpiredSessions(ctx, db.DeleteExpiredSessionsParams{Now: base.Add(5 * time.Minute), BatchSize: 100})
+		done <- err
+	}()
+
+	// Commit the slide only once the cleanup is waiting for the row's lock
+	// (or has already finished, if it skipped the locked row).
+	waitUntilBlockedOrDone(t, pool, pid, done)
+	if err := slide.Commit(ctx); err != nil {
+		t.Fatalf("commit the slide: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("DeleteExpiredSessions: %v", err)
+	}
+
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), Now: base.Add(5 * time.Minute)}); err != nil {
+		t.Errorf("the extended session: %v; want it kept (it is valid until base+1h)", err)
+	}
+}
+
+// waitUntilBlockedOrDone waits until the backend pid waits for a lock, or
+// done has a result (which is put back for the caller).
+func waitUntilBlockedOrDone(t *testing.T, pool *pgxpool.Pool, pid int32, done chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			done <- err
+			return
+		default:
+		}
+		var waiting bool
+		err := pool.QueryRow(context.Background(),
+			"SELECT coalesce(wait_event_type = 'Lock', false) FROM pg_stat_activity WHERE pid = $1", pid).Scan(&waiting)
+		if err != nil {
+			t.Fatalf("pg_stat_activity: %v", err)
+		}
+		if waiting {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the cleanup neither waited for the lock nor finished within 5s")
+}
+
+// The table refuses impossible sessions, whatever the code does, and
+// accepts the edge cases that are fine. Each case gets its own
+// transaction: a failed statement ends the one it ran in.
 func TestSessionsTableConstraints(t *testing.T) {
 	tests := []struct {
 		name           string
 		hash           []byte
 		created        time.Time
 		expires, limit time.Time
-		wantConstraint string
+		wantConstraint string // "" = accepted
 	}{
 		{"a hash that isn't SHA-256", []byte("short"), base, base.Add(time.Hour), base.Add(2 * time.Hour), "sessions_token_hash_is_sha256"},
 		{"expiring before it was made", tokenHash("x"), base, base.Add(-time.Hour), base.Add(time.Hour), "sessions_expires_after_creation"},
+		// The boundary: created_at < expires_at is strict.
+		{"expiring the moment it was made", tokenHash("x"), base, base, base.Add(time.Hour), "sessions_expires_after_creation"},
 		{"expiring after its absolute limit", tokenHash("x"), base, base.Add(3 * time.Hour), base.Add(2 * time.Hour), "sessions_expires_within_limit"},
+		// The boundary: expires_at <= absolute_expires_at is not strict. A
+		// session slid up to its limit has exactly this.
+		{"expiring exactly at its absolute limit", tokenHash("x"), base, base.Add(2 * time.Hour), base.Add(2 * time.Hour), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			q := testTxQueries(t)
 			u := createTestUser(t, q, "constraint")
-			err := q.CreateSession(context.Background(), db.CreateSessionParams{
-				TokenHash: tt.hash, UserID: u.UserID, CreatedAt: tt.created, ExpiresAt: tt.expires, AbsoluteExpiresAt: tt.limit,
+			_, err := q.CreateSession(context.Background(), db.CreateSessionParams{
+				TokenHash: tt.hash, UserID: u.UserID, VerifiedHash: testPasswordHash,
+				CreatedAt: tt.created, ExpiresAt: tt.expires, AbsoluteExpiresAt: tt.limit,
 			})
+			if tt.wantConstraint == "" {
+				if err != nil {
+					t.Errorf("err = %v, want the session accepted", err)
+				}
+				return
+			}
 			if code, constraint := pgCode(err); code != "23514" || constraint != tt.wantConstraint {
 				t.Errorf("err = %v (code %q, constraint %q), want a check violation on %s", err, code, constraint, tt.wantConstraint)
 			}
 		})
+	}
+}
+
+// At exactly expires_at a session is invalid (GetSession no longer finds
+// it), so the cleanup deletes it then, not a moment later.
+func TestDeleteExpiredSessionsAtTheExactExpiry(t *testing.T) {
+	q := testTxQueries(t)
+	ctx := context.Background()
+	u := createTestUser(t, q, "exact")
+	createTestSession(t, q, u.UserID, "expires-now", time.Hour, 2*time.Hour)
+	createTestSession(t, q, u.UserID, "a-moment-later", time.Hour+time.Microsecond, 2*time.Hour)
+
+	n, err := q.DeleteExpiredSessions(ctx, db.DeleteExpiredSessionsParams{Now: base.Add(time.Hour), BatchSize: 100})
+	if err != nil || n != 1 {
+		t.Errorf("deleted %d, %v; want 1 (the session whose expires_at is now)", n, err)
+	}
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("a-moment-later"), Now: base.Add(time.Hour)}); err != nil {
+		t.Errorf("the session valid one more microsecond: %v; want it kept", err)
 	}
 }

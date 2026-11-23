@@ -335,11 +335,11 @@ CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup jo
 ```
 
 - **One expiry to check:** `expires_at` is always the earlier of "idle limit" and "absolute limit", so every check is just `expires_at > now()`.
-- **Sliding:** when a request uses a session whose `expires_at` was last pushed more than an hour ago (`now + idle − expires_at > 1h`), it becomes `least(now + idle, absolute_expires_at)`. So at most one write per session per hour, and never past the 30-day limit.
+- **Sliding:** when a request uses a session whose `expires_at` was last pushed more than an hour ago (`now + idle − expires_at > 1h`) **and hasn't reached the absolute limit yet (`expires_at < absolute_expires_at`)**, it becomes `least(now + idle, absolute_expires_at)`. So at most one write per session per hour, and never past the 30-day limit. (The second condition added 2026-11-22 after review: without it, from about day 23, when `expires_at` already equals the absolute limit, the first test stays true, so every request would run an update that changes nothing and delete the Redis entry, and the cache would stop helping for the last 7 days of every session.)
 - `ON DELETE CASCADE`: deleting a user removes their sessions with them.
 - No IP or browser stored yet: the "your devices" list (Phase 4) adds them.
 - **Built (build step 2):** migration `20261122150000_sessions.sql`; queries in `db/queries/auth.sql`. **All session times come from the service's clock** and are passed in (`now`, `expires_at`, `created_at`), like the catalog's `Now`: tests put a session exactly at its expiry without waiting, and the Redis cache's expiry comes from the same clock as the check. The checks are named, so tests and errors say which rule a row broke.
-- **Queries:** users: `CreateUser` (a taken email is a unique violation on `users_email_key` → 409 `email_taken`), `GetUserByEmail` (login, with the hash), `GetUser` (`/me`, never the hash), `GetUserPasswordHash`, `UpdateUserProfile` (only the given fields), `UpdateUserPasswordHash`. Sessions: `CreateSession`, `GetSession` (valid strictly before `expires_at`), `SlideSession` (capped at the absolute limit; no row = gone), `DeleteSession`, `DeleteUserSessions` and `DeleteOtherUserSessions` (both return the deleted hashes, so their Redis entries can be deleted too), `DeleteExpiredSessions` (in batches, for the hourly job).
+- **Queries:** users: `CreateUser` (a taken email is a unique violation on `users_email_key` → 409 `email_taken`), `GetUserByEmail` (login, with the hash), `GetUser` (`/me`, never the hash), `GetUserPasswordHash`, `UpdateUserProfile` (only the given fields), `UpdateUserPasswordHash` (a password change), `RehashUserPassword` (login's re-hash: writes only while the hash it verified is still stored, so it can't undo a password change made meanwhile). Sessions: `CreateSession` (only while the password hash the login verified is still the user's, read `FOR SHARE`; 0 rows → 401, decided 2026-11-22: otherwise a login racing a password change could keep a session the change was meant to end), `GetSession` (valid strictly before `expires_at`), `SlideSession` (capped at the absolute limit; no row = gone), `DeleteSession`, `DeleteUserSessions` and `DeleteOtherUserSessions` (both return the deleted hashes, so their Redis entries can be deleted too; a nil `keep` ends every session, never none), `DeleteExpiredSessions` (in batches, for the hourly job; it re-checks the expiry on the row it deletes and skips rows being changed, so it can't delete a session extended while it ran). The three races have tests with two real connections.
 
 ## 3.3 Following a logged-in request
 
@@ -347,12 +347,13 @@ CREATE INDEX sessions_expires_at_idx ON sessions (expires_at); -- the cleanup jo
 cookie __Host-session=<token>
   → SHA-256 → hash
   → Redis GET auth:session:v1:<hash hex>
-       hit  → {user_id, expires_at}
+       hit  → {user_id, expires_at, absolute_expires_at}
        miss → Postgres: SELECT … WHERE token_hash = $1 AND expires_at > now()
               → found: Redis SET with TTL = min(5 min, time until expires_at)   (agreed: 5 min)
               → not found: no session (nothing is cached for unknown tokens)
   → expired?            → no session
-  → due for sliding?    → Postgres UPDATE expires_at, then Redis DEL (the next request caches the new value)
+  → due for sliding?    (pushed over 1h ago AND expires_at < absolute_expires_at)
+                        → Postgres UPDATE expires_at, then Redis DEL (the next request caches the new value)
   → the user ID goes into the request context (reqctx.WithUserID)
 ```
 
@@ -389,6 +390,12 @@ RequestID → RealIP → LogRequests → Recover → SecurityHeaders → CORS
 - `CheckPassword(pw, encoded) → (ok, needsRehash)`: reads the settings from the stored string, compares with `subtle.ConstantTimeCompare`, and reports when the stored settings are older than the current ones (login then saves a fresh hash).
 - **Semaphore:** at most `PASSWORD_HASH_CONCURRENCY` hashes at once (agreed: default = the number of CPUs). When it's full, the request gets **429 `server_busy`** with `Retry-After: 1` at once, instead of waiting and piling up memory.
 - **Unknown email at login:** `CheckPassword` runs against a fixed dummy hash, then the answer is the same 401 `invalid_credentials`.
+- **Login order (2026-11-23, after review; binding for the login service):**
+  1. Check the lockout, then read the user (`GetUserByEmail`) and `CheckPassword` against the stored hash (`verified`).
+  2. If it needs a re-hash: `RehashUserPassword(old = verified, new)` **as its own statement, never in a transaction with `CreateSession`**. `CreateSession` holds a `FOR SHARE` lock on the user's row until its transaction ends; two logins of the same user that each did `CreateSession` then the re-hash would wait for each other forever (a deadlock, reproduced in review). If a row changed, `verified = new`.
+  3. `CreateSession(verified_hash = verified)`. 1 row: logged in. 0 rows: the stored hash changed after step 1: **401 `invalid_credentials`**.
+  - **Accepted trade-off (decided 2026-11-23):** 0 rows can also mean that another login of the same user re-hashed the same password in between (two logins at the same instant, both with a hash made before a settings change). That login then gets a false 401 and the fan simply logs in again. It can only happen right after the hash settings are raised, at most once per fan; a fallback (re-check the password against the new hash once) was considered and left out as not worth the code.
+- **Password change order (2026-11-23, after review; binding for `PATCH /me`):** in **one transaction at READ COMMITTED** (what `database.WithTx` uses): `UpdateUserPasswordHash` **first**, then `DeleteOtherUserSessions`, then the Redis cache entries of the deleted sessions (after the commit). That order is what makes `CreateSession`'s check sufficient: the update's row lock makes a racing login wait and find the new hash, and the delete, running after it, sees every session committed before. **Deleting first, or REPEATABLE READ** (whose delete would use a snapshot from before a racing login's session), **lets a session made with the old password survive**; the review reproduced both. A test will pin this order when the service is written (step 7).
 
 ## 3.6 Rate limiting in Redis
 

@@ -77,8 +77,16 @@ RETURNING
   created_at;
 
 -- name: UpdateUserPasswordHash :execrows
--- UpdateUserPasswordHash stores a new hash: a password change, or a login
--- re-hashing a password stored with older settings.
+-- UpdateUserPasswordHash stores the hash of a new password (a password
+-- change). A login re-hashing the same password uses RehashUserPassword.
+--
+-- A password change must run, in ONE transaction at READ COMMITTED (what
+-- database.WithTx uses): first this update, then DeleteOtherUserSessions.
+-- Only then can no login with the old password keep a session (see
+-- CreateSession): the update's row lock makes a racing CreateSession wait
+-- and find the new hash, and the delete, running after it, sees any
+-- session committed before. Deleting first, or REPEATABLE READ (whose
+-- delete would use a snapshot from before such a session), lets one survive.
 UPDATE users
 SET
   password_hash = sqlc.arg (password_hash),
@@ -86,9 +94,46 @@ SET
 WHERE
   user_id = sqlc.arg (user_id);
 
--- name: CreateSession :exec
+-- name: RehashUserPassword :execrows
+-- RehashUserPassword replaces old_hash, which a login has just verified,
+-- with a hash of the same password made with the current settings. It only
+-- applies while old_hash is still the stored one: if the password changed
+-- after the login checked it, 0 rows change, and the login must not write,
+-- or it would put the old password back.
+--
+-- A login runs it on its own, BEFORE CreateSession, never in a transaction
+-- with it: CreateSession holds a FOR SHARE lock on the user's row until its
+-- transaction ends, so two logins of the same user that each did
+-- CreateSession and then this update would wait for each other forever (a
+-- deadlock). Then CreateSession gets the hash that is stored now: new_hash
+-- if a row changed, else old_hash (see CreateSession for what 0 rows means).
+UPDATE users
+SET
+  password_hash = sqlc.arg (new_hash),
+  updated_at = now()
+WHERE
+  user_id = sqlc.arg (user_id)
+  AND password_hash = sqlc.arg (old_hash);
+
+-- name: CreateSession :execrows
 -- CreateSession stores a new session. token_hash is the SHA-256 of the
 -- cookie's token, never the token itself.
+--
+-- It only does so while verified_hash, the password hash the login just
+-- checked (or signup just stored), is still the user's. 0 rows means the
+-- stored hash changed in between, and the login answers 401. Normally that
+-- is a password change; rarely another login of the same user re-hashed
+-- the same password, and the 401 is false (an accepted trade-off, see
+-- "Login order" in docs/api-design.md 3.5). Without
+-- this check, someone who knows the old password could log in during a
+-- password change and keep a session that the change was meant to end
+-- (decided 2026-11-22).
+--
+-- FOR SHARE makes that check wait for a password change that is still in
+-- progress. A plain read would see the old, committed hash, insert, and
+-- commit after the change's "end the other sessions" had already run. With
+-- the lock, either the change waits for this insert and then deletes the
+-- new session, or this insert waits for the change and finds the new hash.
 --
 -- Session times always come from the caller (the service's clock), like
 -- the catalog's Now: tests can put a session exactly at its expiry without
@@ -102,14 +147,18 @@ INSERT INTO
     expires_at,
     absolute_expires_at
   )
-VALUES
-  (
-    sqlc.arg (token_hash),
-    sqlc.arg (user_id),
-    sqlc.arg (created_at),
-    sqlc.arg (expires_at),
-    sqlc.arg (absolute_expires_at)
-  );
+SELECT
+  sqlc.arg (token_hash)::bytea,
+  u.user_id,
+  sqlc.arg (created_at)::timestamptz,
+  sqlc.arg (expires_at)::timestamptz,
+  sqlc.arg (absolute_expires_at)::timestamptz
+FROM
+  users u
+WHERE
+  u.user_id = sqlc.arg (user_id)
+  AND u.password_hash = sqlc.arg (verified_hash)
+FOR SHARE;
 
 -- name: GetSession :one
 -- GetSession finds a session that is still valid at now. An expired one is
@@ -156,10 +205,17 @@ RETURNING
 -- DeleteOtherUserSessions ends every session of the user except keep (the
 -- one changing the password). It returns the deleted hashes, like
 -- DeleteUserSessions.
+--
+-- In a password change it runs after UpdateUserPasswordHash, in the same
+-- transaction: see the order there.
+--
+-- IS DISTINCT FROM, not <>: with a nil keep (a bug in the caller), <> would
+-- compare with NULL, match nothing, and silently end no session at all.
+-- This way a nil keep ends every session, the safe direction.
 DELETE FROM sessions
 WHERE
   user_id = sqlc.arg (user_id)
-  AND token_hash <> sqlc.arg (keep)
+  AND token_hash IS DISTINCT FROM sqlc.arg (keep)
 RETURNING
   token_hash;
 
@@ -168,6 +224,13 @@ RETURNING
 -- for the hourly cleanup job, which calls it until it returns fewer than
 -- batch_size: short transactions instead of one long one. Their Redis
 -- entries need no cleanup: they expire with the session (3.3).
+--
+-- The expiry test is on the DELETE itself too, not only in the subquery:
+-- when the DELETE has to wait for a row that SlideSession is extending,
+-- Postgres re-checks only the DELETE's own WHERE on the new row, not the
+-- subquery, and would delete the session just extended. SKIP LOCKED leaves
+-- rows that are being changed to the next run, and lets two overlapping
+-- cleanup runs take different rows instead of waiting for each other.
 DELETE FROM sessions
 WHERE
   token_hash IN (
@@ -179,4 +242,7 @@ WHERE
       s.expires_at <= sqlc.arg (now)
     LIMIT
       sqlc.arg (batch_size)
-  );
+    FOR UPDATE
+      SKIP LOCKED
+  )
+  AND expires_at <= sqlc.arg (now);

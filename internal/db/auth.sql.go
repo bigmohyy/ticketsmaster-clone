@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const createSession = `-- name: CreateSession :exec
+const createSession = `-- name: CreateSession :execrows
 INSERT INTO
   sessions (
     token_hash,
@@ -19,40 +19,65 @@ INSERT INTO
     expires_at,
     absolute_expires_at
   )
-VALUES
-  (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5
-  )
+SELECT
+  $1::bytea,
+  u.user_id,
+  $2::timestamptz,
+  $3::timestamptz,
+  $4::timestamptz
+FROM
+  users u
+WHERE
+  u.user_id = $5
+  AND u.password_hash = $6
+FOR SHARE
 `
 
 type CreateSessionParams struct {
 	TokenHash         []byte
-	UserID            int64
 	CreatedAt         time.Time
 	ExpiresAt         time.Time
 	AbsoluteExpiresAt time.Time
+	UserID            int64
+	VerifiedHash      string
 }
 
 // CreateSession stores a new session. token_hash is the SHA-256 of the
 // cookie's token, never the token itself.
 //
+// It only does so while verified_hash, the password hash the login just
+// checked (or signup just stored), is still the user's. 0 rows means the
+// stored hash changed in between, and the login answers 401. Normally that
+// is a password change; rarely another login of the same user re-hashed
+// the same password, and the 401 is false (an accepted trade-off, see
+// "Login order" in docs/api-design.md 3.5). Without
+// this check, someone who knows the old password could log in during a
+// password change and keep a session that the change was meant to end
+// (decided 2026-11-22).
+//
+// FOR SHARE makes that check wait for a password change that is still in
+// progress. A plain read would see the old, committed hash, insert, and
+// commit after the change's "end the other sessions" had already run. With
+// the lock, either the change waits for this insert and then deletes the
+// new session, or this insert waits for the change and finds the new hash.
+//
 // Session times always come from the caller (the service's clock), like
 // the catalog's Now: tests can put a session exactly at its expiry without
 // waiting, and the expiry the Redis cache keeps (3.3) comes from the same
 // clock as the one these queries check.
-func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
-	_, err := q.db.Exec(ctx, createSession,
+func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createSession,
 		arg.TokenHash,
-		arg.UserID,
 		arg.CreatedAt,
 		arg.ExpiresAt,
 		arg.AbsoluteExpiresAt,
+		arg.UserID,
+		arg.VerifiedHash,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createUser = `-- name: CreateUser :one
@@ -123,7 +148,10 @@ WHERE
       s.expires_at <= $1
     LIMIT
       $2
+    FOR UPDATE
+      SKIP LOCKED
   )
+  AND expires_at <= $1
 `
 
 type DeleteExpiredSessionsParams struct {
@@ -135,6 +163,13 @@ type DeleteExpiredSessionsParams struct {
 // for the hourly cleanup job, which calls it until it returns fewer than
 // batch_size: short transactions instead of one long one. Their Redis
 // entries need no cleanup: they expire with the session (3.3).
+//
+// The expiry test is on the DELETE itself too, not only in the subquery:
+// when the DELETE has to wait for a row that SlideSession is extending,
+// Postgres re-checks only the DELETE's own WHERE on the new row, not the
+// subquery, and would delete the session just extended. SKIP LOCKED leaves
+// rows that are being changed to the next run, and lets two overlapping
+// cleanup runs take different rows instead of waiting for each other.
 func (q *Queries) DeleteExpiredSessions(ctx context.Context, arg DeleteExpiredSessionsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteExpiredSessions, arg.Now, arg.BatchSize)
 	if err != nil {
@@ -147,7 +182,7 @@ const deleteOtherUserSessions = `-- name: DeleteOtherUserSessions :many
 DELETE FROM sessions
 WHERE
   user_id = $1
-  AND token_hash <> $2
+  AND token_hash IS DISTINCT FROM $2
 RETURNING
   token_hash
 `
@@ -160,6 +195,13 @@ type DeleteOtherUserSessionsParams struct {
 // DeleteOtherUserSessions ends every session of the user except keep (the
 // one changing the password). It returns the deleted hashes, like
 // DeleteUserSessions.
+//
+// In a password change it runs after UpdateUserPasswordHash, in the same
+// transaction: see the order there.
+//
+// IS DISTINCT FROM, not <>: with a nil keep (a bug in the caller), <> would
+// compare with NULL, match nothing, and silently end no session at all.
+// This way a nil keep ends every session, the safe direction.
 func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUserSessionsParams) ([][]byte, error) {
 	rows, err := q.db.Query(ctx, deleteOtherUserSessions, arg.UserID, arg.Keep)
 	if err != nil {
@@ -348,6 +390,42 @@ func (q *Queries) GetUserPasswordHash(ctx context.Context, userID int64) (string
 	return password_hash, err
 }
 
+const rehashUserPassword = `-- name: RehashUserPassword :execrows
+UPDATE users
+SET
+  password_hash = $1,
+  updated_at = now()
+WHERE
+  user_id = $2
+  AND password_hash = $3
+`
+
+type RehashUserPasswordParams struct {
+	NewHash string
+	UserID  int64
+	OldHash string
+}
+
+// RehashUserPassword replaces old_hash, which a login has just verified,
+// with a hash of the same password made with the current settings. It only
+// applies while old_hash is still the stored one: if the password changed
+// after the login checked it, 0 rows change, and the login must not write,
+// or it would put the old password back.
+//
+// A login runs it on its own, BEFORE CreateSession, never in a transaction
+// with it: CreateSession holds a FOR SHARE lock on the user's row until its
+// transaction ends, so two logins of the same user that each did
+// CreateSession and then this update would wait for each other forever (a
+// deadlock). Then CreateSession gets the hash that is stored now: new_hash
+// if a row changed, else old_hash (see CreateSession for what 0 rows means).
+func (q *Queries) RehashUserPassword(ctx context.Context, arg RehashUserPasswordParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rehashUserPassword, arg.NewHash, arg.UserID, arg.OldHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const slideSession = `-- name: SlideSession :one
 UPDATE sessions
 SET
@@ -389,8 +467,16 @@ type UpdateUserPasswordHashParams struct {
 	UserID       int64
 }
 
-// UpdateUserPasswordHash stores a new hash: a password change, or a login
-// re-hashing a password stored with older settings.
+// UpdateUserPasswordHash stores the hash of a new password (a password
+// change). A login re-hashing the same password uses RehashUserPassword.
+//
+// A password change must run, in ONE transaction at READ COMMITTED (what
+// database.WithTx uses): first this update, then DeleteOtherUserSessions.
+// Only then can no login with the old password keep a session (see
+// CreateSession): the update's row lock makes a racing CreateSession wait
+// and find the new hash, and the delete, running after it, sees any
+// session committed before. Deleting first, or REPEATABLE READ (whose
+// delete would use a snapshot from before such a session), lets one survive.
 func (q *Queries) UpdateUserPasswordHash(ctx context.Context, arg UpdateUserPasswordHashParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateUserPasswordHash, arg.PasswordHash, arg.UserID)
 	if err != nil {

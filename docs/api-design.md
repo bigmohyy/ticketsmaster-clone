@@ -384,14 +384,16 @@ RequestID → RealIP → LogRequests → Recover → SecurityHeaders → CORS
 - **LoadSession doesn't reject** (public pages work with or without a login); **RequireUser** rejects, only on protected routes.
 - CORS gains `AllowCredentials: true`, still only for the allowed origins.
 
-## 3.5 Passwords (`internal/auth/password.go`)
+## 3.5 Passwords (`internal/auth/password.go`, built in build step 3)
 
-- `HashPassword(pw) → "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>"`: a 16-byte random salt, a 32-byte key.
-- `CheckPassword(pw, encoded) → (ok, needsRehash)`: reads the settings from the stored string, compares with `subtle.ConstantTimeCompare`, and reports when the stored settings are older than the current ones (login then saves a fresh hash).
-- **Semaphore:** at most `PASSWORD_HASH_CONCURRENCY` hashes at once (agreed: default = the number of CPUs). When it's full, the request gets **429 `server_busy`** with `Retry-After: 1` at once, instead of waiting and piling up memory.
-- **Unknown email at login:** `CheckPassword` runs against a fixed dummy hash, then the answer is the same 401 `invalid_credentials`.
+All of it is `auth.PasswordHasher`, made by `NewPasswordHasher(concurrency)`:
+
+- `Hash(pw) → "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<key>"`: the standard PHC format, a new 16-byte random salt each time, a 32-byte key. The password is Unicode-normalized (NFKC) first, in `Hash` and `Check` alike; that must never change.
+- `Check(pw, stored) → (ok, needsRehash, err)`: reads the settings from the stored string, compares with `subtle.ConstantTimeCompare`, and reports `needsRehash` when the stored settings (memory, passes, threads, salt or key length) differ from the current ones (login then saves a fresh hash). A stored hash that isn't exactly the format, or whose settings are beyond fixed limits (1 GiB, 16 passes, 16 threads), is an **error, not a wrong password**, and is refused before any hashing.
+- **Semaphore:** at most `PASSWORD_HASH_CONCURRENCY` hashes at once (agreed: default = the number of CPUs). When it's full, `Hash`, `Check` and `CheckNoAccount` return `ErrHasherBusy` and the request gets **429 `server_busy`** with `Retry-After: 1` at once, instead of waiting and piling up memory.
+- **Unknown email at login:** `CheckNoAccount(pw)` checks against a dummy hash made by `NewPasswordHasher` (current settings, a random password nobody knows, never stored), so the answer, the same 401 `invalid_credentials`, takes as long as for a real account.
 - **Login order (2026-11-23, after review; binding for the login service):**
-  1. Check the lockout, then read the user (`GetUserByEmail`) and `CheckPassword` against the stored hash (`verified`).
+  1. Check the lockout, then read the user (`GetUserByEmail`) and `Check` the password against the stored hash (`verified`); no such user → `CheckNoAccount`, then 401.
   2. If it needs a re-hash: `RehashUserPassword(old = verified, new)` **as its own statement, never in a transaction with `CreateSession`**. `CreateSession` holds a `FOR SHARE` lock on the user's row until its transaction ends; two logins of the same user that each did `CreateSession` then the re-hash would wait for each other forever (a deadlock, reproduced in review). If a row changed, `verified = new`.
   3. `CreateSession(verified_hash = verified)`. 1 row: logged in. 0 rows: the stored hash changed after step 1: **401 `invalid_credentials`**.
   - **Accepted trade-off (decided 2026-11-23):** 0 rows can also mean that another login of the same user re-hashed the same password in between (two logins at the same instant, both with a hash made before a settings change). That login then gets a false 401 and the fan simply logs in again. It can only happen right after the hash settings are raised, at most once per fan; a fallback (re-check the password against the new hash once) was considered and left out as not worth the code.
@@ -451,7 +453,7 @@ Each step is small, tested, and walked through before the next:
 
 1. **Redis rate limiting:** the `redis-limits` container, config, `ratelimit.Redis` (Lua), `Fallback`; tests against a real Redis and with Redis down; wired into `main` (behaviour for fans unchanged). ✓ (The lockout counter moved to step 5, which uses it.)
 2. **Schema:** the `sessions` migration and the sqlc queries for users and sessions. ✓
-3. **Passwords:** argon2id hashing, checking, re-hash detection, the semaphore; tests.
+3. **Passwords:** argon2id hashing, checking, re-hash detection, the semaphore; tests. ✓ (`auth.PasswordHasher`: `Hash`, `Check` → ok + needsRehash, `CheckNoAccount`, `ErrHasherBusy`. Checked against hashes from the reference C implementation. Measured on the dev laptop (i7-1255U, 12 CPUs), one check alone takes **20–35 ms** (it varies with the power plan and heat: 21–26 ms in our runs, 34 ms in the review's) and 19 MiB. With the default limit of 12 at once, memory stays under about 230 MiB; throughput is at most roughly 350–550 checks a second, and less in practice, since 12 hashes at once don't each run at one hash's speed on a laptop chip. Measure on the real server before relying on a number.)
 4. **Session store:** create, look up (Redis then Postgres), slide, delete one, delete all, delete all others; tests including Redis down.
 5. **Signup, login, logout, logout-all:** handlers, service, the lockout counter (fixed window, HMAC'd email key, `RATE_LIMIT_KEY_SECRET`) and limits; the first Postman requests, including the `Secure`-cookie-over-localhost check.
 6. **Middleware:** CheckOrigin, LoadSession, RequireUser, ByClient.

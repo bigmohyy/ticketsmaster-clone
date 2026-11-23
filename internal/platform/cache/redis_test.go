@@ -67,6 +67,10 @@ func TestUnansweredRedisFailsWithinTheDeadline(t *testing.T) {
 }
 
 // newTestRedis connects to the Redis in REDIS_URL, or skips the test.
+//
+// The first connection is opened with a longer deadline (cache.WarmUp, see
+// export_test.go): with the 200ms of a real call, it failed now and then
+// when the whole suite ran at once ("Ping: i/o timeout").
 func newTestRedis(t *testing.T) *cache.Redis {
 	t.Helper()
 	url := os.Getenv("REDIS_URL")
@@ -78,6 +82,9 @@ func newTestRedis(t *testing.T) *cache.Redis {
 		t.Fatalf("NewRedis: %v", err)
 	}
 	t.Cleanup(func() { c.Close() })
+	if err := cache.WarmUp(context.Background(), c); err != nil {
+		t.Fatalf("warm up: %v", err)
+	}
 	if err := c.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}

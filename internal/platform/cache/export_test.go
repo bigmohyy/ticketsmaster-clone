@@ -1,0 +1,25 @@
+package cache
+
+// This file is compiled only with the tests (it ends in _test.go but is in
+// package cache, not cache_test), so it can give the tests something the
+// real API never needs, without making it part of the package.
+
+import (
+	"context"
+	"time"
+)
+
+// warmUpTimeout is how long a test may take to open its first connection.
+const warmUpTimeout = 2 * time.Second
+
+// WarmUp opens a connection to Redis and leaves it in the pool, so the
+// test's calls that follow, each limited to 200ms (opTimeout) like a fan's
+// request, measure the cache rather than how fast a first connection opens.
+// When the whole test suite runs at once under -race, opening it (the TCP
+// connect plus go-redis's handshake) can take longer than 200ms; the API
+// itself has the same cost only at startup.
+func WarmUp(ctx context.Context, r *Redis) error {
+	ctx, cancel := context.WithTimeout(ctx, warmUpTimeout)
+	defer cancel()
+	return r.client.Ping(ctx).Err()
+}

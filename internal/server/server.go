@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
@@ -50,6 +51,7 @@ type Deps struct {
 
 	// Feature handlers. Required.
 	Catalog *catalog.Handler
+	Auth    *auth.Handler
 }
 
 func New(deps Deps) http.Handler {
@@ -60,8 +62,8 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.Catalog == nil {
-		panic("server.New: Deps.Catalog is required") // a wiring bug in main
+	if deps.Catalog == nil || deps.Auth == nil {
+		panic("server.New: Deps.Catalog and Deps.Auth are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()
@@ -84,6 +86,11 @@ func New(deps Deps) http.Handler {
 	// browser lets the frontend read it. Preflights pass through it and the
 	// limiters, and are answered by EndPreflight below.
 	r.Use(httpx.CORS(deps.CORS.AllowedOrigins, deps.CORS.MaxAge))
+	// CSRF protection: every POST, PUT, PATCH and DELETE must come from an
+	// allowed origin, before any other work is done for it (decided
+	// 2026-11-22, docs/api-design.md 3.4). After CORS, so its 403 carries
+	// CORS headers and the frontend can read it.
+	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins))
 	// Whole-server protection first, then each client's own limit.
 	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
 	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID

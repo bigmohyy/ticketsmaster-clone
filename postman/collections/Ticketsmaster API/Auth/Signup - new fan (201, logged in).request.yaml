@@ -1,0 +1,45 @@
+$kind: http-request
+description: "Creates a fan with a new email each run, and logs them in: 201, the user, and the session cookie with every agreed attribute. Saves the email and the token for the next requests."
+url: "{{base_url}}/api/v1/auth/signup"
+method: POST
+headers:
+  Content-Type: application/json
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {
+      "email": "  Fan-{{$timestamp}}@Example.com ",
+      "password": "correct horse battery staple",
+      "first_name": "Postman",
+      "last_name": "Fan"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      pm.test('201 and the user', () => {
+          pm.response.to.have.status(201);
+          pm.expect(b.user.user_id).to.be.a('number');
+          pm.expect(b.user.email).to.match(/^fan-\d+@example\.com$/); // trimmed and lowercased
+          pm.expect(b.user.first_name).to.eql('Postman');
+          pm.expect(b.user).to.not.have.property('password_hash');
+      });
+      const cookie = pm.response.headers.get('Set-Cookie') || '';
+      const token = (cookie.match(/__Host-session=([^;]*)/) || [])[1];
+      pm.test('the session cookie: HttpOnly, Secure, SameSite=Strict, Path=/, 30 days', () => {
+          pm.expect(cookie).to.match(/^__Host-session=[A-Za-z0-9_-]{43};/);
+          pm.expect(cookie).to.include('HttpOnly');
+          pm.expect(cookie).to.include('Secure');
+          pm.expect(cookie).to.include('SameSite=Strict');
+          pm.expect(cookie).to.include('Path=/');
+          pm.expect(cookie).to.not.include('Domain');
+          pm.expect(cookie).to.match(/Max-Age=259\d{4}/); // about 2592000 seconds
+      });
+      pm.test('the token is only in the cookie, never in the body', () => {
+          pm.expect(pm.response.text()).to.not.include(token);
+      });
+      pm.collectionVariables.set('fan_email', b.user.email);
+      pm.collectionVariables.set('session_token', token);
+    language: text/javascript
+order: 1000

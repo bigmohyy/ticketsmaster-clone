@@ -3,16 +3,8 @@ package ratelimit
 import (
 	"context"
 	"errors"
-	"log/slog"
-	"net"
-	"sync"
 	"time"
 )
-
-// fallbackCoolDown is how long Fallback uses the backup after the primary
-// fails, before trying the primary again. Without it, every request during
-// an outage would first wait for the primary to time out, and log a warning.
-const fallbackCoolDown = 5 * time.Second
 
 // Fallback is a Limiter that uses primary (Redis) and, when primary fails,
 // backup (Memory) instead: rate limiting must never take the API down, and
@@ -37,20 +29,15 @@ const fallbackCoolDown = 5 * time.Second
 // The middleware and services see one Limiter and can't tell which answered:
 // the decorator pattern again, like catalog.CachedStore.
 type Fallback struct {
+	breaker // when to use primary, and when backup (breaker.go)
 	primary Limiter
 	backup  Limiter
-	now     func() time.Time // replaced in tests
-
-	mu        sync.Mutex
-	down      bool      // primary failed and hasn't answered since
-	downUntil time.Time // while down: don't try primary before this
-	probing   bool      // while down: one request is trying primary now
 }
 
 // NewFallback returns a limiter using primary, or backup while primary is
 // failing.
 func NewFallback(primary, backup Limiter) *Fallback {
-	return &Fallback{primary: primary, backup: backup, now: time.Now}
+	return &Fallback{breaker: breaker{store: "rate limit store", now: time.Now}, primary: primary, backup: backup}
 }
 
 // MarkUnavailable starts the fallback in its "primary is down" state, for
@@ -122,71 +109,4 @@ func (f *Fallback) check(ctx context.Context, rule Rule, key string,
 		f.failed(ctx, err)
 		return call(f.backup, ctx, rule, key)
 	}
-}
-
-// tryPrimary reports whether to use primary for this call, and whether this
-// call is the single probe sent while primary is down.
-func (f *Fallback) tryPrimary() (use, probe bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	switch {
-	case !f.down:
-		return true, false
-	case f.now().Before(f.downUntil) || f.probing:
-		return false, false
-	default:
-		f.probing = true
-		return true, true
-	}
-}
-
-// endProbe lets another request probe, when this one ended without an answer.
-func (f *Fallback) endProbe(probe bool) {
-	if !probe {
-		return
-	}
-	f.mu.Lock()
-	f.probing = false
-	f.mu.Unlock()
-}
-
-// failed switches to backup for the cool-down. Only the first failure of an
-// outage is logged as a warning, so an outage doesn't flood the log.
-func (f *Fallback) failed(ctx context.Context, err error) {
-	f.mu.Lock()
-	firstFailure := !f.down
-	f.down = true
-	f.probing = false
-	f.downUntil = f.now().Add(fallbackCoolDown)
-	f.mu.Unlock()
-
-	if firstFailure {
-		slog.WarnContext(ctx, "rate limit store unavailable, using memory", "error", err,
-			"retry_in", fallbackCoolDown.String())
-	}
-}
-
-// answered records that primary works (again).
-func (f *Fallback) answered(ctx context.Context, probe bool) {
-	f.mu.Lock()
-	wasDown := f.down
-	f.down = false
-	if probe {
-		f.probing = false
-	}
-	f.mu.Unlock()
-
-	if wasDown {
-		slog.InfoContext(ctx, "rate limit store is back")
-	}
-}
-
-// isTimeout reports whether err is a timeout: the call's own deadline, or a
-// network read or write that took too long.
-func isTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }

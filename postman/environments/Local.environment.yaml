@@ -3,3 +3,6 @@ values:
   - key: base_url
     value: http://localhost:8081
     enabled: true
+  - key: origin
+    value: http://localhost:5173
+    enabled: true

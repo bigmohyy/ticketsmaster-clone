@@ -1,0 +1,39 @@
+$kind: http-request
+description: "An email without an account, from this IP: it locks exactly like a real account would (so the lockout reveals nothing). Runs itself 5 times: 401 four times, then 429 login_locked with Retry-After on the 5th."
+url: "{{base_url}}/api/v1/auth/login"
+method: POST
+headers:
+  Content-Type: application/json
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {"email": "nobody-{{lock_run}}@example.com", "password": "guess number {{lock_try}}"}
+scripts:
+  - type: beforeRequest
+    code: |-
+      if (!pm.collectionVariables.get('lock_try')) {
+          pm.collectionVariables.set('lock_try', 1);
+          pm.collectionVariables.set('lock_run', String(Date.now()));
+      }
+    language: text/javascript
+  - type: afterResponse
+    code: |-
+      const n = Number(pm.collectionVariables.get('lock_try'));
+      if (n < 5) {
+          pm.test('try ' + n + ': 401 invalid_credentials', () => {
+              pm.response.to.have.status(401);
+              pm.expect(pm.response.json().error.code).to.eql('invalid_credentials');
+          });
+          pm.collectionVariables.set('lock_try', n + 1);
+          pm.execution.setNextRequest(pm.info.requestName);
+      } else {
+          pm.test('try 5: 429 login_locked with Retry-After', () => {
+              pm.response.to.have.status(429);
+              pm.expect(pm.response.json().error.code).to.eql('login_locked');
+              pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.within(800, 900);
+          });
+          pm.collectionVariables.unset('lock_try');
+      }
+    language: text/javascript
+order: 9000

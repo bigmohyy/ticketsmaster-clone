@@ -1,0 +1,213 @@
+package auth
+
+import (
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+)
+
+// SessionCookie is the session cookie's name. The __Host- prefix makes the
+// browser itself enforce Secure, Path=/ and no Domain, so no subdomain can
+// set or overwrite it (decided 2026-11-22).
+const SessionCookie = "__Host-session"
+
+// Handler serves the auth endpoints: it speaks HTTP and leaves the rules
+// to Service.
+type Handler struct {
+	service *Service
+	now     func() time.Time
+}
+
+// NewHandler returns the auth endpoints for service.
+func NewHandler(service *Service) *Handler {
+	return &Handler{service: service, now: time.Now}
+}
+
+// signupRequest is POST /auth/signup's body.
+type signupRequest struct {
+	Email     string `json:"email"`
+	Password  string `json:"password"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+}
+
+// Validate normalizes the fields (email trimmed and lowercased, names
+// trimmed; the password is kept exactly as typed) and checks them against
+// the rules in rules.go. Every problem is reported together.
+//
+// The password is checked against the account's own words only from the
+// fields that passed their own checks: the check normalizes them (NFKC),
+// and a refused field may be up to the 1 MB body limit long.
+func (r *signupRequest) Validate() error {
+	r.Email = normalizeEmail(r.Email)
+	r.FirstName = strings.TrimSpace(r.FirstName)
+	r.LastName = strings.TrimSpace(r.LastName)
+
+	problems := map[string]string{}
+	valid := func(field, value, problem string) string {
+		if problem != "" {
+			problems[field] = problem
+			return ""
+		}
+		return value
+	}
+	email := valid("email", r.Email, emailProblem(r.Email))
+	first := valid("first_name", r.FirstName, nameProblem(r.FirstName))
+	last := valid("last_name", r.LastName, nameProblem(r.LastName))
+	if p := newPasswordProblem(r.Password, email, first, last); p != "" {
+		problems["password"] = p
+	}
+	if len(problems) > 0 {
+		return apperr.InvalidFields(problems)
+	}
+	return nil
+}
+
+// loginRequest is POST /auth/login's body.
+type loginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// Validate checks only that both are there, and not absurdly long: never
+// the password rules (see newPasswordProblem), and never the email's
+// format, since a malformed email simply has no account. A password over
+// maxPasswordBytes is refused before it reaches the hasher, which would
+// normalize all of it inside a hashing slot; the 400 says nothing about
+// accounts, since no password that long can exist.
+func (r *loginRequest) Validate() error {
+	r.Email = normalizeEmail(r.Email)
+	problems := map[string]string{}
+	switch {
+	case r.Email == "":
+		problems["email"] = "is required"
+	case len(r.Email) > maxEmailLen:
+		problems["email"] = "must be at most 254 characters"
+	}
+	switch {
+	case r.Password == "":
+		problems["password"] = "is required"
+	case passwordTooLong(r.Password):
+		problems["password"] = tooLongProblem
+	}
+	if len(problems) > 0 {
+		return apperr.InvalidFields(problems)
+	}
+	return nil
+}
+
+// userResponse is the body of signup and login: {"user": {...}}. The token
+// is only ever in the cookie, never in a body.
+type userResponse struct {
+	User User `json:"user"`
+}
+
+// Signup handles POST /api/v1/auth/signup: 201, the user, and the cookie.
+func (h *Handler) Signup(w http.ResponseWriter, r *http.Request) {
+	req, err := httpx.DecodeJSON[signupRequest](w, r)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	in := SignupInput{Email: req.Email, Password: req.Password, FirstName: req.FirstName, LastName: req.LastName}
+	result, err := h.service.Signup(r.Context(), in, sessionToken(r))
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	h.setSessionCookie(w, result)
+	httpx.WriteJSON(w, r, http.StatusCreated, userResponse{User: result.User})
+}
+
+// Login handles POST /api/v1/auth/login: 200, the user, and the cookie.
+func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
+	req, err := httpx.DecodeJSON[loginRequest](w, r)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	// The lockout counts per email + client IP. Without a known IP (no
+	// RealIP), every such request shares one key: stricter, never looser.
+	client, ok := httpx.ByIP(r)
+	if !ok {
+		client = "unknown"
+	}
+	result, err := h.service.Login(r.Context(), req.Email, req.Password, client, sessionToken(r))
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	h.setSessionCookie(w, result)
+	httpx.WriteJSON(w, r, http.StatusOK, userResponse{User: result.User})
+}
+
+// Logout handles POST /api/v1/auth/logout: 204 and an expired cookie,
+// also with no or an unknown cookie (always safe to repeat). If the
+// session can't be ended (the database is down), the cookie is still
+// cleared, and the error tells the client the logout didn't fully happen.
+func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
+	err := h.service.Logout(r.Context(), sessionToken(r))
+	clearSessionCookie(w)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// LogoutAll handles POST /api/v1/auth/logout-all: every session of the
+// logged-in fan ends; 204 and an expired cookie. 401 without a session.
+func (h *Handler) LogoutAll(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.LogoutAll(r.Context(), sessionToken(r)); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	clearSessionCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// sessionToken returns the request's session cookie, or "".
+func sessionToken(r *http.Request) string {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// setSessionCookie sends the session's token: HttpOnly (page scripts can't
+// read it), Secure (HTTPS only), SameSite=Strict (never sent on requests
+// another site starts), Path=/ and no Domain (required by __Host-). It
+// lasts until the session's absolute limit (decided 2026-11-24): the
+// server decides validity, with the idle timeout and sliding; the browser
+// only keeps the cookie that long.
+func (h *Handler) setSessionCookie(w http.ResponseWriter, result LoggedIn) {
+	maxAge := int(math.Ceil(result.Session.AbsoluteExpiresAt.Sub(h.now()).Seconds()))
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookie,
+		Value:    result.Token,
+		Path:     "/",
+		MaxAge:   max(maxAge, 1),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// clearSessionCookie tells the browser to delete the cookie, with the same
+// attributes (a __Host- cookie without them would be refused).
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1, // sent as Max-Age=0: delete now
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}

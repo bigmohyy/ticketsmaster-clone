@@ -7,7 +7,10 @@ description: |-
   2. Reset the data (the checks expect the seed data exactly):
      `Get-Content db\seed\dev.sql -Raw | docker exec -i ticketsmaster-db-1 psql -U mohy -d ticketing -v ON_ERROR_STOP=1`
      then empty the cache: `docker exec ticketsmaster-redis-1 redis-cli FLUSHDB`
-  3. Start the API: `go run ./cmd/api` (port 8081)
+     and the rate limits and lockouts, which persist across restarts (signup allows
+     10 per hour per IP; dev only!): `docker exec ticketsmaster-redis-limits-1 redis-cli FLUSHDB`
+  3. Start the API with `CORS_ALLOWED_ORIGINS=http://localhost:5173` in `.env`
+     (the Auth requests send that Origin): `go run ./cmd/api` (port 8081)
   4. Choose the **Local** environment (`base_url`).
 
   Run everything from a terminal:
@@ -21,8 +24,9 @@ scripts:
       pm.test('[all] has an X-Request-ID header', () => {
           pm.response.to.have.header('X-Request-ID');
       });
-      // A 304 Not Modified has no body, so no Content-Type either.
-      if (pm.response.code !== 304) {
+      // A 304 Not Modified and a 204 No Content have no body, so no
+      // Content-Type either.
+      if (pm.response.code !== 304 && pm.response.code !== 204) {
           pm.test('[all] is JSON', () => {
               pm.expect(pm.response.headers.get('Content-Type')).to.include('application/json');
           });

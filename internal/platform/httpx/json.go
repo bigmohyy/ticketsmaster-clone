@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -175,6 +176,8 @@ func StatusFor(kind apperr.Kind) int {
 		return http.StatusGone // 410
 	case apperr.KindTooManyRequests:
 		return http.StatusTooManyRequests // 429
+	case apperr.KindUnsupportedMediaType:
+		return http.StatusUnsupportedMediaType // 415
 	default:
 		return http.StatusInternalServerError // 500
 	}
@@ -227,6 +230,10 @@ type Validator interface {
 // DecodeJSON reads the request body into a value of type T.
 //
 // It is strict on purpose:
+//   - the body must be declared as JSON (Content-Type: application/json),
+//     else 415: an HTML form can only send other types, so a page on
+//     another site can't post to us without a CORS preflight, which only
+//     allowed origins pass (decided 2026-11-22, docs/api-design.md 3.4);
 //   - the body may be at most MaxBodyBytes;
 //   - unknown fields are rejected, so a typo like "ticket_idss" is reported
 //     instead of being silently ignored;
@@ -237,6 +244,10 @@ type Validator interface {
 // ready to pass to WriteError.
 func DecodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	var dst T
+
+	if !isJSON(r.Header.Get("Content-Type")) {
+		return dst, apperr.UnsupportedMediaType("unsupported_media_type", "Request body must be JSON, sent with Content-Type: application/json")
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	dec := json.NewDecoder(r.Body)
@@ -256,6 +267,15 @@ func DecodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	}
 
 	return dst, nil
+}
+
+// isJSON reports whether a Content-Type header declares JSON:
+// "application/json", with any parameters (like "; charset=utf-8") and in
+// any case. "text/plain" or a form type is refused even if the body
+// happens to be JSON: what matters is what a browser form can send.
+func isJSON(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "application/json"
 }
 
 // validate runs Validate if the decoded value implements Validator.

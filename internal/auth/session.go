@@ -96,19 +96,6 @@ type sessionStore interface {
 	deleteUser(ctx context.Context, userID int64) ([][]byte, error)
 }
 
-// Repository is the auth package's data access (one per package): the
-// sessions table now, the users table from step 5. It is built from
-// db.DBTX, so it works on the pool or inside a transaction (the password
-// change deletes the other sessions in its own transaction, step 7).
-type Repository struct {
-	q *db.Queries
-}
-
-// NewRepository returns a repository using dbtx, a pool or a transaction.
-func NewRepository(dbtx db.DBTX) *Repository {
-	return &Repository{q: db.New(dbtx)}
-}
-
 func (r *Repository) create(ctx context.Context, tokenHash []byte, userID int64, verifiedHash string,
 	createdAt, expiresAt, absoluteExpiresAt time.Time) (bool, error) {
 	n, err := r.q.CreateSession(ctx, db.CreateSessionParams{
@@ -248,6 +235,14 @@ func (s *Sessions) clock() time.Time {
 // signup just stored): if the user's hash has changed since, nothing is
 // created and errPasswordChanged is returned.
 func (s *Sessions) Create(ctx context.Context, userID int64, verifiedHash string) (token string, session Session, err error) {
+	return s.createIn(ctx, s.store, userID, verifiedHash)
+}
+
+// createIn is Create, storing the session in store: Sessions' own, or a
+// Repository inside a transaction (signup creates the account and its
+// session together). Skipping the cache that way loses nothing: the cache
+// doesn't hold new sessions, only ones a lookup has read.
+func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int64, verifiedHash string) (token string, session Session, err error) {
 	now := s.clock()
 	token, hash := newToken()
 	session = Session{
@@ -255,7 +250,7 @@ func (s *Sessions) Create(ctx context.Context, userID int64, verifiedHash string
 		ExpiresAt:         now.Add(s.lifetime.Idle),
 		AbsoluteExpiresAt: now.Add(s.lifetime.Absolute),
 	}
-	created, err := s.store.create(ctx, hash, userID, verifiedHash, now, session.ExpiresAt, session.AbsoluteExpiresAt)
+	created, err := store.create(ctx, hash, userID, verifiedHash, now, session.ExpiresAt, session.AbsoluteExpiresAt)
 	if err != nil {
 		return "", Session{}, err
 	}

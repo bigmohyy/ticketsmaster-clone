@@ -1,0 +1,14 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/auth/logout"
+method: POST
+headers:
+  Origin: "{{origin}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204 even without a session: logging out is always safe to repeat', () => {
+          pm.response.to.have.status(204);
+          pm.expect(pm.response.headers.get('Set-Cookie') || '').to.include('Max-Age=0');
+      });
+    language: text/javascript
+order: 12000

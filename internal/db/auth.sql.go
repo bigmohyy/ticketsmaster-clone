@@ -139,17 +139,19 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (CreateU
 const deleteExpiredSessions = `-- name: DeleteExpiredSessions :execrows
 DELETE FROM sessions
 WHERE
-  token_hash IN (
-    SELECT
-      s.token_hash
-    FROM
-      sessions s
-    WHERE
-      s.expires_at <= $1
-    LIMIT
-      $2
-    FOR UPDATE
-      SKIP LOCKED
+  token_hash = ANY (
+    ARRAY(
+      SELECT
+        s.token_hash
+      FROM
+        sessions s
+      WHERE
+        s.expires_at <= $1
+      LIMIT
+        $2
+      FOR UPDATE
+        SKIP LOCKED
+    )
   )
   AND expires_at <= $1
 `
@@ -170,6 +172,12 @@ type DeleteExpiredSessionsParams struct {
 // subquery, and would delete the session just extended. SKIP LOCKED leaves
 // rows that are being changed to the next run, and lets two overlapping
 // cleanup runs take different rows instead of waiting for each other.
+//
+// The batch is picked once, as an array (= ANY (ARRAY (...)): an InitPlan,
+// run exactly once). With IN (SELECT ...), the planner may choose a nested
+// loop that runs the subquery again, and with SKIP LOCKED each run can pick
+// other rows, so a batch could exceed batch_size (a flaky test, found in
+// review 2026-11-25).
 func (q *Queries) DeleteExpiredSessions(ctx context.Context, arg DeleteExpiredSessionsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteExpiredSessions, arg.Now, arg.BatchSize)
 	if err != nil {

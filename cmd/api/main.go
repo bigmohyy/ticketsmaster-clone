@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
@@ -96,6 +98,11 @@ func run() error {
 	// rateLimitStore stays a nil interface without the limits Redis, for
 	// /readyz (the same nil-interface rule as cachePinger below).
 	var rateLimitStore server.Pinger
+	// The login lockout follows the same pattern: always in memory, and in
+	// the limits Redis (with memory as its fallback) when it is configured.
+	memoryLockout := ratelimit.NewMemoryLockout(cfg.RateLimit.MaxKeys)
+	go memoryLockout.RunCleanup(ctx, time.Minute)
+	var lockout ratelimit.Lockout = memoryLockout
 
 	// With RATE_LIMIT_REDIS_URL, buckets live in the limits Redis, shared by
 	// every API instance and kept across restarts; Fallback answers from
@@ -123,6 +130,23 @@ func run() error {
 		}
 		limiter = fallback
 		rateLimitStore = redisLimiter
+
+		redisLockout := ratelimit.NewRedisLockout(limitsClient)
+		lockoutFallback := ratelimit.NewLockoutFallback(redisLockout, memoryLockout)
+		if err := redisLockout.Prepare(ctx); err != nil {
+			lockoutFallback.MarkUnavailable(ctx, err)
+		}
+		lockout = lockoutFallback
+	}
+
+	// The HMAC key for emails in lockout keys. config requires it with the
+	// limits Redis. Without that Redis, every lockout key stays in this
+	// process's memory, so a random key made now is enough: nothing has to
+	// match across restarts or servers (decided 2026-11-22).
+	lockoutKeySecret := cfg.RateLimit.KeySecret
+	if lockoutKeySecret == nil {
+		lockoutKeySecret = make([]byte, 32)
+		_, _ = rand.Read(lockoutKeySecret) // never fails (Go 1.24+)
 	}
 
 	// The seat map is read through Redis when it is configured, and straight
@@ -134,6 +158,9 @@ func run() error {
 	// nil *cache.Redis to it would make it non-nil (an interface holding a
 	// nil pointer), and /readyz would call Ping on nil and panic.
 	var cachePinger server.Pinger
+	// sessionCache follows the same rule: a nil interface without Redis,
+	// never a nil *cache.Redis (see auth.NewSessions).
+	var sessionCache auth.SessionCache
 	if cfg.RedisURL != "" {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -151,6 +178,23 @@ func run() error {
 
 		seatMap = catalog.NewCachedStore(catalogRepo, redisCache)
 		cachePinger = redisCache
+		sessionCache = redisCache
+	}
+
+	// Fan auth: sessions in Postgres with the cache Redis in front, password
+	// hashing capped at PASSWORD_HASH_CONCURRENCY, and the login lockout.
+	authRepo := auth.NewRepository(pool)
+	sessions, err := auth.NewSessions(authRepo, sessionCache,
+		auth.SessionLifetime{Idle: cfg.Auth.SessionIdle, Absolute: cfg.Auth.SessionAbsolute}, time.Now)
+	if err != nil {
+		return err
+	}
+	// Makes one hash right away (the dummy for logins with unknown emails).
+	hasher := auth.NewPasswordHasher(cfg.Auth.PasswordHashConcurrency)
+	authService, err := auth.NewService(authRepo, sessions, hasher, lockout,
+		auth.LockoutPolicy{Failures: cfg.Auth.LockoutFailures, Duration: cfg.Auth.LockoutDuration}, lockoutKeySecret)
+	if err != nil {
+		return err
 	}
 
 	srv := &http.Server{
@@ -178,6 +222,7 @@ func run() error {
 				// Counting and paging run in SQL and are not cached.
 				Availability: catalogRepo,
 			}, time.Now)),
+			Auth: auth.NewHandler(authService),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or
@@ -205,6 +250,14 @@ func run() error {
 			"rate_limit_global", cfg.RateLimit.Global.String(),
 			"rate_limit_concurrency", cfg.RateLimit.GlobalConcurrency,
 			"rate_limit_anonymous", cfg.RateLimit.Anonymous.String(),
+			"rate_limit_signup", cfg.RateLimit.Signup.String(),
+			"rate_limit_login", cfg.RateLimit.Login.String(),
+			"login_lockout", fmt.Sprintf("%d/%s", cfg.Auth.LockoutFailures, cfg.Auth.LockoutDuration),
+			"session_idle", cfg.Auth.SessionIdle.String(),
+			"session_absolute", cfg.Auth.SessionAbsolute.String(),
+			"password_hash_concurrency", cfg.Auth.PasswordHashConcurrency,
+			// Only whether it was configured: it is a secret.
+			"lockout_key_secret_configured", cfg.RateLimit.KeySecret != nil,
 			// Empty: no browser frontend on another origin can call the API.
 			"cors_allowed_origins", cfg.CORS.AllowedOrigins,
 			"cors_max_age", cfg.CORS.MaxAge.String(),

@@ -1,6 +1,10 @@
 package server
 
-import "github.com/go-chi/chi/v5"
+import (
+	"github.com/go-chi/chi/v5"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+)
 
 // registerRoutes lists every route in the API, so the whole surface can be
 // read in one place. Each feature adds its routes here as it is built.
@@ -21,5 +25,17 @@ func registerRoutes(r chi.Router, deps Deps) {
 		r.Get("/events/{event_id}/sections/{section_id}", deps.Catalog.GetSection)
 		r.Get("/events/{event_id}/tickets", deps.Catalog.ListTickets)
 		r.Get("/layouts/{layout_id}", deps.Catalog.GetLayout)
+
+		// Fan auth (docs/api-design.md 3.1). Signup and login have their
+		// own per-IP limits on top of the per-client one: every attempt
+		// counts, successful or not.
+		r.Route("/auth", func(r chi.Router) {
+			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Signup, httpx.ByIP)).Post("/signup", deps.Auth.Signup)
+			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Login, httpx.ByIP)).Post("/login", deps.Auth.Login)
+			r.Post("/logout", deps.Auth.Logout)
+			// Build step 6 moves it behind RequireUser; until then the
+			// handler finds the session itself.
+			r.Post("/logout-all", deps.Auth.LogoutAll)
+		})
 	})
 }

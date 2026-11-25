@@ -39,6 +39,11 @@ const (
 	// KindTooManyRequests: the caller hit a rate limit or lockout. The
 	// error's RetryAfter says when to try again.
 	KindTooManyRequests
+
+	// KindUnsupportedMediaType: the request body isn't in a format the
+	// endpoint accepts (every JSON endpoint refuses anything but
+	// application/json, so a plain HTML form from another site can't post).
+	KindUnsupportedMediaType
 )
 
 func (k Kind) String() string {
@@ -59,6 +64,8 @@ func (k Kind) String() string {
 		return "gone"
 	case KindTooManyRequests:
 		return "too_many_requests"
+	case KindUnsupportedMediaType:
+		return "unsupported_media_type"
 	default:
 		return fmt.Sprintf("kind(%d)", int(k))
 	}
@@ -140,6 +147,12 @@ func TooManyRequests(code, message string, retryAfter time.Duration) *Error {
 	e := New(KindTooManyRequests, code, message)
 	e.RetryAfter = retryAfter
 	return e
+}
+
+// UnsupportedMediaType returns an error for a request body in a format the
+// endpoint doesn't accept.
+func UnsupportedMediaType(code, message string) *Error {
+	return New(KindUnsupportedMediaType, code, message)
 }
 
 // As finds the first *Error in err's chain, even when it has been wrapped

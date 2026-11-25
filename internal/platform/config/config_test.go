@@ -9,6 +9,9 @@ import (
 
 const validURL = "postgres://user:pass@localhost:5433/db?sslmode=disable"
 
+// testKeySecret is 32 bytes in base64, a valid RATE_LIMIT_KEY_SECRET.
+const testKeySecret = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
 // setEnv sets the given variables for one test and clears the others Load
 // reads, so the developer's own environment can't leak into the test.
 func setEnv(t *testing.T, vars map[string]string) {
@@ -16,7 +19,9 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
-		"RATE_LIMIT_REDIS_URL",
+		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_KEY_SECRET",
+		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
+		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
 	} {
 		t.Setenv(key, vars[key])
@@ -328,7 +333,7 @@ func TestLoadRejectsInvalidRedisURLWithoutEchoingIt(t *testing.T) {
 }
 
 func TestLoadRateLimitRedisURL(t *testing.T) {
-	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"})
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0", "RATE_LIMIT_KEY_SECRET": testKeySecret})
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -372,11 +377,82 @@ func TestLoadRejectsRateLimitsInTheCacheRedis(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": tt.cache, "RATE_LIMIT_REDIS_URL": tt.limits})
+			setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": tt.cache, "RATE_LIMIT_REDIS_URL": tt.limits, "RATE_LIMIT_KEY_SECRET": testKeySecret})
 			_, err := Load()
 			if gotErr := err != nil && strings.Contains(err.Error(), "different Redis server"); gotErr != tt.wantErr {
 				t.Errorf("err = %v, want an error: %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadAuthDefaults(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	a, rl := cfg.Auth, cfg.RateLimit
+	if a.SessionIdle != 168*time.Hour || a.SessionAbsolute != 720*time.Hour {
+		t.Errorf("sessions = %s idle, %s absolute; want 168h and 720h", a.SessionIdle, a.SessionAbsolute)
+	}
+	if a.PasswordHashConcurrency < 1 {
+		t.Errorf("PasswordHashConcurrency = %d, want the number of CPUs", a.PasswordHashConcurrency)
+	}
+	if a.LockoutFailures != 5 || a.LockoutDuration != 15*time.Minute {
+		t.Errorf("lockout = %d failures, %s; want 5 and 15m", a.LockoutFailures, a.LockoutDuration)
+	}
+	if rl.Signup.Limit != 10 || rl.Signup.Per != time.Hour || rl.Login.Limit != 30 || rl.Login.Per != 10*time.Minute {
+		t.Errorf("signup %+v, login %+v; want 10/1h and 30/10m", rl.Signup, rl.Login)
+	}
+	if rl.KeySecret != nil {
+		t.Error("KeySecret set without RATE_LIMIT_KEY_SECRET: main makes a random one then")
+	}
+}
+
+func TestLoadRejectsBadAuthSettings(t *testing.T) {
+	tests := map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"idle of one hour":           {map[string]string{"SESSION_IDLE_TIMEOUT": "1h"}, "SESSION_IDLE_TIMEOUT must be over 1h"},
+		"idle not a duration":        {map[string]string{"SESSION_IDLE_TIMEOUT": "a week"}, "SESSION_IDLE_TIMEOUT must be a duration"},
+		"absolute shorter":           {map[string]string{"SESSION_IDLE_TIMEOUT": "48h", "SESSION_ABSOLUTE_TIMEOUT": "24h"}, "must be at least SESSION_IDLE_TIMEOUT"},
+		"no hashing at all":          {map[string]string{"PASSWORD_HASH_CONCURRENCY": "0"}, "PASSWORD_HASH_CONCURRENCY"},
+		"no failures allowed":        {map[string]string{"LOGIN_LOCKOUT_FAILURES": "0"}, "LOGIN_LOCKOUT_FAILURES"},
+		"a negative lockout":         {map[string]string{"LOGIN_LOCKOUT_DURATION": "-15m"}, "LOGIN_LOCKOUT_DURATION"},
+		"a lockout under a second":   {map[string]string{"LOGIN_LOCKOUT_DURATION": "500ms"}, "LOGIN_LOCKOUT_DURATION must be at least 1s"},
+		"a bad signup rule":          {map[string]string{"RATE_LIMIT_SIGNUP": "ten per hour"}, "RATE_LIMIT_SIGNUP"},
+		"limits Redis, no secret":    {map[string]string{"RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"}, "RATE_LIMIT_KEY_SECRET is required"},
+		"a secret that is too short": {map[string]string{"RATE_LIMIT_KEY_SECRET": "c2hvcnQ="}, "at least 32 random bytes"},
+		"a secret that isn't base64": {map[string]string{"RATE_LIMIT_KEY_SECRET": "not base64 at all!!"}, "at least 32 random bytes"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.env["DATABASE_URL"] = validURL
+			setEnv(t, tt.env)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// The secret decodes to its bytes, and is never repeated in an error.
+func TestLoadKeySecret(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_KEY_SECRET": testKeySecret})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if string(cfg.RateLimit.KeySecret) != "0123456789abcdef0123456789abcdef" {
+		t.Errorf("KeySecret = %q, want the decoded 32 bytes", cfg.RateLimit.KeySecret)
+	}
+
+	const short = "c2VjcmV0LXZhbHVl" // "secret-value", too short
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_KEY_SECRET": short})
+	_, err = Load()
+	if err == nil || strings.Contains(err.Error(), short) || strings.Contains(err.Error(), "secret-value") {
+		t.Errorf("err = %v, want an error that doesn't repeat the secret", err)
 	}
 }

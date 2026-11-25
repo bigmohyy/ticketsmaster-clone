@@ -1,0 +1,17 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/auth/logout-all"
+method: POST
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{session_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204 and an expired cookie', () => {
+          pm.response.to.have.status(204);
+          const cookie = pm.response.headers.get('Set-Cookie') || '';
+          pm.expect(cookie).to.match(/^__Host-session=;/);
+          pm.expect(cookie).to.include('Max-Age=0');
+      });
+    language: text/javascript
+order: 10000

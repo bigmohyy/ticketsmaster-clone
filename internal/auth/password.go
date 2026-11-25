@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/text/unicode/norm"
@@ -67,6 +68,10 @@ type PasswordHasher struct {
 	params argon2Params
 	slots  chan struct{} // one token per hash running now
 	dummy  string        // see CheckNoAccount
+	// compared counts the passwords Check has compared (CheckNoAccount's
+	// included): what the lockout tests count, since a lockout's job is
+	// to bound exactly this.
+	compared atomic.Int64
 }
 
 // NewPasswordHasher returns a hasher that runs at most concurrency hashes
@@ -124,6 +129,7 @@ func (h *PasswordHasher) Check(password, encoded string) (ok, needsRehash bool, 
 	}
 	defer release()
 
+	h.compared.Add(1)
 	got := argon2.IDKey([]byte(norm.NFKC.String(password)), salt,
 		params.time, params.memory, params.threads, params.keyLen)
 	// Constant time: how long the comparison takes says nothing about how

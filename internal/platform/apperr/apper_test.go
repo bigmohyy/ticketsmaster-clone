@@ -22,6 +22,7 @@ func TestConstructorsSetKind(t *testing.T) {
 		{"Conflict", Conflict("c", "m"), KindConflict},
 		{"Gone", Gone("c", "m"), KindGone},
 		{"TooManyRequests", TooManyRequests("c", "m", time.Second), KindTooManyRequests},
+		{"UnsupportedMediaType", UnsupportedMediaType("c", "m"), KindUnsupportedMediaType},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

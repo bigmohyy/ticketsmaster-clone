@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
@@ -31,14 +32,33 @@ func testDeps(db Pinger) Deps {
 			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
 			GlobalConcurrency: 100,
 			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
+			Signup:            ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
+			Login:             ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
+		Auth:           testAuth(),
 		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
 			Events:  noEvents{},
 			Layouts: noLayouts{},
 			Sales:   noEvents{},
 		}, time.Now)),
 	}
+}
+
+// testAuth returns the auth endpoints on a repository with no database:
+// the server tests check routing and middleware, never a real signup.
+func testAuth() *auth.Handler {
+	repo := auth.NewRepository(nil)
+	sessions, err := auth.NewSessions(repo, nil, auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, time.Now)
+	if err != nil {
+		panic(err)
+	}
+	service, err := auth.NewService(repo, sessions, auth.NewPasswordHasher(1), ratelimit.NewMemoryLockout(10),
+		auth.LockoutPolicy{Failures: 5, Duration: 15 * time.Minute}, make([]byte, 32))
+	if err != nil {
+		panic(err)
+	}
+	return auth.NewHandler(service)
 }
 
 // noEvents is an EventReader with no events at all.
@@ -210,12 +230,40 @@ func TestUnknownRouteIsJSON404(t *testing.T) {
 }
 
 func TestWrongMethodIsJSON405(t *testing.T) {
-	rec := do(t, fakePinger{}, http.MethodPost, "/healthz")
+	// From an allowed origin: without one, CheckOrigin refuses any POST
+	// first (see TestStateChangingRequestsNeedAnAllowedOrigin).
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	rec := httptest.NewRecorder()
+	New(deps).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want 405", rec.Code)
 	}
 	assertErrorCode(t, rec, "method_not_allowed")
+}
+
+// The Origin check runs for every state-changing request, before routing
+// and before the handler: a POST from another site, or with no Origin at
+// all, is refused even on an endpoint that would answer it.
+func TestStateChangingRequestsNeedAnAllowedOrigin(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	srv := New(deps)
+	for name, origin := range map[string]string{"no Origin": "", "another site": "https://evil.example"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", name, rec.Code)
+		}
+		assertErrorCode(t, rec, "origin_not_allowed")
+	}
 }
 
 func TestEveryResponseHasRequestID(t *testing.T) {

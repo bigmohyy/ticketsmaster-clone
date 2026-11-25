@@ -109,6 +109,7 @@ type holdRequest struct {
 func decode(body string) (holdRequest, error) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	return DecodeJSON[holdRequest](rec, req)
 }
 
@@ -206,7 +207,42 @@ func (r *pointerValidated) Validate() error {
 func decodeAs[T any](body string) (T, error) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	return DecodeJSON[T](rec, req)
+}
+
+// Only a body declared as JSON is read: an HTML form can't send that type,
+// so a page on another site can't post to us without a CORS preflight.
+func TestDecodeJSONRequiresTheJSONContentType(t *testing.T) {
+	tests := map[string]bool{
+		"application/json":                  true,
+		"application/json; charset=utf-8":   true,
+		"Application/JSON":                  true,
+		"":                                  false,
+		"text/plain":                        false, // what a form can send...
+		"application/x-www-form-urlencoded": false,
+		"multipart/form-data; boundary=x":   false,
+		"application/jsonx":                 false,
+		"application/json;;":                false,
+	}
+	for contentType, ok := range tests {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"event_id":1,"ticket_ids":[1]}`))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		_, err := DecodeJSON[holdRequest](rec, req)
+		if ok && err != nil {
+			t.Errorf("%q: %v, want it accepted", contentType, err)
+		}
+		if !ok {
+			if e, isAppErr := apperr.As(err); !isAppErr || e.Kind != apperr.KindUnsupportedMediaType {
+				t.Errorf("%q: err = %v, want unsupported_media_type", contentType, err)
+			} else if StatusFor(e.Kind) != http.StatusUnsupportedMediaType {
+				t.Errorf("%q: status %d, want 415", contentType, StatusFor(e.Kind))
+			}
+		}
+	}
 }
 
 func TestDecodeJSONRunsValueReceiverValidate(t *testing.T) {

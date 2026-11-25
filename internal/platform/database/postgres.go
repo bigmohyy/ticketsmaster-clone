@@ -143,13 +143,23 @@ func NewPool(ctx context.Context, databaseURL string, opts Options) (*pgxpool.Po
 	return pool, nil
 }
 
+// Beginner starts a transaction: a *pgxpool.Pool, or a pgx.Tx (whose
+// Begin starts a savepoint).
+type Beginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 // WithTx runs fn inside a transaction. If fn returns an error or panics,
 // every change it made is rolled back; otherwise the transaction is committed.
 //
 // Everything fn does must go through tx, not the pool: work done through the
 // pool runs outside the transaction and is not rolled back.
-func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
-	tx, err := pool.Begin(ctx)
+//
+// conn is usually the pool. It may also be a transaction already open (a
+// test's, rolled back at its end): fn then runs in a savepoint inside it,
+// committed or rolled back the same way.
+func WithTx(ctx context.Context, conn Beginner, fn func(tx pgx.Tx) error) error {
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}

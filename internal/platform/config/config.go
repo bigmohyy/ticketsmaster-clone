@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +40,8 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 
 	RateLimit RateLimitConfig
+
+	Auth AuthConfig
 
 	CORS CORSConfig
 
@@ -79,7 +83,40 @@ type RateLimitConfig struct {
 	// instance; it must not evict keys (see docker-compose's redis-limits).
 	// Optional: empty means in-memory limits only. (RATE_LIMIT_REDIS_URL)
 	RedisURL string
+	// Signup and Login limit those endpoints per client IP, on top of
+	// Anonymous: every request counts, successful or not.
+	Signup ratelimit.Rule // (RATE_LIMIT_SIGNUP)
+	Login  ratelimit.Rule // (RATE_LIMIT_LOGIN)
+	// KeySecret is the HMAC key for emails in rate limit keys (the login
+	// lockout), so the limits Redis holds no addresses (decided 2026-11-22,
+	// B5). Required with RedisURL; without it, nil, and main makes a random
+	// one (in-memory keys never leave the process). Never logged.
+	// (RATE_LIMIT_KEY_SECRET: at least 32 random bytes, in base64)
+	KeySecret []byte
 }
+
+// AuthConfig holds fan login settings (docs/api-design.md 3.7).
+type AuthConfig struct {
+	// SessionIdle is how long a session lasts without activity; it must be
+	// over an hour, since activity extends it at most once an hour (the
+	// same rule as auth.NewSessions). (SESSION_IDLE_TIMEOUT)
+	SessionIdle time.Duration
+	// SessionAbsolute is how long a session lasts at most, active or not.
+	// It must be at least SessionIdle. (SESSION_ABSOLUTE_TIMEOUT)
+	SessionAbsolute time.Duration
+	// PasswordHashConcurrency caps the password hashes running at once:
+	// each holds 19 MiB. (PASSWORD_HASH_CONCURRENCY, default: the CPUs)
+	PasswordHashConcurrency int
+	// LockoutFailures wrong passwords for one email from one IP lock that
+	// pair out for LockoutDuration, counted from the first failure.
+	// (LOGIN_LOCKOUT_FAILURES, LOGIN_LOCKOUT_DURATION)
+	LockoutFailures int
+	LockoutDuration time.Duration
+}
+
+// minKeySecretBytes is the shortest RATE_LIMIT_KEY_SECRET accepted: 256
+// bits, as long as the HMAC-SHA256 key it becomes.
+const minKeySecretBytes = 32
 
 // Addr returns the address for the HTTP server to listen on, e.g. ":8081".
 func (c Config) Addr() string {
@@ -160,6 +197,28 @@ func Load() (Config, error) {
 			// another database number on the same server doesn't help.
 			errs = append(errs, errors.New("RATE_LIMIT_REDIS_URL must be a different Redis server from REDIS_URL: the cache evicts keys, which would reset limits (use redis-limits)"))
 		}
+	}
+
+	cfg.RateLimit.Signup = getRule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
+	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
+	cfg.RateLimit.KeySecret = getKeySecret(&errs, os.Getenv("RATE_LIMIT_KEY_SECRET"), cfg.RateLimit.RedisURL != "")
+
+	// Fan auth.
+	cfg.Auth.SessionIdle = getDuration(&errs, "SESSION_IDLE_TIMEOUT", "168h")
+	cfg.Auth.SessionAbsolute = getDuration(&errs, "SESSION_ABSOLUTE_TIMEOUT", "720h")
+	if cfg.Auth.SessionIdle > 0 && cfg.Auth.SessionIdle <= time.Hour {
+		errs = append(errs, fmt.Errorf("SESSION_IDLE_TIMEOUT must be over 1h (sessions are extended at most once an hour), got %s", cfg.Auth.SessionIdle))
+	}
+	if cfg.Auth.SessionIdle > 0 && cfg.Auth.SessionAbsolute > 0 && cfg.Auth.SessionAbsolute < cfg.Auth.SessionIdle {
+		errs = append(errs, fmt.Errorf("SESSION_ABSOLUTE_TIMEOUT (%s) must be at least SESSION_IDLE_TIMEOUT (%s)", cfg.Auth.SessionAbsolute, cfg.Auth.SessionIdle))
+	}
+	cfg.Auth.PasswordHashConcurrency = getPositiveInt(&errs, "PASSWORD_HASH_CONCURRENCY", runtime.NumCPU())
+	cfg.Auth.LockoutFailures = getPositiveInt(&errs, "LOGIN_LOCKOUT_FAILURES", 5)
+	cfg.Auth.LockoutDuration = getDuration(&errs, "LOGIN_LOCKOUT_DURATION", "15m")
+	if cfg.Auth.LockoutDuration > 0 && cfg.Auth.LockoutDuration < time.Second {
+		// Redis counts the window in whole milliseconds, and PEXPIRE 0 would
+		// delete the key: the lockout would silently be off.
+		errs = append(errs, fmt.Errorf("LOGIN_LOCKOUT_DURATION must be at least 1s, got %s", cfg.Auth.LockoutDuration))
 	}
 
 	// CORS_ALLOWED_ORIGINS: optional, comma-separated. Empty means no
@@ -295,6 +354,36 @@ func getRequestTimeout(errs *[]error, raw string) time.Duration {
 		*errs = append(*errs, fmt.Errorf("REQUEST_TIMEOUT must be more than 0 and less than %s (the server's write timeout), like 10s, got %q", WriteTimeout, raw))
 	}
 	return d
+}
+
+// getDuration reads a duration like "15m" or "168h" that must be more
+// than 0, or uses fallback.
+func getDuration(errs *[]error, key, fallback string) time.Duration {
+	raw := getEnv(key, fallback)
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		*errs = append(*errs, fmt.Errorf("%s must be a duration of more than 0, like 15m or 168h, got %q", key, raw))
+		return 0
+	}
+	return d
+}
+
+// getKeySecret decodes RATE_LIMIT_KEY_SECRET (standard base64). It is
+// required when required is true (the limits Redis is configured). The
+// value is never repeated in an error: it is a secret.
+func getKeySecret(errs *[]error, raw string, required bool) []byte {
+	if raw == "" {
+		if required {
+			*errs = append(*errs, errors.New("RATE_LIMIT_KEY_SECRET is required when RATE_LIMIT_REDIS_URL is set: at least 32 random bytes in base64 (see .env.example for a command that makes one)"))
+		}
+		return nil
+	}
+	secret, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(secret) < minKeySecretBytes {
+		*errs = append(*errs, fmt.Errorf("RATE_LIMIT_KEY_SECRET must be at least %d random bytes in standard base64 (see .env.example)", minKeySecretBytes))
+		return nil
+	}
+	return secret
 }
 
 // getRule reads a rate limit rule, or uses fallback if the variable is unset.

@@ -1,0 +1,16 @@
+$kind: http-request
+description: "A made-up cookie of the right shape (64 characters) but not signed by this server: refused without any lookup (its tag doesn't match), and it doesn't stop a public page. It is served as anonymous (limited per IP), and the cookie is left alone: the session middleware never sends Set-Cookie, so a late response can't delete a cookie a login just set."
+url: "{{base_url}}/api/v1/events/1"
+method: GET
+headers:
+  Cookie: "__Host-session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 as anonymous (600), and no Set-Cookie', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('X-RateLimit-Limit')).to.eql('600');
+          pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false;
+      });
+    language: text/javascript
+order: 11500

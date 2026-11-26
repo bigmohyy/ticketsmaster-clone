@@ -84,3 +84,21 @@ func TestWriteCacheableJSONAnswers304WhenTheClientIsUpToDate(t *testing.T) {
 		})
 	}
 }
+
+// A response that already sets a cookie (a dead session cookie being
+// cleared) is private: a shared cache must never replay the Set-Cookie to
+// other fans. The 304 is private too.
+func TestWriteCacheableJSONIsPrivateWhenItSetsACookie(t *testing.T) {
+	for _, ifNoneMatch := range []string{"", "*"} {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := httptest.NewRecorder()
+		http.SetCookie(rec, &http.Cookie{Name: "__Host-session", Value: "", MaxAge: -1})
+		WriteCacheableJSON(rec, req, map[string]int{"a": 1}, time.Hour)
+		if got := rec.Header().Get("Cache-Control"); got != "private, max-age=3600" {
+			t.Errorf("If-None-Match %q: Cache-Control = %q, want private, max-age=3600", ifNoneMatch, got)
+		}
+	}
+}

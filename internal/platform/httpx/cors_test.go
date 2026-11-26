@@ -51,8 +51,42 @@ func TestCORSAllowsConfiguredOrigin(t *testing.T) {
 			t.Errorf("Access-Control-Expose-Headers = %q, want it to include %s", exposed, h)
 		}
 	}
-	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
-		t.Errorf("Access-Control-Allow-Credentials = %q, want none (credentials are off)", got)
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("Access-Control-Allow-Credentials = %q, want true (the session cookie)", got)
+	}
+}
+
+// Credentials are allowed for the configured origins only: another site's
+// page gets no Access-Control-Allow-Credentials, so its browser neither
+// shows it our answers nor (on a preflight) sends the request with cookies.
+func TestCORSCredentialsOnlyForAllowedOrigins(t *testing.T) {
+	for name, req := range map[string]*http.Request{
+		"a request":   getFrom("https://evil.example"),
+		"a preflight": preflightFrom("https://evil.example", http.MethodPost),
+	} {
+		rec, _ := runCORS(t, []string{frontend}, 10*time.Minute, req)
+		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Errorf("%s from another origin: Access-Control-Allow-Credentials = %q, want none", name, got)
+		}
+	}
+	rec, _ := runCORS(t, []string{frontend}, 10*time.Minute, preflightFrom(frontend, http.MethodPost))
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("preflight from the frontend: Access-Control-Allow-Credentials = %q, want true", got)
+	}
+}
+
+// The session is a cookie, so a preflight asking to send Authorization is
+// not allowed it.
+func TestCORSPreflightRefusesAuthorization(t *testing.T) {
+	req := preflightFrom(frontend, http.MethodPost)
+	req.Header.Set("Access-Control-Request-Headers", "content-type, authorization")
+	rec, _ := runCORS(t, []string{frontend}, 10*time.Minute, req)
+
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); strings.Contains(strings.ToLower(got), "authorization") {
+		t.Errorf("Access-Control-Allow-Headers = %q, want no Authorization", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want none: the browser must refuse the request", got)
 	}
 }
 

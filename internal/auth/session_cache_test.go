@@ -170,17 +170,154 @@ func TestCachedEntryPastItsExpiryIsNoSession(t *testing.T) {
 	}
 }
 
-// Made-up but well-formed tokens are never cached: there are endless
-// numbers of them.
-func TestUnknownTokensAreNotCached(t *testing.T) {
-	s, _, cache, _, _, _ := newCachedTest(t, testLifetime)
-	unknown, _ := newToken()
+// A token this server didn't sign never reaches the cache or Postgres, so
+// it can never be cached: there are endless numbers of made-up strings.
+func TestUnsignedTokensNeverReachTheCache(t *testing.T) {
+	s, _, cache, _, _, log := newCachedTest(t, testLifetime)
+	madeUp := strings.Repeat("a", tokenLen)
 
-	if _, err := s.Lookup(ctx, unknown); !errors.Is(err, ErrNoSession) {
+	if _, err := s.Lookup(ctx, madeUp); !errors.Is(err, ErrNoSession) {
 		t.Fatalf("err = %v, want ErrNoSession", err)
 	}
-	if _, ok := cache.data[sessionCacheKey(hashToken(unknown))]; ok {
-		t.Error("an unknown token was cached")
+	if len(*log) != 0 || len(cache.data) != 0 {
+		t.Errorf("calls %v, cache %v; want neither Redis nor Postgres asked", *log, cache.data)
+	}
+}
+
+// replayDead looks token up n times; every answer must be "no session".
+// It returns how many of the lookups read Postgres.
+func replayDead(t *testing.T, s *Sessions, store *fakeStore, token string, n int) int {
+	t.Helper()
+	before := store.count("get")
+	for i := range n {
+		if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+			t.Fatalf("replay %d: err = %v, want ErrNoSession", i+1, err)
+		}
+	}
+	return store.count("get") - before
+}
+
+// assertMarker checks that key holds the deleted marker, for 5 minutes.
+func assertMarker(t *testing.T, cache *fakeSessionCache, key string) {
+	t.Helper()
+	if v := cache.data[key]; string(v) != deletedMarker || cache.ttls[key] != sessionCacheTTL {
+		t.Errorf("cache[%s] = %q for %s, want the deleted marker for %s", key, v, cache.ttls[key], sessionCacheTTL)
+	}
+}
+
+// The review's replay: a signed token that is dead (logged out, its
+// logout marker since expired; or expired) replayed again and again reads
+// Postgres once, then the "no session" marker answers, for 5 minutes.
+// After the marker expires, one more read writes it again.
+func TestDeadTokenReplayReadsPostgresOnce(t *testing.T) {
+	cases := map[string]func(s *Sessions, cache *fakeSessionCache, clock *testClock, token string){
+		"logged out, marker expired": func(s *Sessions, cache *fakeSessionCache, _ *testClock, token string) {
+			if err := s.Delete(ctx, token); err != nil {
+				t.Fatal(err)
+			}
+			delete(cache.data, sessionCacheKey(hashToken(token))) // the logout marker's 5 minutes are up
+		},
+		"expired": func(_ *Sessions, _ *fakeSessionCache, clock *testClock, _ string) {
+			clock.advance(testLifetime.Idle + time.Minute)
+		},
+	}
+	for name, kill := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, store, cache, clock, token, _ := newCachedTest(t, testLifetime)
+			kill(s, cache, clock, token)
+			key := sessionCacheKey(hashToken(token))
+
+			if reads := replayDead(t, s, store, token, 200); reads != 1 {
+				t.Errorf("200 replays read Postgres %d times, want 1", reads)
+			}
+			assertMarker(t, cache, key)
+
+			delete(cache.data, key) // the marker's 5 minutes are up
+			if reads := replayDead(t, s, store, token, 50); reads != 1 {
+				t.Errorf("after the marker expired: %d Postgres reads, want 1", reads)
+			}
+			assertMarker(t, cache, key)
+		})
+	}
+}
+
+// Only a definite "no session" is cached: a Postgres error writes nothing,
+// so the next lookup asks Postgres again.
+func TestPostgresErrorWritesNoMarker(t *testing.T) {
+	s, store, cache, _, token, log := newCachedTest(t, testLifetime)
+	store.getErr = errors.New("connection refused")
+
+	if _, err := s.Lookup(ctx, token); err == nil || errors.Is(err, ErrNoSession) {
+		t.Fatalf("err = %v, want the database error", err)
+	}
+	if slices.Contains(*log, "cache.setnx") || len(cache.data) != 0 {
+		t.Errorf("calls %v, cache %v; want nothing written", *log, cache.data)
+	}
+}
+
+// The "no session" marker never overwrites: an entry written while
+// Postgres was being read (here, between the read and the fill) stays.
+func TestNoSessionMarkerNeverOverwrites(t *testing.T) {
+	s, store, cache, _, _, _ := newCachedTest(t, testLifetime)
+	dead, _ := testTokens.newToken()
+	key := sessionCacheKey(hashToken(dead))
+	store.afterGet = func() { cache.data[key] = []byte("written meanwhile") }
+
+	if _, err := s.Lookup(ctx, dead); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("err = %v, want ErrNoSession", err)
+	}
+	if got := string(cache.data[key]); got != "written meanwhile" {
+		t.Errorf("cache[key] = %q, want the entry written meanwhile, kept", got)
+	}
+}
+
+// A valid session is cached as itself, never as a marker, and keeps
+// working.
+func TestValidSessionNeverGetsAMarker(t *testing.T) {
+	s, _, cache, _, token, _ := newCachedTest(t, testLifetime)
+	for range 3 {
+		if got, err := s.Lookup(ctx, token); err != nil || got.UserID != 42 {
+			t.Fatalf("Lookup = %+v, %v", got, err)
+		}
+	}
+	if v := cache.data[sessionCacheKey(hashToken(token))]; string(v) == deletedMarker || len(v) == 0 {
+		t.Errorf("cache entry %q, want the session", v)
+	}
+}
+
+// With Redis down, a dead token is still refused, reading Postgres every
+// time (as before the marker), with no error for the client and no write
+// attempted to the Redis that just failed.
+func TestDeadTokenWithTheCacheDown(t *testing.T) {
+	captureLogs(t)
+	s, store, cache, _, token, log := newCachedTest(t, testLifetime)
+	if err := s.Delete(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	cache.getErr = errors.New("redis: connection refused")
+	*log = nil
+
+	if reads := replayDead(t, s, store, token, 3); reads != 3 {
+		t.Errorf("%d Postgres reads for 3 replays, want 3", reads)
+	}
+	if slices.Contains(*log, "cache.setnx") {
+		t.Errorf("calls %v: a marker write was tried although the read had failed", *log)
+	}
+}
+
+// A marker that can't be written (Redis refuses writes) costs only speed:
+// the answer is still "no session", and the failure is logged.
+func TestNoSessionMarkerWriteFails(t *testing.T) {
+	logs := captureLogs(t)
+	s, store, cache, _, _, _ := newCachedTest(t, testLifetime)
+	dead, _ := testTokens.newToken()
+	cache.setErr = errors.New("redis: OOM")
+
+	if reads := replayDead(t, s, store, dead, 2); reads != 2 {
+		t.Errorf("%d Postgres reads, want 2 (no marker could be written)", reads)
+	}
+	if !strings.Contains(logs.String(), "session cache write failed") {
+		t.Errorf("log %q, want the write failure", logs.String())
 	}
 }
 
@@ -199,6 +336,17 @@ func TestCachedLookupSurvivesTheCacheBeingDown(t *testing.T) {
 	}
 	if out := logs.String(); !strings.Contains(out, "session cache read failed") || strings.Contains(out, "auth:session") {
 		t.Errorf("want one warning without the key: %s", out)
+	}
+
+	// While Redis stays down, every request with a cookie fails the same
+	// way: the warning is written once per 10 s, not once per request.
+	for range 5 {
+		if _, err := s.Lookup(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "session cache read failed"); n != 1 {
+		t.Errorf("%d warnings for 6 failed reads within 10 s, want 1", n)
 	}
 }
 
@@ -443,7 +591,7 @@ func TestDeletedMarkerAnswersWithoutPostgres(t *testing.T) {
 // tokens must not fill the cache with markers.
 func TestLogoutOfAnUnknownTokenWritesNoMarker(t *testing.T) {
 	s, _, cache, _, _, log := newCachedTest(t, testLifetime)
-	unknown, _ := newToken()
+	unknown, _ := testTokens.newToken()
 
 	if err := s.Delete(ctx, unknown); err != nil {
 		t.Fatal(err)

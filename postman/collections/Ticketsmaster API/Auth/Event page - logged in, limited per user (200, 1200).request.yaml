@@ -1,0 +1,16 @@
+$kind: http-request
+description: "A public page with the live session cookie: the request is limited per user (RATE_LIMIT_USER, 1200/1m), not per IP (RATE_LIMIT_ANONYMOUS, 600/1m, checked by the Catalog event page). The cookie is left alone."
+url: "{{base_url}}/api/v1/events/1"
+method: GET
+headers:
+  Cookie: "__Host-session={{session_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, limited per user (1200), cookie untouched', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('X-RateLimit-Limit')).to.eql('1200');
+          pm.expect(pm.response.headers.has('Set-Cookie')).to.eql(false);
+      });
+    language: text/javascript
+order: 7500

@@ -11,5 +11,8 @@ scripts:
           pm.response.to.have.status(401);
           pm.expect(pm.response.json().error.code).to.eql('unauthenticated');
       });
+      pm.test('no Set-Cookie: only a logout clears the cookie', () => {
+          pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false;
+      });
     language: text/javascript
 order: 11000

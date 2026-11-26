@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"log/slog"
@@ -25,6 +26,13 @@ var t0 = time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 
 var testLifetime = SessionLifetime{Idle: 7 * 24 * time.Hour, Absolute: 30 * 24 * time.Hour}
 
+// testTokenSecret signs every test session's tokens; testTokens makes
+// tokens those sessions accept (issued here, but stored nowhere).
+var (
+	testTokenSecret = []byte(strings.Repeat("s", minTokenSecret))
+	testTokens      = tokenSigner{key: testTokenSecret}
+)
+
 // fakeStore is an in-memory sessionStore that behaves like the queries:
 // sessions are valid strictly before expires_at, sliding is capped at the
 // absolute limit, create checks the verified password hash. It records
@@ -33,6 +41,7 @@ type fakeStore struct {
 	sessions       map[string]Session // by hex token hash
 	passwordHashes map[int64]string   // what users.password_hash holds
 	slideErr       error
+	getErr         error         // fails every get, like Postgres down
 	slideDeadline  time.Duration // time the last slide's context had left
 	getDeadline    time.Duration // time the last get's context had left
 	afterGet       func()        // run once, right after the next get reads
@@ -59,6 +68,9 @@ func (f *fakeStore) get(ctx context.Context, tokenHash []byte, now time.Time) (S
 	f.record("get")
 	if deadline, ok := ctx.Deadline(); ok {
 		f.getDeadline = time.Until(deadline)
+	}
+	if f.getErr != nil {
+		return Session{}, f.getErr
 	}
 	s, ok := f.sessions[hex.EncodeToString(tokenHash)]
 	if hook := f.afterGet; hook != nil {
@@ -127,7 +139,7 @@ func (f *fakeStore) count(op string) int {
 // when cache isn't nil, as NewSessions builds them, with a test clock.
 func newTestSessions(store sessionStore, cache *fakeSessionCache, lifetime SessionLifetime) (*Sessions, *testClock) {
 	clock := &testClock{t: t0}
-	s := &Sessions{store: store, lifetime: lifetime, now: clock.now}
+	s := &Sessions{store: store, lifetime: lifetime, tokens: testTokens, now: clock.now, slideFailures: newThrottledLog(throttledLogEvery)}
 	if cache != nil {
 		cached := newCachedSessionStore(store, cache)
 		s.store, s.markDeleted = cached, cached.markDeleted
@@ -186,7 +198,7 @@ func TestNewSessionsChecksTheLifetime(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := NewSessions(repo, nil, tt.lifetime, time.Now)
+			_, err := NewSessions(repo, nil, testReadLimit(), tt.lifetime, testTokenSecret, time.Now)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("NewSessions err = %v, want an error: %v", err, tt.wantErr)
 			}
@@ -206,8 +218,8 @@ func TestCreateStoresOnlyTheTokensHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !wellFormed(token) {
-		t.Errorf("token %q is not 43 characters of base64url", token)
+	if !s.tokens.authentic(token) || len(token) != 64 {
+		t.Errorf("token %q is not 64 characters of base64url with a valid tag", token)
 	}
 	stored, ok := store.sessions[hex.EncodeToString(hashToken(token))]
 	if !ok {
@@ -248,7 +260,7 @@ func TestLookupRefusesMalformedTokensWithoutALookup(t *testing.T) {
 	var log []string
 	store := newFakeStore(&log)
 	s, _ := newTestSessions(store, newFakeSessionCache(&log), testLifetime)
-	valid, _ := newToken()
+	valid, _ := testTokens.newToken()
 
 	for name, token := range map[string]string{
 		"empty":           "",
@@ -278,7 +290,7 @@ func TestLookupUntilTheSessionExpires(t *testing.T) {
 	if got, err := s.Lookup(ctx, token); err != nil || got.UserID != 42 {
 		t.Fatalf("Lookup = %+v, %v; want user 42", got, err)
 	}
-	unknown, _ := newToken()
+	unknown, _ := testTokens.newToken()
 	if _, err := s.Lookup(ctx, unknown); !errors.Is(err, ErrNoSession) {
 		t.Errorf("an unknown token: err = %v, want ErrNoSession", err)
 	}
@@ -350,6 +362,17 @@ func TestLookupKeepsTheSessionWhenSlidingFails(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "session slide failed") {
 		t.Errorf("no warning logged: %s", logs.String())
+	}
+
+	// With Postgres down, every request due for a slide fails alike: the
+	// warning is written once per 10 s, not once per request.
+	for range 5 {
+		if _, err := s.Lookup(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "session slide failed"); n != 1 {
+		t.Errorf("%d warnings for 6 failed slides within 10 s, want 1", n)
 	}
 }
 
@@ -431,5 +454,36 @@ func TestLookupHasItsOwnDeadline(t *testing.T) {
 	}
 	if store.getDeadline <= 0 || store.getDeadline > lookupTimeout {
 		t.Errorf("the read had %s left, want at most %s", store.getDeadline, lookupTimeout)
+	}
+}
+
+// A token is 64 characters: 32 random bytes and a 16-byte tag. Only the
+// secret that made it accepts it; changing any bit, of the random part or
+// the tag, makes it a token this server never issued.
+func TestTokenSigner(t *testing.T) {
+	token, hash := testTokens.newToken()
+	if len(token) != 64 || !testTokens.authentic(token) || !bytes.Equal(hash, hashToken(token)) {
+		t.Fatalf("token %q (%d characters), authentic %v; want 64 and true", token, len(token), testTokens.authentic(token))
+	}
+	if again, _ := testTokens.newToken(); again == token {
+		t.Error("two tokens are the same: the random part isn't random")
+	}
+	other := tokenSigner{key: []byte(strings.Repeat("o", minTokenSecret))}
+	if other.authentic(token) {
+		t.Error("another secret accepts the token")
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(token)
+	for _, i := range []int{0, tokenRandomBytes - 1, tokenRandomBytes, tokenBytes - 1} {
+		changed := bytes.Clone(raw)
+		changed[i] ^= 0x80
+		if testTokens.authentic(base64.RawURLEncoding.EncodeToString(changed)) {
+			t.Errorf("a token with byte %d changed is still accepted", i)
+		}
+	}
+}
+
+func TestNewSessionsRefusesAShortTokenSecret(t *testing.T) {
+	if _, err := NewSessions(NewRepository(nil), nil, testReadLimit(), testLifetime, make([]byte, minTokenSecret-1), time.Now); err == nil {
+		t.Error("a 31-byte token secret was accepted")
 	}
 }

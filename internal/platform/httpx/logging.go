@@ -17,7 +17,13 @@ import (
 //	level=INFO msg=request method=GET path=/api/v1/events/42
 //	  route=/api/v1/events/{event_id} status=200 bytes=1532 duration_ms=12.4
 //	  client_ip=127.0.0.1 remote_addr=127.0.0.1:52144 user_agent=curl/8.9.1
-//	  request_id=0192b5c4-…
+//	  request_id=0192b5c4-… user_id=42
+//
+// user_id appears when the request was logged in. The session middleware
+// runs further in and finds the user only after this one has started, so
+// LogRequests gives the request an empty user slot (reqctx.WithUserSlot)
+// before calling next; the session middleware fills it, and every log line
+// of the request, this one included, reads it.
 //
 // The level follows the status: 5xx is ERROR, 4xx is WARN, anything else is
 // INFO. Requests to quietPaths (health checks, which platforms call every
@@ -34,6 +40,7 @@ func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			rec := &statusRecorder{ResponseWriter: w}
+			r = r.WithContext(reqctx.WithUserSlot(r.Context()))
 
 			next.ServeHTTP(rec, r)
 

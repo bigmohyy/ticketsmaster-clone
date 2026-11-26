@@ -1,19 +1,28 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
@@ -23,8 +32,10 @@ type fakePinger struct{ err error }
 func (f fakePinger) Ping(context.Context) error { return f.err }
 
 // testDeps returns dependencies with limits high enough never to trip.
+// Auth has no database (see testAuth): no request in these tests carries a
+// well-formed session cookie, except in the tests that use withDB.
 func testDeps(db Pinger) Deps {
-	return Deps{
+	deps := Deps{
 		DB:            db,
 		Limiter:       ratelimit.NewMemory(1000),
 		GlobalLimiter: ratelimit.NewMemory(10),
@@ -32,24 +43,29 @@ func testDeps(db Pinger) Deps {
 			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
 			GlobalConcurrency: 100,
 			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
+			User:              ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
 			Signup:            ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
 			Login:             ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
-		Auth:           testAuth(),
 		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
 			Events:  noEvents{},
 			Layouts: noLayouts{},
 			Sales:   noEvents{},
 		}, time.Now)),
 	}
+	_, deps.Auth, deps.Sessions = testAuth(nil)
+	return deps
 }
 
-// testAuth returns the auth endpoints on a repository with no database:
-// the server tests check routing and middleware, never a real signup.
-func testAuth() *auth.Handler {
-	repo := auth.NewRepository(nil)
-	sessions, err := auth.NewSessions(repo, nil, auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, time.Now)
+// testAuth returns the auth service, endpoints and session middleware on
+// conn: nil (no database) for the tests that check routing and middleware
+// only, or a test transaction for the tests that log a fan in.
+func testAuth(conn auth.Conn) (*auth.Service, *auth.Handler, *auth.Middleware) {
+	repo := auth.NewRepository(conn)
+	sessions, err := auth.NewSessions(repo, nil,
+		auth.SessionReadLimit{Limiter: ratelimit.NewMemory(1000), Rule: ratelimit.Rule{Limit: 10_000, Per: time.Minute}},
+		auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, []byte(strings.Repeat("t", 32)), time.Now)
 	if err != nil {
 		panic(err)
 	}
@@ -58,7 +74,206 @@ func testAuth() *auth.Handler {
 	if err != nil {
 		panic(err)
 	}
-	return auth.NewHandler(service)
+	return service, auth.NewHandler(service), auth.NewMiddleware(sessions)
+}
+
+// withDB puts auth on a transaction of the test database, rolled back when
+// the test ends (skipped without DATABASE_URL), and returns the service, to
+// sign fans up, and the transaction.
+func withDB(t *testing.T, deps *Deps) (*auth.Service, pgx.Tx) {
+	t.Helper()
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set; skipping test that needs a database")
+	}
+	pool, err := database.NewPool(context.Background(), url, database.DefaultOptions())
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	tx, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	var service *auth.Service
+	service, deps.Auth, deps.Sessions = testAuth(tx)
+	return service, tx
+}
+
+// signUp creates a fan and returns their session token.
+func signUp(t *testing.T, service *auth.Service) string {
+	t.Helper()
+	email := "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid"
+	fan, err := service.Signup(context.Background(), auth.SignupInput{
+		Email: email, Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
+	}, "")
+	if err != nil {
+		t.Fatalf("Signup: %v", err)
+	}
+	return fan.Token
+}
+
+// withCookie adds the session cookie to req.
+func withCookie(req *http.Request, token string) *http.Request {
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: token})
+	return req
+}
+
+// A logged-in fan has a bucket of their own (RATE_LIMIT_USER), keyed by
+// user, and doesn't use up their IP's anonymous one; the access log line
+// carries their user_id. This only works with LoadSession before
+// ClientLimit and inside LogRequests.
+func TestLoggedInRequestsAreLimitedPerUser(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 1, Per: time.Hour}
+	deps.RateLimit.User = ratelimit.Rule{Name: "client_user", Limit: 3, Per: time.Hour}
+	service, _ := withDB(t, &deps)
+	token := signUp(t, service)
+	logs := captureServerLogs(t)
+	h := New(deps)
+
+	send := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil) // every request from 192.0.2.1
+		if token != "" {
+			withCookie(req, token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for i := range 3 {
+		rec := send(token)
+		if rec.Code != http.StatusNotFound || rec.Header().Get("X-RateLimit-Limit") != "3" {
+			t.Fatalf("logged in, request %d: status %d, X-RateLimit-Limit %q; want 404 and 3 (the user rule)",
+				i+1, rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+	if rec := send(token); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("logged in, 4th request: status %d, want 429", rec.Code)
+	}
+	// The same IP without the cookie still has its own (anonymous) bucket.
+	if rec := send(""); rec.Code != http.StatusNotFound || rec.Header().Get("X-RateLimit-Limit") != "1" {
+		t.Errorf("anonymous: status %d, X-RateLimit-Limit %q; want 404 and 1", rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+	}
+
+	var line map[string]any
+	if err := json.Unmarshal([]byte(strings.SplitN(logs.String(), "\n", 2)[0]), &line); err != nil {
+		t.Fatalf("first log line: %v (%s)", err, logs)
+	}
+	if line["msg"] != "request" || line["user_id"] == nil {
+		t.Errorf("first access line %v, want one with user_id", line)
+	}
+}
+
+// captureServerLogs sends the default logger (the application's real one,
+// in JSON) to a buffer until the test ends.
+func captureServerLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(logging.New("production", slog.LevelDebug, &buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// A cookie that leads to no session doesn't stop a public request: it
+// goes on as anonymous, and the cookie is left alone (LoadSession never
+// sends Set-Cookie: a late clearing cookie could undo a login). Health
+// checks run LoadSession too (no exemption: without a cookie it does
+// nothing).
+func TestDeadCookieOnAPublicRouteIsLeftAlone(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	service, _ := withDB(t, &deps)
+	h := New(deps)
+	dead := signedUpToken(t, service) // issued here, then logged out
+	if err := service.Logout(context.Background(), dead); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]int{"/healthz": http.StatusOK, "/api/v1/events/42": http.StatusNotFound} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, withCookie(httptest.NewRequest(http.MethodGet, path, nil), dead))
+		if rec.Code != want {
+			t.Errorf("%s: status %d, want %d (the route's own answer)", path, rec.Code, want)
+		}
+		if got := rec.Header().Values("Set-Cookie"); len(got) != 0 {
+			t.Errorf("%s: Set-Cookie %q, want none", path, got)
+		}
+	}
+}
+
+// Logout-all is behind RequireUser: without a session it never reaches
+// the handler (401); logout stays public.
+func TestLogoutAllNeedsALogin(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	h := New(deps)
+	post := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Origin", "http://localhost:5173")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := post("/api/v1/auth/logout-all")
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("logout-all: status %d, want 401", rec.Code)
+	}
+	assertErrorCode(t, rec, "unauthenticated")
+	if rec := post("/api/v1/auth/logout"); rec.Code != http.StatusNoContent {
+		t.Errorf("logout: status %d, want 204 (public)", rec.Code)
+	}
+}
+
+// When the session can't be checked (the database fails), a protected
+// route answers 503 with Retry-After, not 401, so the frontend doesn't log
+// the fan out over our outage; a public route still works. Only
+// RequireUser knows the difference: the handler alone would answer 401.
+func TestProtectedRouteDuringASessionOutage(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	service, tx := withDB(t, &deps)
+	token := signedUpToken(t, service) // a real session, before the "outage"
+	// An error aborts the transaction: every later query in it fails, as
+	// with the database down.
+	if _, err := tx.Exec(context.Background(), "SELECT 1/0"); err == nil {
+		t.Fatal("SELECT 1/0 succeeded")
+	}
+	captureServerLogs(t)
+	h := New(deps)
+
+	req := withCookie(httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout-all", nil), token)
+	req.Header.Set("Origin", "http://localhost:5173")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "5" {
+		t.Errorf("logout-all: status %d, Retry-After %q; want 503 and 5", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	assertErrorCode(t, rec, "service_unavailable")
+	if got := rec.Header().Get("Set-Cookie"); got != "" {
+		t.Errorf("Set-Cookie %q: a cookie that couldn't be checked must be kept", got)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, withCookie(httptest.NewRequest(http.MethodGet, "/healthz", nil), token))
+	if rec.Code != http.StatusOK {
+		t.Errorf("public route: status %d, want 200", rec.Code)
+	}
+}
+
+// server.New refuses to start without the session middleware.
+func TestNewRequiresTheSessionMiddleware(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("New without Deps.Sessions didn't panic")
+		}
+	}()
+	deps := testDeps(fakePinger{})
+	deps.Sessions = nil
+	New(deps)
 }
 
 // noEvents is an EventReader with no events at all.
@@ -525,4 +740,18 @@ func TestReadyzListsTheRateLimitStore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// signedUpToken signs a new fan up through service and returns their
+// session token: tokens are signed, so only auth can make a real one.
+func signedUpToken(t *testing.T, service *auth.Service) string {
+	t.Helper()
+	got, err := service.Signup(context.Background(), auth.SignupInput{
+		Email:    "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
+		Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
+	}, "")
+	if err != nil {
+		t.Fatalf("Signup: %v", err)
+	}
+	return got.Token
 }

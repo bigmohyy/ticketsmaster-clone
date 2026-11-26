@@ -133,6 +133,155 @@ func TestRateLimitFailsOpen(t *testing.T) {
 	}
 }
 
+// The configured defaults, as the server uses them.
+var (
+	anonymousRule = ratelimit.Rule{Name: "client_anonymous", Limit: 600, Per: time.Minute}
+	userRule      = ratelimit.Rule{Name: "client_user", Limit: 1200, Per: time.Minute}
+)
+
+// asUser returns req as the session middleware leaves it for a logged-in
+// fan: the user ID in the context.
+func asUser(req *http.Request, id int64) *http.Request {
+	return req.WithContext(reqctx.WithUserID(req.Context(), id))
+}
+
+// recordingLimiter records the rule and key of every Allow, then asks a
+// real limiter.
+type recordingLimiter struct {
+	ratelimit.Limiter
+	calls []string // "rule:key"
+}
+
+func (l *recordingLimiter) Allow(ctx context.Context, rule ratelimit.Rule, key string) (ratelimit.Result, error) {
+	l.calls = append(l.calls, rule.Name+":"+key)
+	return l.Limiter.Allow(ctx, rule, key)
+}
+
+// Anonymous requests use the anonymous rule by IP, logged-in ones the user
+// rule by user ID, and only that: never also counted per IP.
+func TestClientLimitPicksTheRuleAndKey(t *testing.T) {
+	tests := []struct {
+		name      string
+		req       *http.Request
+		wantLimit string
+		wantCall  string
+	}{
+		{"anonymous", fromIP("/x", "203.0.113.7"), "600", "client_anonymous:203.0.113.7"},
+		{"anonymous IPv6: its /64", fromIP("/x", "2001:db8:1:2::1"), "600", "client_anonymous:2001:db8:1:2::/64"},
+		{"logged in", asUser(fromIP("/x", "203.0.113.7"), 42), "1200", "client_user:42"},
+		{"logged in, no IP known", asUser(httptest.NewRequest(http.MethodGet, "/x", nil), 42), "1200", "client_user:42"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			limiter := &recordingLimiter{Limiter: ratelimit.NewMemory(100)}
+			rec := httptest.NewRecorder()
+			ClientLimit(limiter, anonymousRule, userRule)(ok200).ServeHTTP(rec, tt.req)
+
+			if got := rec.Header().Get("X-RateLimit-Limit"); got != tt.wantLimit {
+				t.Errorf("X-RateLimit-Limit = %q, want %s", got, tt.wantLimit)
+			}
+			if len(limiter.calls) != 1 || limiter.calls[0] != tt.wantCall {
+				t.Errorf("limiter calls %v, want exactly [%s]", limiter.calls, tt.wantCall)
+			}
+		})
+	}
+}
+
+// Each user has a bucket of their own, two users behind one IP included,
+// and a user's requests don't use up the IP's anonymous bucket.
+func TestClientLimitBucketsPerUser(t *testing.T) {
+	onePerHour := func(name string) ratelimit.Rule { return ratelimit.Rule{Name: name, Limit: 1, Per: time.Hour} }
+	h := ClientLimit(ratelimit.NewMemory(100), onePerHour("client_anonymous"), onePerHour("client_user"))(ok200)
+	send := func(req *http.Request) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	const office = "203.0.113.7"
+	tests := []struct {
+		req  *http.Request
+		want int
+		why  string
+	}{
+		{asUser(fromIP("/x", office), 1), 200, "user 1's first request"},
+		{asUser(fromIP("/x", office), 1), 429, "user 1 again: their own bucket is empty"},
+		{asUser(fromIP("/x", office), 2), 200, "user 2 behind the same IP: a bucket of their own"},
+		{asUser(fromIP("/x", "198.51.100.9"), 1), 429, "user 1 from another IP: still user 1's bucket"},
+		{fromIP("/x", office), 200, "anonymous from that IP: the users didn't use its bucket"},
+		{fromIP("/x", office), 429, "anonymous again: the IP's bucket is empty"},
+		{asUser(fromIP("/x", office), 3), 200, "user 3 from that IP: not limited by the IP's bucket"},
+	}
+	for _, tt := range tests {
+		if got := send(tt.req); got != tt.want {
+			t.Errorf("%s: status %d, want %d", tt.why, got, tt.want)
+		}
+	}
+}
+
+func TestClientLimitRefusal(t *testing.T) {
+	captureLogs(t)
+	h := ClientLimit(ratelimit.NewMemory(100), anonymousRule, threePerHour)(ok200)
+	var rec *httptest.ResponseRecorder
+	for range 4 {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, asUser(fromIP("/x", "203.0.113.7"), 42))
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th request: status %d, want 429", rec.Code)
+	}
+	assertErrorCode(t, rec, "rate_limited")
+	if got := rec.Header().Get("Retry-After"); got != "1200" {
+		t.Errorf("Retry-After = %q, want 1200", got)
+	}
+}
+
+func TestClientLimitExemptAndUnkeyed(t *testing.T) {
+	onePerHour := ratelimit.Rule{Name: "t", Limit: 1, Per: time.Hour}
+	h := ClientLimit(ratelimit.NewMemory(100), onePerHour, onePerHour, "/healthz")(ok200)
+
+	for _, req := range []*http.Request{
+		fromIP("/healthz", "203.0.113.7"),
+		asUser(fromIP("/healthz", "203.0.113.7"), 42),
+	} {
+		for range 3 {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Header().Get("X-RateLimit-Limit") != "" {
+				t.Fatalf("exempt path was limited: %d %v", rec.Code, rec.Header())
+			}
+		}
+	}
+	// Anonymous with no client IP (RealIP didn't run): let through.
+	for range 3 {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/x", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unkeyed request: status %d, want 200", rec.Code)
+		}
+	}
+}
+
+func TestClientLimitFailsOpen(t *testing.T) {
+	for name, req := range map[string]*http.Request{
+		"anonymous": fromIP("/x", "203.0.113.7"),
+		"logged in": asUser(fromIP("/x", "203.0.113.7"), 42),
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			rec := httptest.NewRecorder()
+			ClientLimit(brokenLimiter{}, anonymousRule, userRule)(ok200).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("status %d, want 200: a broken limiter must not block traffic", rec.Code)
+			}
+			if line := onlyLine(t, logs); line["msg"] != "rate limiter failed" {
+				t.Errorf("log = %v, want rate limiter failed", line["msg"])
+			}
+		})
+	}
+}
+
 func TestGlobalLimitRate(t *testing.T) {
 	h := GlobalLimit(ratelimit.NewMemory(100), ratelimit.Rule{Name: "global", Limit: 2, Per: time.Hour}, 100, "/healthz")(ok200)
 

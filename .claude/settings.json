@@ -1,5 +1,15 @@
 {
   "enabledPlugins": {
     "superpowers@anthropic-plugin-directory": true
+  },
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash(go vet ./...)",
+      "Bash(gofmt -l *)",
+      "Bash(go build ./...)",
+      "Bash(goose status)",
+      "Bash(docker compose ps)"
+    ]
   }
 }

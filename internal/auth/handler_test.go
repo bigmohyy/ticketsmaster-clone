@@ -5,11 +5,14 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // call sends a JSON body to one of the handler's endpoints, with cookie as
@@ -229,13 +232,37 @@ func TestLogoutEndpoints(t *testing.T) {
 		}
 	}
 
-	// Logout-all needs a session.
-	if rec := call(h.LogoutAll, "", ""); rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthenticated"`) {
-		t.Errorf("logout-all without a session: status %d, body %s", rec.Code, rec.Body)
+}
+
+// Logout-all reads the fan from the context (RequireUser has let the
+// request through): every session of theirs ends, 204 and an expired
+// cookie. Without a user in the context (a route mounted without
+// RequireUser), it refuses with 401 itself.
+func TestLogoutAllEndpoint(t *testing.T) {
+	st := newServiceTest(t)
+	h := NewHandler(st.svc)
+	email := uniqueEmail("http-logout-all")
+	fan := st.signup(t, email)
+	other, _ := st.svc.Login(ctx, email, goodPassword, "203.0.113.7", "")
+
+	if rec := call(h.LogoutAll, "", fan.Token); rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthenticated"`) {
+		t.Errorf("no user in the context, even with a cookie: status %d, body %s; want 401", rec.Code, rec.Body)
 	}
-	other := sessionCookieOf(t, call(h.Login, `{"email":"`+email+`","password":"`+goodPassword+`"}`, "")).Value
-	if rec := call(h.LogoutAll, "", other); rec.Code != http.StatusNoContent {
-		t.Errorf("logout-all: status %d, want 204", rec.Code)
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req = req.WithContext(reqctx.WithUserID(req.Context(), fan.User.ID))
+	rec := httptest.NewRecorder()
+	h.LogoutAll(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status %d, body %s; want 204", rec.Code, rec.Body)
+	}
+	if c := sessionCookieOf(t, rec); c.MaxAge >= 0 || c.Value != "" {
+		t.Errorf("cookie %+v, want it expired", c)
+	}
+	for name, token := range map[string]string{"this device": fan.Token, "another device": other.Token} {
+		if _, err := st.sessions.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+			t.Errorf("%s: %v, want logged out", name, err)
+		}
 	}
 }
 

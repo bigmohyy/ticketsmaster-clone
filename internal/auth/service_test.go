@@ -44,7 +44,7 @@ func newServiceTest(t *testing.T) serviceTest {
 	t.Helper()
 	tx := testTx(t)
 	repo := NewRepository(tx)
-	sessions, err := NewSessions(repo, nil, testLifetime, time.Now)
+	sessions, err := NewSessions(repo, nil, testReadLimit(), testLifetime, testTokenSecret, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestLoginBurstComparesAtMostTheAllowedPasswords(t *testing.T) {
 			t.Run(lockoutName+"/account="+strconv.FormatBool(hasAccount), func(t *testing.T) {
 				lockout := newLockout(t)
 				repo := NewRepository(pool)
-				sessions, err := NewSessions(repo, nil, testLifetime, time.Now)
+				sessions, err := NewSessions(repo, nil, testReadLimit(), testLifetime, testTokenSecret, time.Now)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -665,7 +665,10 @@ func TestLogoutAndLogoutAll(t *testing.T) {
 		t.Error("the phone is still logged in")
 	}
 
-	if err := st.svc.LogoutAll(ctx, laptop.Token); err != nil {
+	// Another fan's session is left alone.
+	other := st.signup(t, uniqueEmail("bystander"))
+
+	if err := st.svc.LogoutAll(ctx, laptop.User.ID); err != nil {
 		t.Fatal(err)
 	}
 	for name, token := range map[string]string{"laptop": laptop.Token, "tablet": tablet.Token} {
@@ -673,8 +676,12 @@ func TestLogoutAndLogoutAll(t *testing.T) {
 			t.Errorf("%s still logged in after logout-all", name)
 		}
 	}
-	if err := st.svc.LogoutAll(ctx, laptop.Token); errCode(err) != "unauthenticated" {
-		t.Errorf("logout-all without a session: %v, want 401 unauthenticated", err)
+	if _, err := st.sessions.Lookup(ctx, other.Token); err != nil {
+		t.Errorf("another fan's session: %v, want untouched", err)
+	}
+	// Repeating it is fine: there is nothing left to end.
+	if err := st.svc.LogoutAll(ctx, laptop.User.ID); err != nil {
+		t.Errorf("logout-all again: %v, want nil", err)
 	}
 }
 

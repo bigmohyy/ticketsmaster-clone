@@ -61,7 +61,7 @@ func TestSessionsAgainstPostgres(t *testing.T) {
 	userID := createDBUser(t, tx)
 	repo := NewRepository(tx)
 	clock := dbClock()
-	s, err := NewSessions(repo, nil, testLifetime, clock.now)
+	s, err := NewSessions(repo, nil, testReadLimit(), testLifetime, testTokenSecret, clock.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,35 +114,12 @@ func TestSessionsAgainstPostgres(t *testing.T) {
 // under its hash, for at most 5 minutes; logout removes the entry.
 func TestSessionsWithTheRealRedisCache(t *testing.T) {
 	tx := testTx(t)
-	url := os.Getenv("REDIS_URL")
-	if url == "" {
-		t.Skip("REDIS_URL not set; skipping test that needs Redis")
-	}
-	redisCache, err := cache.NewRedis(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { redisCache.Close() })
-	// Open the first connection before the test, retrying: under the whole
-	// suite at once, opening it can take longer than one call's 200ms. The
-	// lookups below would then quietly use Postgres and the cache checks
-	// would fail for the wrong reason. Once a Ping works, the connection
-	// stays in the pool.
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		err := redisCache.Ping(ctx)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Redis: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	redisCache := realRedisCache(t)
 
 	userID := createDBUser(t, tx)
 	clock := dbClock()
 	repo := NewRepository(tx)
-	s, err := NewSessions(repo, redisCache, testLifetime, clock.now)
+	s, err := NewSessions(repo, redisCache, testReadLimit(), testLifetime, testTokenSecret, clock.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,5 +204,80 @@ func expectLoggedOut(t *testing.T, s *Sessions, c *cache.Redis, tokens ...string
 		if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
 			t.Errorf("token %d: %v, want ErrNoSession", i+1, err)
 		}
+	}
+}
+
+// realRedisCache returns the cache Redis (skipped without REDIS_URL), with
+// its first connection open.
+func realRedisCache(t *testing.T) *cache.Redis {
+	t.Helper()
+	url := os.Getenv("REDIS_URL")
+	if url == "" {
+		t.Skip("REDIS_URL not set; skipping test that needs Redis")
+	}
+	redisCache, err := cache.NewRedis(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { redisCache.Close() })
+	// Open the first connection before the test, retrying: under the whole
+	// suite at once, opening it can take longer than one call's 200ms. The
+	// lookups below would then quietly use Postgres and the cache checks
+	// would fail for the wrong reason. Once a Ping works, the connection
+	// stays in the pool.
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		err := redisCache.Ping(ctx)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Redis: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return redisCache
+}
+
+// The review's replay against the real Redis and Postgres: a logged-out
+// token whose logout marker has expired, replayed 200 times, reads Postgres
+// once; the "no session" marker answers the rest, for 5 minutes.
+func TestDeadTokenReplayWithTheRealRedis(t *testing.T) {
+	tx := testTx(t)
+	redisCache := realRedisCache(t)
+	userID := createDBUser(t, tx)
+
+	s, err := NewSessions(NewRepository(tx), nil, testReadLimit(), testLifetime, testTokenSecret, dbClock().now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postgres := &countingStore{sessionStore: NewRepository(tx)}
+	cached := newCachedSessionStore(postgres, redisCache)
+	s.store, s.markDeleted = cached, cached.markDeleted
+
+	token, _, err := s.Create(ctx, userID, "stored-hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sessionCacheKey(hashToken(token))
+	t.Cleanup(func() { _ = redisCache.Delete(ctx, key) })
+	if err := s.Delete(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := redisCache.Delete(ctx, key); err != nil { // the logout marker's 5 minutes are up
+		t.Fatal(err)
+	}
+
+	for i := range 200 {
+		if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+			t.Fatalf("replay %d: %v, want ErrNoSession", i+1, err)
+		}
+	}
+	if postgres.gets != 1 {
+		t.Errorf("200 replays read Postgres %d times, want 1", postgres.gets)
+	}
+	v, _, _ := redisCache.Get(ctx, key)
+	left, found, _ := redisCache.TTL(ctx, key)
+	if string(v) != deletedMarker || !found || left <= 0 || left > sessionCacheTTL {
+		t.Errorf("cache entry %q with %s left, want the deleted marker for at most %s", v, left, sessionCacheTTL)
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // SessionCookie is the session cookie's name. The __Host- prefix makes the
@@ -160,9 +161,16 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 // LogoutAll handles POST /api/v1/auth/logout-all: every session of the
-// logged-in fan ends; 204 and an expired cookie. 401 without a session.
+// logged-in fan ends; 204 and an expired cookie. The route is behind
+// RequireUser, which answers 401 without a session; the check here only
+// guards against a route mounted without it.
 func (h *Handler) LogoutAll(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.LogoutAll(r.Context(), sessionToken(r)); err != nil {
+	userID, ok := reqctx.UserID(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, errUnauthenticated)
+		return
+	}
+	if err := h.service.LogoutAll(r.Context(), userID); err != nil {
 		httpx.WriteError(w, r, err)
 		return
 	}

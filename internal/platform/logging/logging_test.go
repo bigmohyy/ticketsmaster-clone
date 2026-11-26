@@ -64,6 +64,56 @@ func TestDerivedLoggersStillAddRequestID(t *testing.T) {
 	}
 }
 
+func TestAddsUserIDFromContext(t *testing.T) {
+	ctx := reqctx.WithUserID(reqctx.WithUserSlot(context.Background()), 42)
+
+	line := logLine(t, func(l *slog.Logger) { l.InfoContext(ctx, "hello") })
+
+	if line["user_id"] != float64(42) {
+		t.Errorf("user_id = %v, want 42", line["user_id"])
+	}
+}
+
+func TestNoUserIDWithoutOne(t *testing.T) {
+	tests := map[string]func(l *slog.Logger){
+		"plain call":                func(l *slog.Logger) { l.Info("hello") },
+		"context without a slot":    func(l *slog.Logger) { l.InfoContext(context.Background(), "hello") },
+		"an empty slot (anonymous)": func(l *slog.Logger) { l.InfoContext(reqctx.WithUserSlot(context.Background()), "hello") },
+	}
+	for name, log := range tests {
+		t.Run(name, func(t *testing.T) {
+			line := logLine(t, log)
+			if _, ok := line["user_id"]; ok {
+				t.Errorf("unexpected user_id: %v", line["user_id"])
+			}
+		})
+	}
+}
+
+// A call that passes user_id itself keeps only its own: the JSON line must
+// not hold the key twice (encoding/json would silently keep the last one,
+// so the raw text is checked).
+func TestUserIDIsNeverWrittenTwice(t *testing.T) {
+	ctx := reqctx.WithUserID(context.Background(), 42)
+	tests := map[string]func(l *slog.Logger){
+		"in the call":        func(l *slog.Logger) { l.InfoContext(ctx, "hello", "user_id", int64(7)) },
+		"in logger.With":     func(l *slog.Logger) { l.With("user_id", int64(7)).InfoContext(ctx, "hello") },
+		"With, then a group": func(l *slog.Logger) { l.With("user_id", int64(7)).WithGroup("g").InfoContext(ctx, "hello", "x", 1) },
+	}
+	for name, log := range tests {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log(New("production", slog.LevelInfo, &buf))
+			if n := strings.Count(buf.String(), `"user_id"`); n != 1 {
+				t.Errorf("user_id written %d times, want once: %s", n, buf.String())
+			}
+			if !strings.Contains(buf.String(), `"user_id":7`) {
+				t.Errorf("the call's own user_id was replaced: %s", buf.String())
+			}
+		})
+	}
+}
+
 func TestFormatPerEnvironment(t *testing.T) {
 	var dev, prod bytes.Buffer
 	New("development", slog.LevelInfo, &dev).Info("hi")
@@ -89,5 +139,36 @@ func TestLevelFiltersLowerLevels(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "kept") {
 		t.Errorf("WARN should be kept at level WARN, got %q", buf.String())
+	}
+}
+
+// From a logger with an open group, the context values still go at the top
+// level, where searches look for them, and the call's own attributes (a
+// user_id of its own included) stay inside the group.
+func TestContextValuesStayTopLevelInsideGroups(t *testing.T) {
+	ctx := reqctx.WithUserID(reqctx.WithRequestID(context.Background(), "req-g"), 42)
+	line := logLine(t, func(l *slog.Logger) {
+		l.With("svc", "api").WithGroup("g").With("a", 1).WithGroup("h").InfoContext(ctx, "hello", "user_id", int64(7))
+	})
+	if line["request_id"] != "req-g" || line["user_id"] != float64(42) || line["svc"] != "api" {
+		t.Errorf("top level = %v; want request_id req-g, user_id 42, svc api", line)
+	}
+	g, _ := line["g"].(map[string]any)
+	h, _ := g["h"].(map[string]any)
+	if g["a"] != float64(1) || h["user_id"] != float64(7) {
+		t.Errorf("groups = %v; want g.a = 1 and g.h.user_id = 7", line["g"])
+	}
+}
+
+// Loggers derived from one grouped logger don't share their groups.
+func TestSiblingGroupedLoggersAreIndependent(t *testing.T) {
+	var buf bytes.Buffer
+	base := New("production", slog.LevelInfo, &buf).WithGroup("g")
+	first, second := base.With("first", 1), base.With("second", 2)
+	first.Info("one")
+	second.Info("two")
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 || strings.Contains(lines[0], "second") || strings.Contains(lines[1], "first") {
+		t.Errorf("the siblings' attributes leaked into each other:\n%s", buf.String())
 	}
 }

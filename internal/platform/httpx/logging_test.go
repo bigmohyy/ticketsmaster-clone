@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // captureLogs sends every log line to a buffer until the test ends, using
@@ -189,6 +190,39 @@ func TestLogRequestsRouteAndRequestID(t *testing.T) {
 	}
 	if line["request_id"] != "req-99" {
 		t.Errorf("request_id = %v, want req-99", line["request_id"])
+	}
+}
+
+// The user is found further in (the session middleware), after the access
+// line's middleware has started; the line still carries the user_id, and
+// an inner handler's own log lines do too.
+func TestLogRequestsCarriesTheUserSetFurtherIn(t *testing.T) {
+	logs := captureLogs(t)
+	h := LogRequests()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := reqctx.WithUserID(r.Context(), 42) // the returned context is not passed back out
+		slog.InfoContext(ctx, "inside")
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil))
+
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 log lines, got %d:\n%s", len(lines), logs)
+	}
+	for _, raw := range lines {
+		var line map[string]any
+		if err := json.Unmarshal([]byte(raw), &line); err != nil {
+			t.Fatal(err)
+		}
+		if line["user_id"] != float64(42) {
+			t.Errorf("%v line: user_id = %v, want 42", line["msg"], line["user_id"])
+		}
+	}
+
+	// Not logged in: no user_id at all.
+	logs.Reset()
+	LogRequests()(ok200).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil))
+	if line := onlyLine(t, logs); line["user_id"] != nil {
+		t.Errorf("anonymous: user_id = %v, want none", line["user_id"])
 	}
 }
 

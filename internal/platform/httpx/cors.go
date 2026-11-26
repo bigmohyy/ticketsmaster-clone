@@ -15,12 +15,19 @@ import (
 // allowedOrigins must already be normalised (see config.CORSConfig) and are
 // compared exactly. Empty means no origin is allowed.
 //
+// Credentials are allowed (Access-Control-Allow-Credentials: true), for the
+// allowed origins only: fans log in with a session cookie (decided
+// 2026-11-22), and a browser only sends cookies on a cross-origin request,
+// and lets the page read the answer, when this header says so. The cookie
+// is SameSite=Strict and every state-changing request needs an allowed
+// Origin (CheckOrigin), so this lets in our own frontends, nobody else.
+//
 // Preflight requests (the OPTIONS request a browser sends before a
 // non-simple request) get their CORS headers here and are then passed on,
 // so the rate limiters see them too. EndPreflight, placed after the rate
 // limiters, ends them. The order in the router must therefore be:
 //
-//	CORS → GlobalLimit → RateLimit → EndPreflight
+//	CORS → GlobalLimit → LoadSession → ClientLimit → EndPreflight
 //
 // CORS runs before the rate limiters so that a 429 carries CORS headers.
 // Without them the browser hides the 429 from the frontend, which then
@@ -45,8 +52,9 @@ func CORS(allowedOrigins []string, maxAge time.Duration) func(http.Handler) http
 		AllowedMethods: []string{
 			http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
 		},
-		// JSON bodies, and login tokens once auth exists (step 3).
-		AllowedHeaders: []string{"Content-Type", "Authorization"},
+		// JSON bodies. No Authorization: the session travels in a cookie,
+		// never in a header (decided 2026-11-22).
+		AllowedHeaders: []string{"Content-Type"},
 
 		// Page JavaScript can only read a few basic response headers unless
 		// they are listed here.
@@ -56,9 +64,9 @@ func CORS(allowedOrigins []string, maxAge time.Duration) func(http.Handler) http
 			"X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
 		},
 
-		// Off until auth decides between cookies and an Authorization
-		// header (step 3). Turn it on only if login uses cookies.
-		AllowCredentials: false,
+		// The session cookie (see above). The library sends it only with
+		// an allowed origin, and never pairs it with "*".
+		AllowCredentials: true,
 
 		MaxAge: int(maxAge / time.Second),
 

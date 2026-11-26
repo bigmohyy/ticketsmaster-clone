@@ -28,7 +28,7 @@ scripts:
       const cookie = pm.response.headers.get('Set-Cookie') || '';
       const token = (cookie.match(/__Host-session=([^;]*)/) || [])[1];
       pm.test('the session cookie: HttpOnly, Secure, SameSite=Strict, Path=/, 30 days', () => {
-          pm.expect(cookie).to.match(/^__Host-session=[A-Za-z0-9_-]{43};/);
+          pm.expect(cookie).to.match(/^__Host-session=[A-Za-z0-9_-]{64};/);
           pm.expect(cookie).to.include('HttpOnly');
           pm.expect(cookie).to.include('Secure');
           pm.expect(cookie).to.include('SameSite=Strict');

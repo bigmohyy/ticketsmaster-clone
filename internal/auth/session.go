@@ -2,12 +2,12 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -43,38 +43,89 @@ type Session struct {
 	AbsoluteExpiresAt time.Time `json:"absolute_expires_at"`
 }
 
-// tokenBytes is the size of a session token: 32 random bytes (256 bits),
-// far beyond guessing.
-const tokenBytes = 32
+// A session token is 32 random bytes (256 bits, far beyond guessing)
+// followed by a 16-byte tag: an HMAC of the random part with the server's
+// SESSION_TOKEN_SECRET. 48 bytes, 64 characters in base64url.
+//
+// The tag is not what makes a token hard to guess: the random part does
+// that. It lets the server tell a token it issued from a made-up one with
+// one HMAC, before any Redis or Postgres read (decided 2026-11-26, build
+// step 6). Without it, a made-up cookie and a valid one whose session
+// isn't cached look the same until Postgres answers, so the only defence
+// against floods of made-up cookies was a per-IP limit on failed lookups,
+// and that let anyone on a shared IP (campus, office, carrier NAT) get every
+// logged-in fan behind it refused (found in review). With the tag, made-up
+// cookies cost nothing and no such limit exists. Dead real tokens (expired,
+// logged out) still reach a lookup, but only signup and login make real
+// tokens, and both are limited; the cache then remembers "no session" for
+// 5 minutes, and SessionReadLimit caps each token's Postgres reads.
+const (
+	tokenRandomBytes = 32
+	tokenTagBytes    = 16
+	tokenBytes       = tokenRandomBytes + tokenTagBytes
+	// minTokenSecret is the shortest SESSION_TOKEN_SECRET accepted.
+	minTokenSecret = 32
+)
 
-// tokenLen is a token's length as text: 32 bytes in base64url without
+// tokenLen is a token's length as text: 48 bytes in base64url without
 // padding.
-var tokenLen = base64.RawURLEncoding.EncodedLen(tokenBytes) // 43
+var tokenLen = base64.RawURLEncoding.EncodedLen(tokenBytes) // 64
 
-// newToken returns a new random token, for the cookie, and its hash, for
-// the database. The token itself is never stored.
-func newToken() (token string, hash []byte) {
+// tokenTagContext is mixed into every tag, so the secret's tags can't be
+// mistaken for an HMAC made for any other purpose. Bump the version to
+// change the token format.
+const tokenTagContext = "ticketsmaster session token v1:"
+
+// tokenSigner makes and checks session tokens with the server's secret.
+type tokenSigner struct {
+	key []byte
+}
+
+func newTokenSigner(key []byte) (tokenSigner, error) {
+	if len(key) < minTokenSecret {
+		return tokenSigner{}, fmt.Errorf("auth: the session token secret must be at least %d bytes", minTokenSecret)
+	}
+	return tokenSigner{key: key}, nil
+}
+
+// newToken returns a new token, for the cookie, and its hash, for the
+// database. The token itself is never stored.
+func (t tokenSigner) newToken() (token string, hash []byte) {
 	b := make([]byte, tokenBytes)
-	_, _ = rand.Read(b) // never fails (crypto/rand, Go 1.24+)
+	_, _ = rand.Read(b[:tokenRandomBytes]) // never fails (crypto/rand, Go 1.24+)
+	copy(b[tokenRandomBytes:], t.tag(b[:tokenRandomBytes]))
 	token = base64.RawURLEncoding.EncodeToString(b)
 	return token, hashToken(token)
 }
 
-// hashToken is the SHA-256 of a token. A plain hash is enough here, unlike
-// passwords: the token is 256 random bits, so there is nothing to guess.
-func hashToken(token string) []byte {
-	h := sha256.Sum256([]byte(token))
-	return h[:]
+// tag is the first tokenTagBytes of HMAC-SHA256(secret, context + random).
+func (t tokenSigner) tag(random []byte) []byte {
+	mac := hmac.New(sha256.New, t.key)
+	mac.Write([]byte(tokenTagContext))
+	mac.Write(random)
+	return mac.Sum(nil)[:tokenTagBytes]
 }
 
-// wellFormed reports whether token could be one of ours. Anything else is
-// refused before any lookup, so made-up cookies cost us nothing.
-func wellFormed(token string) bool {
+// authentic reports whether token is one this server could have issued:
+// the right length, strict base64url, and a tag that matches (compared in
+// constant time). Anything else is refused before any lookup, so made-up
+// cookies cost us one HMAC.
+func (t tokenSigner) authentic(token string) bool {
 	if len(token) != tokenLen {
 		return false
 	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(token)
-	return err == nil && len(b) == tokenBytes
+	if err != nil || len(b) != tokenBytes {
+		return false
+	}
+	return hmac.Equal(b[tokenRandomBytes:], t.tag(b[:tokenRandomBytes]))
+}
+
+// hashToken is the SHA-256 of a token. A plain hash is enough here, unlike
+// passwords: the token holds 256 random bits, so there is nothing to guess.
+func hashToken(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
 }
 
 // sessionStore is what Sessions needs to keep sessions. Repository
@@ -199,25 +250,43 @@ type Sessions struct {
 	store       sessionStore
 	markDeleted func(ctx context.Context, hashes [][]byte) // nil without a cache
 	lifetime    SessionLifetime
+	tokens      tokenSigner
 	now         func() time.Time
+	// slideFailures logs failed slides at most every 10 s: with Postgres
+	// down and Redis up, every request due for a slide fails alike.
+	slideFailures *throttledLog
 }
 
 // NewSessions returns sessions kept in repo, and cached in cache when it
-// isn't nil. now is the clock (time.Now, or a fake in tests).
+// isn't nil. reads caps each token's Postgres reads (see SessionReadLimit;
+// required). tokenSecret signs the tokens (SESSION_TOKEN_SECRET, at least
+// 32 bytes; changing it logs every fan out). now is the clock (time.Now,
+// or a fake in tests).
 //
 // Without Redis, pass a nil interface, never a nil *cache.Redis: an
 // interface holding a nil pointer is not nil, and the first lookup would
 // call Get on nil (the same trap as the optional pingers in main).
-func NewSessions(repo *Repository, cache SessionCache, lifetime SessionLifetime, now func() time.Time) (*Sessions, error) {
+func NewSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, lifetime SessionLifetime,
+	tokenSecret []byte, now func() time.Time) (*Sessions, error) {
 	if lifetime.Idle <= slideEvery || lifetime.Absolute < lifetime.Idle {
 		// With an idle timeout of an hour or less, sliding (at most once an
 		// hour) would never happen in time.
 		return nil, fmt.Errorf("session lifetime: idle %s must be over %s and at most absolute %s",
 			lifetime.Idle, slideEvery, lifetime.Absolute)
 	}
-	s := &Sessions{store: repo, lifetime: lifetime, now: now}
+	tokens, err := newTokenSigner(tokenSecret)
+	if err != nil {
+		return nil, err
+	}
+	// Postgres, behind the read cap, behind the cache: cache hits never
+	// count against the cap.
+	limited, err := newReadLimitedStore(repo, reads)
+	if err != nil {
+		return nil, err
+	}
+	s := &Sessions{store: limited, lifetime: lifetime, tokens: tokens, now: now, slideFailures: newThrottledLog(throttledLogEvery)}
 	if cache != nil {
-		cached := newCachedSessionStore(repo, cache)
+		cached := newCachedSessionStore(limited, cache)
 		s.store, s.markDeleted = cached, cached.markDeleted
 	}
 	return s, nil
@@ -244,7 +313,7 @@ func (s *Sessions) Create(ctx context.Context, userID int64, verifiedHash string
 // doesn't hold new sessions, only ones a lookup has read.
 func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int64, verifiedHash string) (token string, session Session, err error) {
 	now := s.clock()
-	token, hash := newToken()
+	token, hash := s.tokens.newToken()
 	session = Session{
 		UserID:            userID,
 		ExpiresAt:         now.Add(s.lifetime.Idle),
@@ -260,7 +329,8 @@ func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int6
 	return token, session, nil
 }
 
-// Lookup returns the session token leads to, or ErrNoSession. When the
+// Lookup returns the session token leads to, or ErrNoSession (a
+// *tooManyReadsError when the token is over its read cap). When the
 // session's expiry was last pushed over an hour ago, and it hasn't reached
 // its absolute limit, Lookup pushes it to now + idle (sliding).
 //
@@ -268,7 +338,7 @@ func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int6
 // it is (decided 2026-11-23): it is still valid, and the next request
 // tries again. Other errors (the database is down) are returned.
 func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
-	if !wellFormed(token) {
+	if !s.tokens.authentic(token) {
 		return Session{}, ErrNoSession
 	}
 	now := s.clock()
@@ -290,7 +360,7 @@ func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
 	case errors.Is(err, ErrNoSession):
 		return Session{}, ErrNoSession // deleted or expired a moment ago
 	case err != nil:
-		slog.WarnContext(ctx, "session slide failed; the session stays valid until its current expiry",
+		s.slideFailures.warn(ctx, "session slide failed; the session stays valid until its current expiry",
 			"user_id", session.UserID, "error", err)
 		return session, nil
 	}
@@ -311,7 +381,7 @@ func (s *Sessions) dueForSlide(session Session, now time.Time) bool {
 // Delete ends the session token leads to (logout on this device). An
 // unknown or malformed token is not an error: the result is the same.
 func (s *Sessions) Delete(ctx context.Context, token string) error {
-	if !wellFormed(token) {
+	if !s.tokens.authentic(token) {
 		return nil
 	}
 	_, err := s.store.delete(ctx, hashToken(token))

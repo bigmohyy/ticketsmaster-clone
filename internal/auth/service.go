@@ -304,19 +304,10 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 	return s.sessions.Delete(ctx, token)
 }
 
-// LogoutAll ends every session of the fan logged in with token.
-//
-// Until the session middleware exists (build step 6), it finds the fan
-// itself from the token; step 6 moves the route behind RequireUser.
-func (s *Service) LogoutAll(ctx context.Context, token string) error {
-	session, err := s.sessions.Lookup(ctx, token)
-	if errors.Is(err, ErrNoSession) {
-		return errUnauthenticated
-	}
-	if err != nil {
-		return err
-	}
-	return s.sessions.DeleteAll(ctx, session.UserID)
+// LogoutAll ends every session of userID (log out everywhere). The route
+// sits behind RequireUser, so userID is the logged-in fan's.
+func (s *Service) LogoutAll(ctx context.Context, userID int64) error {
+	return s.sessions.DeleteAll(ctx, userID)
 }
 
 // endOldSession ends the session a browser had before logging in again.

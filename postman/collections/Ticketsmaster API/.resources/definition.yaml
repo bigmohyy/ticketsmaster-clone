@@ -17,6 +17,8 @@ description: |-
   `postman collection run "postman/collections/Ticketsmaster API" -e postman/environments/Local.environment.yaml`
 
   Prices are integers in cents (12950 = $129.50) with a separate `currency`.
+variables:
+  layout_etag: ""
 scripts:
   - type: http:afterResponse
     code: |-

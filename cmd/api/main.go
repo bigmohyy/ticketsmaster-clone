@@ -149,6 +149,15 @@ func run() error {
 		_, _ = rand.Read(lockoutKeySecret) // never fails (Go 1.24+)
 	}
 
+	// The key that signs session tokens. config requires it in production.
+	// Elsewhere a random one is fine: every restart then logs every fan
+	// out, which development doesn't mind.
+	sessionTokenSecret := cfg.Auth.SessionTokenSecret
+	if sessionTokenSecret == nil {
+		sessionTokenSecret = make([]byte, 32)
+		_, _ = rand.Read(sessionTokenSecret) // never fails (Go 1.24+)
+	}
+
 	// The seat map is read through Redis when it is configured, and straight
 	// from Postgres when it isn't. (The event page is not cached.)
 	catalogRepo := catalog.NewRepository(pool)
@@ -185,7 +194,10 @@ func run() error {
 	// hashing capped at PASSWORD_HASH_CONCURRENCY, and the login lockout.
 	authRepo := auth.NewRepository(pool)
 	sessions, err := auth.NewSessions(authRepo, sessionCache,
-		auth.SessionLifetime{Idle: cfg.Auth.SessionIdle, Absolute: cfg.Auth.SessionAbsolute}, time.Now)
+		// Each token's Postgres reads are capped at the per-user limit, in
+		// the per-client limiter (decided 2026-11-26; see SessionReadLimit).
+		auth.SessionReadLimit{Limiter: limiter, Rule: cfg.RateLimit.User},
+		auth.SessionLifetime{Idle: cfg.Auth.SessionIdle, Absolute: cfg.Auth.SessionAbsolute}, sessionTokenSecret, time.Now)
 	if err != nil {
 		return err
 	}
@@ -222,7 +234,8 @@ func run() error {
 				// Counting and paging run in SQL and are not cached.
 				Availability: catalogRepo,
 			}, time.Now)),
-			Auth: auth.NewHandler(authService),
+			Auth:     auth.NewHandler(authService),
+			Sessions: auth.NewMiddleware(sessions),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or
@@ -250,6 +263,7 @@ func run() error {
 			"rate_limit_global", cfg.RateLimit.Global.String(),
 			"rate_limit_concurrency", cfg.RateLimit.GlobalConcurrency,
 			"rate_limit_anonymous", cfg.RateLimit.Anonymous.String(),
+			"rate_limit_user", cfg.RateLimit.User.String(),
 			"rate_limit_signup", cfg.RateLimit.Signup.String(),
 			"rate_limit_login", cfg.RateLimit.Login.String(),
 			"login_lockout", fmt.Sprintf("%d/%s", cfg.Auth.LockoutFailures, cfg.Auth.LockoutDuration),
@@ -258,6 +272,7 @@ func run() error {
 			"password_hash_concurrency", cfg.Auth.PasswordHashConcurrency,
 			// Only whether it was configured: it is a secret.
 			"lockout_key_secret_configured", cfg.RateLimit.KeySecret != nil,
+			"session_token_secret_configured", cfg.Auth.SessionTokenSecret != nil,
 			// Empty: no browser frontend on another origin can call the API.
 			"cors_allowed_origins", cfg.CORS.AllowedOrigins,
 			"cors_max_age", cfg.CORS.MaxAge.String(),

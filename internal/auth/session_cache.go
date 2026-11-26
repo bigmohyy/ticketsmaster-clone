@@ -80,17 +80,35 @@ func sessionCacheKey(tokenHash []byte) string {
 type cachedSessionStore struct {
 	next  sessionStore
 	cache SessionCache
+	// readFailures and writeFailures log failed cache reads and writes at
+	// most every 10 s: while Redis is down, every request with a cookie
+	// fails the same way.
+	readFailures, writeFailures *throttledLog
 }
 
 func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStore {
-	return &cachedSessionStore{next: next, cache: c}
+	return &cachedSessionStore{next: next, cache: c,
+		readFailures: newThrottledLog(throttledLogEvery), writeFailures: newThrottledLog(throttledLogEvery)}
 }
 
 // get returns the cached session if there is one; else it reads it from
 // next and caches it (if nothing is cached by then), for sessionCacheTTL
-// or until it expires, whichever is sooner. Unknown tokens are never
-// cached: there are infinitely many, and made-up cookies must not fill the
-// cache.
+// or until it expires, whichever is sooner.
+//
+// "No session" is cached too (found in review, 2026-11-26): when next
+// answers ErrNoSession, the deleted marker is written (SET NX, never over
+// an existing entry) for sessionCacheTTL. Without it, one dead token
+// (logged out more than 5 minutes ago, or expired, which never gets a
+// marker) replayed as fast as possible read Postgres on every request:
+// LoadSession runs before the per-IP limit, so only the global limit
+// capped it. With the marker, each dead token costs about one Postgres
+// read per 5 minutes. Only signed tokens get here (Sessions.Lookup refuses
+// the others before any read), so markers can't pile up for made-up
+// strings: only signup and login make tokens, and both are limited. A
+// token can't turn valid later either: its session row exists before the
+// token is ever sent to a browser, and an expired session never comes
+// back. Only a definite "no session" is cached, never a Postgres error or
+// the read cap's refusal (see SessionReadLimit).
 func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error) {
 	key := sessionCacheKey(tokenHash)
 	b, found, err := c.cache.Get(ctx, key)
@@ -99,7 +117,7 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time
 	case readFailed:
 		// No key in the log, here or in err (cache.Redis leaves keys out of
 		// its errors): it contains the token's hash.
-		slog.WarnContext(ctx, "session cache read failed, using the database", "error", err)
+		c.readFailures.warn(ctx, "session cache read failed, using the database", "error", err)
 	case found && string(b) == deletedMarker:
 		return Session{}, ErrNoSession
 	case found:
@@ -120,19 +138,29 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time
 	}
 
 	s, err := c.next.get(ctx, tokenHash, now)
+	// If the read just failed, Redis is most likely down: writing would
+	// only make the request wait for another timeout.
+	if errors.Is(err, ErrNoSession) && !readFailed {
+		c.fill(ctx, key, []byte(deletedMarker), sessionCacheTTL)
+	}
 	if err != nil {
 		return Session{}, err
 	}
-	// If the read just failed, Redis is most likely down: writing would
-	// only make the request wait for another timeout.
 	if ttl := min(sessionCacheTTL, s.ExpiresAt.Sub(now)); !readFailed && ttl > 0 {
 		if b, err := json.Marshal(s); err == nil {
-			if _, err := c.cache.SetNX(ctx, key, b, ttl); err != nil {
-				slog.WarnContext(ctx, "session cache write failed", "error", err)
-			}
+			c.fill(ctx, key, b, ttl)
 		}
 	}
 	return s, nil
+}
+
+// fill writes value under key unless the key already holds something
+// (SET NX: never over a "deleted" marker, see above). A failed write is
+// logged and ignored: Postgres has the truth, so it only costs speed.
+func (c *cachedSessionStore) fill(ctx context.Context, key string, value []byte, ttl time.Duration) {
+	if _, err := c.cache.SetNX(ctx, key, value, ttl); err != nil {
+		c.writeFailures.warn(ctx, "session cache write failed", "error", err)
+	}
 }
 
 // decodeCachedSession reads a cache entry. Anything that isn't a complete

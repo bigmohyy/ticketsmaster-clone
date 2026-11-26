@@ -20,6 +20,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
 		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_KEY_SECRET",
+		"RATE_LIMIT_USER", "SESSION_TOKEN_SECRET",
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
@@ -66,7 +67,8 @@ func TestLoadLogLevel(t *testing.T) {
 		{"development", "error", slog.LevelError},
 	}
 	for _, tt := range tests {
-		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL})
+		// A production config needs the session token secret.
+		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL, "SESSION_TOKEN_SECRET": testKeySecret})
 
 		cfg, err := Load()
 		if err != nil {
@@ -146,11 +148,15 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.GlobalConcurrency != 500 || rl.MaxKeys != 100_000 {
 		t.Errorf("defaults: concurrency %d, max keys %d; want 500, 100000", rl.GlobalConcurrency, rl.MaxKeys)
 	}
+	if rl.User.Name != "client_user" || rl.User.Limit != 1200 || rl.User.Per != time.Minute {
+		t.Errorf("default User = %+v, want client_user 1200/1m", rl.User)
+	}
 
 	setEnv(t, map[string]string{
 		"DATABASE_URL":                  validURL,
 		"RATE_LIMIT_GLOBAL":             "50/s",
 		"RATE_LIMIT_ANONYMOUS":          "10/1h",
+		"RATE_LIMIT_USER":               "20/1h",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY": "20",
 		"RATE_LIMIT_MAX_KEYS":           "1000",
 	})
@@ -165,6 +171,9 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.GlobalConcurrency != 20 || rl.MaxKeys != 1000 {
 		t.Errorf("overrides not applied: %+v", rl)
 	}
+	if rl.User.Limit != 20 || rl.User.Per != time.Hour {
+		t.Errorf("overrides not applied: user %+v", rl.User)
+	}
 }
 
 func TestLoadRejectsBadNetworkSettings(t *testing.T) {
@@ -173,6 +182,7 @@ func TestLoadRejectsBadNetworkSettings(t *testing.T) {
 		"TRUSTED_PROXIES":               "10.0.0.0/8, nginx",
 		"RATE_LIMIT_GLOBAL":             "lots",
 		"RATE_LIMIT_ANONYMOUS":          "0/1m",
+		"RATE_LIMIT_USER":               "1200",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY": "0",
 		"RATE_LIMIT_MAX_KEYS":           "many",
 	})
@@ -183,6 +193,7 @@ func TestLoadRejectsBadNetworkSettings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"TRUSTED_PROXIES", "RATE_LIMIT_GLOBAL ", "RATE_LIMIT_ANONYMOUS",
+		"RATE_LIMIT_USER",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_MAX_KEYS",
 	} {
 		if !strings.Contains(err.Error(), want) {
@@ -454,5 +465,41 @@ func TestLoadKeySecret(t *testing.T) {
 	_, err = Load()
 	if err == nil || strings.Contains(err.Error(), short) || strings.Contains(err.Error(), "secret-value") {
 		t.Errorf("err = %v, want an error that doesn't repeat the secret", err)
+	}
+}
+
+// SESSION_TOKEN_SECRET is required in production only; elsewhere an empty
+// one is nil (main makes a random one). A bad one is refused anywhere, and
+// never repeated in an error.
+func TestLoadSessionTokenSecret(t *testing.T) {
+	for name, tt := range map[string]struct {
+		env, secret string
+		wantErr     string
+		wantLen     int
+	}{
+		"development, none":      {"development", "", "", 0},
+		"test, none":             {"test", "", "", 0},
+		"production, none":       {"production", "", "SESSION_TOKEN_SECRET is required in production", 0},
+		"production, given":      {"production", testKeySecret, "", 32},
+		"development, too short": {"development", "c2hvcnQ=", "SESSION_TOKEN_SECRET must be at least 32", 0},
+		"not base64":             {"development", "not base64 at all!!", "SESSION_TOKEN_SECRET must be at least 32", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": tt.env, "SESSION_TOKEN_SECRET": tt.secret})
+			cfg, err := Load()
+			switch {
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+				}
+				if tt.secret != "" && strings.Contains(err.Error(), tt.secret) {
+					t.Error("the error repeats the secret")
+				}
+			case err != nil:
+				t.Fatalf("Load: %v", err)
+			case len(cfg.Auth.SessionTokenSecret) != tt.wantLen:
+				t.Errorf("secret of %d bytes, want %d", len(cfg.Auth.SessionTokenSecret), tt.wantLen)
+			}
+		})
 	}
 }

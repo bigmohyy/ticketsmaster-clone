@@ -35,7 +35,15 @@ func WriteCacheableJSON(w http.ResponseWriter, r *http.Request, data any, maxAge
 	etag := makeETag(buf.Bytes())
 	h := w.Header()
 	h.Set("ETag", etag)
-	h.Set("Cache-Control", "public, max-age="+strconv.Itoa(ceilSeconds(maxAge, 0)))
+	// A response that sets a cookie is for this caller only (the session
+	// middleware clears dead session cookies on any route): a shared cache
+	// that stored it would replay the Set-Cookie to everyone, logging out
+	// every fan who views the page. The browser may still keep it.
+	visibility := "public"
+	if _, setsCookie := h["Set-Cookie"]; setsCookie {
+		visibility = "private"
+	}
+	h.Set("Cache-Control", visibility+", max-age="+strconv.Itoa(ceilSeconds(maxAge, 0)))
 
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		// 304 has no body, so it has no Content-Type either. The ETag and

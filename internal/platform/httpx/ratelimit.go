@@ -22,8 +22,6 @@ type KeyFunc func(r *http.Request) (key string, ok bool)
 // keyed by their /64 network: one home or phone usually owns a whole /64
 // and can switch addresses inside it at will, so a single address would be
 // trivial to rotate around.
-//
-// Step 3 (auth) adds ByClient: the user when logged in, ByIP otherwise.
 func ByIP(r *http.Request) (string, bool) {
 	ip, ok := reqctx.ClientIP(r.Context())
 	if !ok {
@@ -58,14 +56,47 @@ func ipKey(ip netip.Addr) string {
 //
 // If the limiter fails, the request is let through and the failure logged:
 // a broken limiter must not take the whole API down (fail open).
+//
+// It is for the per-action rules (signup, login); the per-client limit on
+// every request is ClientLimit.
 func RateLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, key KeyFunc, exempt ...string) func(http.Handler) http.Handler {
+	return limitBy(limiter, func(r *http.Request) (ratelimit.Rule, string, bool) {
+		k, ok := key(r)
+		return rule, k, ok
+	}, exempt)
+}
+
+// ClientLimit returns middleware that limits every client, choosing the
+// rule and key per request (tier 2, docs/api-design.md → Rate limits):
+//
+//   - logged in (a user ID in the context, see reqctx.UserID): rule user,
+//     keyed by the user ID in decimal. Not also counted per IP: a whole
+//     office behind one IP isn't one person.
+//   - anonymous: rule anonymous, keyed ByIP (no IP known: let through).
+//
+// It must run after the session middleware, which puts the user in the
+// context. Headers, the 429, exempt paths and failing open are those of
+// RateLimit.
+func ClientLimit(limiter ratelimit.Limiter, anonymous, user ratelimit.Rule, exempt ...string) func(http.Handler) http.Handler {
+	return limitBy(limiter, func(r *http.Request) (ratelimit.Rule, string, bool) {
+		if id, ok := reqctx.UserID(r.Context()); ok {
+			return user, strconv.FormatInt(id, 10), true
+		}
+		k, ok := ByIP(r)
+		return anonymous, k, ok
+	}, exempt)
+}
+
+// limitBy is the body RateLimit and ClientLimit share: pick returns the
+// rule and key for a request, or ok=false to let it through unlimited.
+func limitBy(limiter ratelimit.Limiter, pick func(r *http.Request) (rule ratelimit.Rule, key string, ok bool), exempt []string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if slices.Contains(exempt, r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			k, ok := key(r)
+			rule, k, ok := pick(r)
 			if !ok {
 				next.ServeHTTP(w, r)
 				return
@@ -84,13 +115,20 @@ func RateLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, key KeyFunc, exem
 			h.Set("X-RateLimit-Reset", strconv.Itoa(ceilSeconds(res.Reset, 0)))
 
 			if !res.Allowed {
-				WriteError(w, r, apperr.TooManyRequests("rate_limited",
-					"Too many requests. Please slow down and try again shortly.", res.RetryAfter))
+				WriteRateLimited(w, r, res.RetryAfter)
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// WriteRateLimited sends the refusal of a per-client or per-action limit:
+// 429, code "rate_limited", and Retry-After. The limits here use it, and so
+// does auth's per-token cap on session reads.
+func WriteRateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
+	WriteError(w, r, apperr.TooManyRequests("rate_limited",
+		"Too many requests. Please slow down and try again shortly.", retryAfter))
 }
 
 // GlobalLimit returns middleware that protects the whole server, whoever

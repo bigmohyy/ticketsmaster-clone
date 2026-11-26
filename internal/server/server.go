@@ -52,6 +52,9 @@ type Deps struct {
 	// Feature handlers. Required.
 	Catalog *catalog.Handler
 	Auth    *auth.Handler
+	// Sessions finds each request's logged-in fan (LoadSession) and guards
+	// the routes that need one (RequireUser). Required.
+	Sessions *auth.Middleware
 }
 
 func New(deps Deps) http.Handler {
@@ -62,8 +65,8 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.Catalog == nil || deps.Auth == nil {
-		panic("server.New: Deps.Catalog and Deps.Auth are required") // a wiring bug in main
+	if deps.Catalog == nil || deps.Auth == nil || deps.Sessions == nil {
+		panic("server.New: Deps.Catalog, Deps.Auth and Deps.Sessions are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()
@@ -93,9 +96,20 @@ func New(deps Deps) http.Handler {
 	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins))
 	// Whole-server protection first, then each client's own limit.
 	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
-	// Step 3 (auth): switch to ByClient, keying logged-in users by user ID
-	// with their own RATE_LIMIT_USER rule; anonymous requests stay by IP.
-	r.Use(httpx.RateLimit(deps.Limiter, rl.Anonymous, httpx.ByIP, healthPaths...))
+	// The logged-in fan, if any. A cookie this server didn't sign costs one
+	// HMAC and no read. With the cache Redis up, a signed one is answered
+	// from it (the session, or the "no session" marker): about one Postgres
+	// read per token per 5 minutes. Without it (unset or down), every
+	// lookup reads Postgres, so each token's reads are capped at
+	// RATE_LIMIT_USER (auth.SessionReadLimit); past that, 429. After
+	// GlobalLimit, so lookups can't come faster than the server's own
+	// limit. It never sets a cookie, and rejects only over the read cap:
+	// RequireUser rejects on protected routes. Before the request timeout:
+	// the lookup has its own 2s deadline.
+	r.Use(deps.Sessions.LoadSession)
+	// After LoadSession: logged-in fans are limited per user
+	// (RATE_LIMIT_USER), everyone else per IP (RATE_LIMIT_ANONYMOUS).
+	r.Use(httpx.ClientLimit(deps.Limiter, rl.Anonymous, rl.User, healthPaths...))
 	// Last: preflights have now been rate limited, so answer them (204)
 	// before routing, which has no OPTIONS routes.
 	r.Use(httpx.EndPreflight)

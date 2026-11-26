@@ -36,5 +36,8 @@ scripts:
           pm.expect(onSale.getTime()).to.be.below(Date.now());
       });
       pm.test('times are UTC', () => pm.expect(e.starts_at).to.match(/Z$/));
+      pm.test('anonymous: limited per IP (600)', () => {
+          pm.expect(pm.response.headers.get('X-RateLimit-Limit')).to.eql('600');
+      });
     language: text/javascript
 order: 1000

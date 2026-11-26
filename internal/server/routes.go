@@ -32,10 +32,15 @@ func registerRoutes(r chi.Router, deps Deps) {
 		r.Route("/auth", func(r chi.Router) {
 			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Signup, httpx.ByIP)).Post("/signup", deps.Auth.Signup)
 			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Login, httpx.ByIP)).Post("/login", deps.Auth.Login)
+			// Public: logging out is always safe, with or without a session.
 			r.Post("/logout", deps.Auth.Logout)
-			// Build step 6 moves it behind RequireUser; until then the
-			// handler finds the session itself.
-			r.Post("/logout-all", deps.Auth.LogoutAll)
+
+			// Logged in only: 401 without a session, 503 if it couldn't be
+			// checked.
+			r.Group(func(r chi.Router) {
+				r.Use(deps.Sessions.RequireUser)
+				r.Post("/logout-all", deps.Auth.LogoutAll)
+			})
 		})
 	})
 }

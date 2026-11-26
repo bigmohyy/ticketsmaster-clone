@@ -78,6 +78,7 @@ type RateLimitConfig struct {
 	Global            ratelimit.Rule // all clients together            (RATE_LIMIT_GLOBAL)
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
 	Anonymous         ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)
+	User              ratelimit.Rule // per user, logged in             (RATE_LIMIT_USER)
 	MaxKeys           int            // max buckets kept in memory      (RATE_LIMIT_MAX_KEYS)
 	// RedisURL is the Redis that stores the buckets, shared by every API
 	// instance; it must not evict keys (see docker-compose's redis-limits).
@@ -112,10 +113,18 @@ type AuthConfig struct {
 	// (LOGIN_LOCKOUT_FAILURES, LOGIN_LOCKOUT_DURATION)
 	LockoutFailures int
 	LockoutDuration time.Duration
+	// SessionTokenSecret signs session tokens, so a made-up cookie is
+	// refused before any lookup (decided 2026-11-26). Required in
+	// production; elsewhere it may be empty, and main makes a random one
+	// (every restart then logs every fan out: fine for development).
+	// Changing it logs every fan out. Never logged.
+	// (SESSION_TOKEN_SECRET: at least 32 random bytes, in base64)
+	SessionTokenSecret []byte
 }
 
-// minKeySecretBytes is the shortest RATE_LIMIT_KEY_SECRET accepted: 256
-// bits, as long as the HMAC-SHA256 key it becomes.
+// minKeySecretBytes is the shortest secret accepted (RATE_LIMIT_KEY_SECRET,
+// SESSION_TOKEN_SECRET): 256 bits, as long as the HMAC-SHA256 key it
+// becomes.
 const minKeySecretBytes = 32
 
 // Addr returns the address for the HTTP server to listen on, e.g. ":8081".
@@ -183,6 +192,8 @@ func Load() (Config, error) {
 	// Tune them with load tests (Phase 2).
 	cfg.RateLimit.Global = getRule(&errs, "RATE_LIMIT_GLOBAL", "global", "1000/1s")
 	cfg.RateLimit.Anonymous = getRule(&errs, "RATE_LIMIT_ANONYMOUS", "client_anonymous", "600/1m")
+	// Twice the anonymous limit: logged-in fans are known (agreed, 3.6).
+	cfg.RateLimit.User = getRule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
 	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).
@@ -201,7 +212,8 @@ func Load() (Config, error) {
 
 	cfg.RateLimit.Signup = getRule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
 	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
-	cfg.RateLimit.KeySecret = getKeySecret(&errs, os.Getenv("RATE_LIMIT_KEY_SECRET"), cfg.RateLimit.RedisURL != "")
+	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
+		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 
 	// Fan auth.
 	cfg.Auth.SessionIdle = getDuration(&errs, "SESSION_IDLE_TIMEOUT", "168h")
@@ -220,6 +232,8 @@ func Load() (Config, error) {
 		// delete the key: the lockout would silently be off.
 		errs = append(errs, fmt.Errorf("LOGIN_LOCKOUT_DURATION must be at least 1s, got %s", cfg.Auth.LockoutDuration))
 	}
+	cfg.Auth.SessionTokenSecret = getSecret(&errs, "SESSION_TOKEN_SECRET",
+		cfg.Env == "production", "in production (ENV=production)")
 
 	// CORS_ALLOWED_ORIGINS: optional, comma-separated. Empty means no
 	// browser page on another origin may read the API's responses.
@@ -368,19 +382,22 @@ func getDuration(errs *[]error, key, fallback string) time.Duration {
 	return d
 }
 
-// getKeySecret decodes RATE_LIMIT_KEY_SECRET (standard base64). It is
-// required when required is true (the limits Redis is configured). The
-// value is never repeated in an error: it is a secret.
-func getKeySecret(errs *[]error, raw string, required bool) []byte {
+// getSecret decodes the secret in the variable key (standard base64, at
+// least minKeySecretBytes). It is required when required is true; when
+// says when, for the error. Empty and not required gives nil. The value is
+// never repeated in an error: it is a secret.
+func getSecret(errs *[]error, key string, required bool, when string) []byte {
+	raw := os.Getenv(key)
 	if raw == "" {
 		if required {
-			*errs = append(*errs, errors.New("RATE_LIMIT_KEY_SECRET is required when RATE_LIMIT_REDIS_URL is set: at least 32 random bytes in base64 (see .env.example for a command that makes one)"))
+			*errs = append(*errs, fmt.Errorf("%s is required %s: at least %d random bytes in base64 (see .env.example for a command that makes one)",
+				key, when, minKeySecretBytes))
 		}
 		return nil
 	}
 	secret, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil || len(secret) < minKeySecretBytes {
-		*errs = append(*errs, fmt.Errorf("RATE_LIMIT_KEY_SECRET must be at least %d random bytes in standard base64 (see .env.example)", minKeySecretBytes))
+		*errs = append(*errs, fmt.Errorf("%s must be at least %d random bytes in standard base64 (see .env.example)", key, minKeySecretBytes))
 		return nil
 	}
 	return secret

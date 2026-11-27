@@ -481,7 +481,7 @@ func newTestLockoutFallback() (*LockoutFallback, *brokenLockout, *MemoryLockout)
 // Redis down: the lockout keeps working, in memory. Logins are neither
 // refused nor left unlimited.
 func TestLockoutFallbackKeepsCountingWhenRedisFails(t *testing.T) {
-	f, primary, _ := newTestLockoutFallback()
+	f, primary, backup := newTestLockoutFallback()
 	primary.setErr(errors.New("redis: connection refused"))
 
 	for i := 1; i <= 6; i++ {
@@ -495,6 +495,9 @@ func TestLockoutFallbackKeepsCountingWhenRedisFails(t *testing.T) {
 	}
 	if err := f.Refund(ctx, loginRule, "k"); err != nil {
 		t.Errorf("Refund: %v", err)
+	}
+	if a, _ := backup.Peek(ctx, loginRule, "k"); a.Count != 5 {
+		t.Errorf("memory holds %d attempts after 6 and a refund, want 5 (refunded in memory)", a.Count)
 	}
 	if primary.calls != 1 {
 		t.Errorf("Redis called %d times during the cool-down, want 1", primary.calls)

@@ -332,6 +332,64 @@ func TestEventMicroCacheSurvivesAPanic(t *testing.T) {
 
 // When the cache is full of fresh entries, a new event is still served,
 // only not kept; once entries expire, they are swept to make room.
+// The sweep removes expired entries, and keeps fresh ones and a load still
+// running (found in review, 2026-11-27: before it, expired entries stayed
+// until the cache was full).
+func TestEventMicroCacheSweepRemovesExpiredEntries(t *testing.T) {
+	events := &countingEvents{}
+	c, clock := newMicroTest(events)
+	for id := int64(1); id <= 3; id++ {
+		if _, err := c.EventData(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock.advance(EventMicroCacheTTL)
+	if _, err := c.EventData(context.Background(), 4); err != nil { // fresh
+		t.Fatal(err)
+	}
+	slow := &countingEvents{unblock: make(chan struct{})}
+	c.next = slow
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = c.EventData(ctx, 5) }() // a load still running
+	waitFor(t, "the load to start", func() bool { return slow.count(5) == 1 })
+
+	c.sweep()
+
+	c.mu.Lock()
+	_, kept4 := c.entries[4]
+	_, kept5 := c.entries[5]
+	n := len(c.entries)
+	c.mu.Unlock()
+	if n != 2 || !kept4 || !kept5 {
+		t.Errorf("%d entries after the sweep (fresh kept: %v, running kept: %v); want only the fresh one and the running load", n, kept4, kept5)
+	}
+	close(slow.unblock)
+}
+
+// RunCleanup sweeps on its interval and stops with its context.
+func TestEventMicroCacheRunCleanup(t *testing.T) {
+	c, clock := newMicroTest(&countingEvents{})
+	if _, err := c.EventData(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(EventMicroCacheTTL)
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { c.RunCleanup(ctx, time.Millisecond); close(stopped) }()
+	waitFor(t, "the sweep", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.entries) == 0
+	})
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunCleanup didn't stop when its context ended")
+	}
+}
+
 func TestEventMicroCacheStaysBounded(t *testing.T) {
 	events := &countingEvents{}
 	c, clock := newMicroTest(events)

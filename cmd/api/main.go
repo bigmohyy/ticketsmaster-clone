@@ -178,6 +178,12 @@ func run() error {
 	// second instead: see catalog.EventMicroCache.)
 	catalogRepo := catalog.NewRepository(pool)
 	var seatMap catalog.Store = catalogRepo
+	// The event page's data, kept in this server's memory for a second
+	// (decided 2026-11-27, after review): its five queries run about once a
+	// second per event, however many fans load the page. Expired entries
+	// are swept every minute.
+	eventCache := catalog.NewEventMicroCache(catalogRepo, catalog.EventMicroCacheTTL, time.Now)
+	go eventCache.RunCleanup(ctx, time.Minute)
 
 	// cachePinger stays a nil interface when there is no Redis. Assigning a
 	// nil *cache.Redis to it would make it non-nil (an interface holding a
@@ -256,10 +262,7 @@ func run() error {
 			// Each feature is built from the inside out:
 			// repository (database) → service (rules) → handler (HTTP).
 			Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
-				// The event page's data, kept in this server's memory for a
-				// second (decided 2026-11-26): its five queries run about
-				// once a second per event, however many fans load the page.
-				Events:   catalog.NewEventMicroCache(catalogRepo, catalog.EventMicroCacheTTL, time.Now),
+				Events:   eventCache,
 				Layouts:  seatMap,
 				Sections: seatMap,
 				Sales:    seatMap,

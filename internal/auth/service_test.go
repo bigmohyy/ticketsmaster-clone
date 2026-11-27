@@ -526,6 +526,9 @@ func TestLoginWhenHashingIsBusy(t *testing.T) {
 	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
 		t.Errorf("%d attempts left counted after 6 busy answers, want 0 (refunded)", n)
 	}
+	if n := st.ceilingSoFar(t, email); n != 0 {
+		t.Errorf("the ceiling holds %d attempts after 6 busy answers, want 0 (refunded too)", n)
+	}
 	if _, err := st.svc.Login(ctx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"}); err != nil {
 		t.Errorf("after the busy spell: %v, want logged in (busy answers are not failures)", err)
 	}
@@ -583,6 +586,62 @@ func TestLoginRacingAPasswordChange(t *testing.T) {
 	}
 	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
 		t.Errorf("%d attempts left counted, want 0 (refunded)", n)
+	}
+	if n := st.ceilingSoFar(t, email); n != 0 {
+		t.Errorf("the ceiling holds %d attempts, want 0 (refunded too)", n)
+	}
+}
+
+// The right password, but the session can't be stored: a 500, and both
+// attempts are refunded (the password was right, so it isn't a failure).
+func TestLoginRefundsWhenTheSessionFails(t *testing.T) {
+	st := newServiceTest(t)
+	email := uniqueEmail("no-session")
+	st.signup(t, email)
+	st.sessions.store = failingStore{st.repo}
+
+	_, err := st.svc.Login(ctx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"})
+	if err == nil || errCode(err) != "" {
+		t.Fatalf("err = %v, want an internal error", err)
+	}
+	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
+		t.Errorf("%d attempts left on the email + IP, want 0 (refunded)", n)
+	}
+	if n := st.ceilingSoFar(t, email); n != 0 {
+		t.Errorf("the ceiling holds %d attempts, want 0 (refunded)", n)
+	}
+}
+
+// failingAttempts is a Lockout whose Attempt always fails.
+type failingAttempts struct{ ratelimit.Lockout }
+
+func (failingAttempts) Attempt(context.Context, ratelimit.LockoutRule, string) (ratelimit.Attempt, error) {
+	return ratelimit.Attempt{}, errors.New("ceiling store down")
+}
+
+// The ceiling's store fails (it has its own memory fallback, so only a bug
+// gets here): a 500 before any hashing, and the email + IP attempt already
+// counted is refunded.
+func TestLoginRefundsTheLockoutWhenTheCeilingFails(t *testing.T) {
+	st := newServiceTest(t)
+	svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(100),
+		failingAttempts{ratelimit.NewMemoryCeiling(100)}, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.svc = svc
+	email := uniqueEmail("ceiling-down")
+	st.signup(t, email)
+	compared := st.hasher.compared.Load()
+
+	if _, err := svc.Login(ctx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"}); err == nil || errCode(err) != "" {
+		t.Fatalf("err = %v, want an internal error", err)
+	}
+	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
+		t.Errorf("%d attempts left on the email + IP, want 0 (refunded)", n)
+	}
+	if n := st.hasher.compared.Load() - compared; n != 0 {
+		t.Errorf("%d passwords compared, want 0", n)
 	}
 }
 

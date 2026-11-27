@@ -17,7 +17,9 @@ import (
 // session". Without it (REDIS_URL unset, Redis down, or fills failing),
 // every request with a signed cookie read Postgres before ClientLimit could
 // refuse it, so one client replaying a token could make the database do a
-// read for every request up to the global limit. The cap sits between the
+// read for every request. Since the global rate runs after ClientLimit
+// (2026-11-26), it doesn't bound them either: only the in-progress cap
+// (RATE_LIMIT_GLOBAL_CONCURRENCY) and the pool would. The cap sits between the
 // cache and Postgres, so it counts only the reads that reach Postgres:
 //
 //   - With the cache up, a token reads Postgres about once per 5 minutes

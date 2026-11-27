@@ -2,20 +2,11 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-11-27 (step 3, build step 6, final cleanup round).
+Last updated: 2026-11-28 (step 3, build step 6, cleanup of the remaining findings).
 
 ## Review findings, not fixed yet
 
-| Item | Where | Notes |
-|---|---|---|
-| Dates: "decided 2026-11-26" where the doc says 2026-11-27 | `internal/catalog/microcache.go`, `cmd/api/main.go` | Align with the doc. |
-| The timeout's comment says it "frees its database connection", not true for the event page's detached load | `internal/platform/httpx/timeout.go:16` | Reword. |
-| `WithSnapshot`'s comment says writes are refused, but given a test's transaction it is neither read-only nor REPEATABLE READ | `internal/platform/database/postgres.go` (`WithSnapshot`) | Say so in the comment. |
-| Expired micro-cache entries are only removed once there are 10,000 of them | `internal/catalog/microcache.go` | **Needs a choice:** document as is, or add a periodic sweep. |
-| D1 and D14 still reason with "only the global limit caps a replayed token" | `docs/api-design.md` 3.4 | Out of date since the global rate moved after `ClientLimit`. |
-| Flaky `TestRedisRefillsOverTime` | `internal/platform/ratelimit/redis_test.go` | Widen its period. |
-| The missing refund tests | `internal/platform/ratelimit`, `internal/auth` | From an earlier auth review. |
-| Stale comments | `internal/auth/session_reads.go` | From an earlier auth review. |
+None.
 
 ## Deferred work
 
@@ -38,7 +29,16 @@ Last updated: 2026-11-27 (step 3, build step 6, final cleanup round).
 - Password reset.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-11-27)
+## Closed in the last round (2026-11-28)
+
+- Micro-cache: expired entries swept every minute (`EventMicroCache.RunCleanup`), with tests.
+- Flaky `TestRedisRefillsOverTime`: one token a second instead of every 100 ms (Redis keeps its own clock, so no fake clock); passed 20 runs in a row under `-race`.
+- The missing Refund tests: the session store failing after a right password, the ceiling store failing, the ceiling refunded on a busy hasher and on the password race, and `LockoutFallback.Refund` refunding in memory during an outage.
+- D1 and D14 rewritten with the current reasoning (the global rate runs after `ClientLimit`, so only the in-progress cap and the pool bound a lookup); the same fix in `session_reads.go` and `session_cache.go`.
+- Stale comments: `httpx/timeout.go` (the event page's detached load keeps its connection), `WithSnapshot` (in a test's transaction it is neither read-only nor REPEATABLE READ).
+- Dates: the micro-cache's "decided 2026-11-26" now matches the doc (2026-11-27).
+
+## Closed on 2026-11-27
 
 - Email + IP lockout keys of unknown emails: peek before the lookup, count only real accounts.
 - Ceiling eviction: ended windows go first; only live windows at the ceiling are kept.

@@ -13,8 +13,12 @@ import (
 // context. Everything that respects it stops at the deadline: pgx cancels
 // the query in Postgres and returns an error, and the handler passes that
 // error to WriteError, which answers 503 with code "timeout". The request
-// then frees its database connection and its ConcurrencyLimit slot, instead of
-// holding them while doing work nobody is waiting for.
+// then frees its ConcurrencyLimit slot, and its database connection if the
+// query ran on the request's context, instead of holding them while doing
+// work nobody is waiting for. Work detached from the request is not
+// stopped: the event page's shared load (catalog.EventMicroCache) runs on
+// its own context, so it keeps its connection until it finishes, its own
+// 5s limit passes, or every waiting request has left.
 //
 // Code that ignores the context (a CPU loop, time.Sleep) is not stopped.
 //

@@ -11,7 +11,7 @@ import (
 )
 
 // EventMicroCacheTTL is how long the event page's data is reused (decided
-// 2026-11-26, after review): one second. The event page is the busiest page
+// 2026-11-27, after review): one second. The event page is the busiest page
 // of an on-sale, and its data comes from five queries, one of which counts
 // every ticket of the event. With the data reused for a second, each server
 // runs them about once a second per event, however many fans load the
@@ -39,13 +39,15 @@ var errEventLoadTimeout = apperr.Unavailable("timeout", "The request took too lo
 // events that loaded without error are kept, each for a second, so this is
 // reached only if a very large number of real events is viewed within the
 // same second; past it, expired entries are swept, and while it is still
-// full, new events are served without being kept.
+// full, new events are served without being kept. Expired entries are also
+// swept every minute by RunCleanup, so the memory of events viewed once
+// doesn't stay until the bound is reached (found in review, 2026-11-27).
 const maxMicroCachedEvents = 10_000
 
 // EventMicroCache is an EventReader that keeps each event's data in this
 // server's memory for ttl, in front of another EventReader (the
 // repository). The whole EventData is kept, not just the stock counts
-// (decided 2026-11-26), so the five queries run together, in their one
+// (decided 2026-11-27), so the five queries run together, in their one
 // snapshot (Repository.EventData), and the page stays one moment.
 //
 // When an event's data is missing or expired, the first request loads it
@@ -147,17 +149,46 @@ func (c *EventMicroCache) leave(eventID int64, e *eventEntry) {
 // keeping it. Called with mu held.
 func (c *EventMicroCache) store(eventID int64, e *eventEntry) {
 	if _, replacing := c.entries[eventID]; !replacing && len(c.entries) >= maxMicroCachedEvents {
-		now := c.now()
-		for id, old := range c.entries {
-			if isDone(old) && !now.Before(old.expires) {
-				delete(c.entries, id)
-			}
-		}
+		c.sweepLocked()
 		if len(c.entries) >= maxMicroCachedEvents {
 			return
 		}
 	}
 	c.entries[eventID] = e
+}
+
+// RunCleanup removes expired entries every interval, until ctx is
+// cancelled. Start it alongside the cache (main does, every minute).
+func (c *EventMicroCache) RunCleanup(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.sweep()
+		}
+	}
+}
+
+// sweep removes the entries whose data has expired.
+func (c *EventMicroCache) sweep() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sweepLocked()
+}
+
+// sweepLocked removes the entries whose data has expired. A load still
+// running is never removed: requests are waiting for it. Called with mu
+// held.
+func (c *EventMicroCache) sweepLocked() {
+	now := c.now()
+	for id, e := range c.entries {
+		if isDone(e) && !now.Before(e.expires) {
+			delete(c.entries, id)
+		}
+	}
 }
 
 // load reads the event from next, stores the result in e and closes done.

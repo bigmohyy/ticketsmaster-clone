@@ -100,8 +100,8 @@ func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStor
 // an existing entry) for sessionCacheTTL. Without it, one dead token
 // (logged out more than 5 minutes ago, or expired, which never gets a
 // marker) replayed as fast as possible read Postgres on every request:
-// LoadSession runs before the per-IP limit, so only the global limit
-// capped it. With the marker, each dead token costs about one Postgres
+// LoadSession runs before the per-client and global limits, so only the
+// in-progress cap and the pool bounded it. With the marker, each dead token costs about one Postgres
 // read per 5 minutes. Only signed tokens before their own absolute expiry
 // get here (Sessions.Lookup refuses the others before any read), so
 // markers can't pile up for made-up strings: only signup and login make

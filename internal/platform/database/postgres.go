@@ -191,12 +191,14 @@ type optionsBeginner interface {
 // WithSnapshot runs fn in a read-only REPEATABLE READ transaction: every
 // query in fn sees the database as it was at its first query, so several
 // reads that belong together (a page built from five queries) can't mix
-// moments. fn can't write (Postgres refuses it). The transaction is
-// committed when fn returns nil, rolled back otherwise.
+// moments. On the pool, fn can't write (Postgres refuses it). The
+// transaction is committed when fn returns nil, rolled back otherwise.
 //
 // conn is usually the pool. When it is a transaction already open (a
-// test's), fn runs in a savepoint of it, with that transaction's own
-// isolation level: Postgres sets the level only when a transaction begins.
+// test's), fn runs in a savepoint of it, which is neither read-only nor
+// REPEATABLE READ: it keeps that transaction's own settings, since
+// Postgres sets them only when a transaction begins. So a test can't rely
+// on WithSnapshot to refuse a write.
 func WithSnapshot(ctx context.Context, conn Beginner, fn func(tx pgx.Tx) error) error {
 	ob, ok := conn.(optionsBeginner)
 	if !ok {

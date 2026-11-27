@@ -84,7 +84,11 @@ func TestRedisAnswersLikeMemory(t *testing.T) {
 // A refused action is not counted, and a bucket refills with time.
 func TestRedisRefillsOverTime(t *testing.T) {
 	limiter, client := newTestRedis(t)
-	rule := uniqueRule(t, client, 2, 200*time.Millisecond) // one token every 100ms
+	// One token a second (was every 100ms, found flaky 2026-11-27): the
+	// three calls below must land within one refill, and Redis keeps time
+	// by its own clock, so a fake clock can't help. A second is far more
+	// than they ever take, even under -race.
+	rule := uniqueRule(t, client, 2, 2*time.Second)
 
 	for range 2 {
 		if res, err := limiter.Allow(ctx, rule, "k"); err != nil || !res.Allowed {
@@ -94,7 +98,7 @@ func TestRedisRefillsOverTime(t *testing.T) {
 	if res, _ := limiter.Allow(ctx, rule, "k"); res.Allowed {
 		t.Fatal("third action in a row was allowed")
 	}
-	time.Sleep(150 * time.Millisecond) // more than one token's worth
+	time.Sleep(1200 * time.Millisecond) // more than one token's worth
 	if res, err := limiter.Allow(ctx, rule, "k"); err != nil || !res.Allowed {
 		t.Errorf("after a refill: %+v, %v; want allowed", res, err)
 	}

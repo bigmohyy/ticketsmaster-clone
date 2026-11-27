@@ -13,7 +13,7 @@ import (
 // context. Everything that respects it stops at the deadline: pgx cancels
 // the query in Postgres and returns an error, and the handler passes that
 // error to WriteError, which answers 503 with code "timeout". The request
-// then frees its database connection and its GlobalLimit slot, instead of
+// then frees its database connection and its ConcurrencyLimit slot, instead of
 // holding them while doing work nobody is waiting for.
 //
 // Code that ignores the context (a CPU loop, time.Sleep) is not stopped.

@@ -2,6 +2,8 @@ package config
 
 import (
 	"log/slog"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +24,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_KEY_SECRET",
 		"RATE_LIMIT_USER", "SESSION_TOKEN_SECRET",
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
-		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION",
+		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
 	} {
 		t.Setenv(key, vars[key])
@@ -426,17 +428,20 @@ func TestLoadRejectsBadAuthSettings(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"idle of one hour":           {map[string]string{"SESSION_IDLE_TIMEOUT": "1h"}, "SESSION_IDLE_TIMEOUT must be over 1h"},
-		"idle not a duration":        {map[string]string{"SESSION_IDLE_TIMEOUT": "a week"}, "SESSION_IDLE_TIMEOUT must be a duration"},
-		"absolute shorter":           {map[string]string{"SESSION_IDLE_TIMEOUT": "48h", "SESSION_ABSOLUTE_TIMEOUT": "24h"}, "must be at least SESSION_IDLE_TIMEOUT"},
-		"no hashing at all":          {map[string]string{"PASSWORD_HASH_CONCURRENCY": "0"}, "PASSWORD_HASH_CONCURRENCY"},
-		"no failures allowed":        {map[string]string{"LOGIN_LOCKOUT_FAILURES": "0"}, "LOGIN_LOCKOUT_FAILURES"},
-		"a negative lockout":         {map[string]string{"LOGIN_LOCKOUT_DURATION": "-15m"}, "LOGIN_LOCKOUT_DURATION"},
-		"a lockout under a second":   {map[string]string{"LOGIN_LOCKOUT_DURATION": "500ms"}, "LOGIN_LOCKOUT_DURATION must be at least 1s"},
-		"a bad signup rule":          {map[string]string{"RATE_LIMIT_SIGNUP": "ten per hour"}, "RATE_LIMIT_SIGNUP"},
-		"limits Redis, no secret":    {map[string]string{"RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"}, "RATE_LIMIT_KEY_SECRET is required"},
-		"a secret that is too short": {map[string]string{"RATE_LIMIT_KEY_SECRET": "c2hvcnQ="}, "at least 32 random bytes"},
-		"a secret that isn't base64": {map[string]string{"RATE_LIMIT_KEY_SECRET": "not base64 at all!!"}, "at least 32 random bytes"},
+		"idle of one hour":             {map[string]string{"SESSION_IDLE_TIMEOUT": "1h"}, "SESSION_IDLE_TIMEOUT must be over 1h"},
+		"idle not a duration":          {map[string]string{"SESSION_IDLE_TIMEOUT": "a week"}, "SESSION_IDLE_TIMEOUT must be a duration"},
+		"absolute shorter":             {map[string]string{"SESSION_IDLE_TIMEOUT": "48h", "SESSION_ABSOLUTE_TIMEOUT": "24h"}, "must be at least SESSION_IDLE_TIMEOUT"},
+		"no hashing at all":            {map[string]string{"PASSWORD_HASH_CONCURRENCY": "0"}, "PASSWORD_HASH_CONCURRENCY"},
+		"too many hashes at once":      {map[string]string{"PASSWORD_HASH_CONCURRENCY": strconv.Itoa(maxHashesPerCPU*runtime.NumCPU() + 1)}, "PASSWORD_HASH_CONCURRENCY must be at most"},
+		"no failures allowed":          {map[string]string{"LOGIN_LOCKOUT_FAILURES": "0"}, "LOGIN_LOCKOUT_FAILURES"},
+		"a negative lockout":           {map[string]string{"LOGIN_LOCKOUT_DURATION": "-15m"}, "LOGIN_LOCKOUT_DURATION"},
+		"a lockout under a second":     {map[string]string{"LOGIN_LOCKOUT_DURATION": "500ms"}, "LOGIN_LOCKOUT_DURATION must be at least 1s"},
+		"no challenge failures":        {map[string]string{"LOGIN_CHALLENGE_FAILURES": "0"}, "LOGIN_CHALLENGE_FAILURES"},
+		"a challenge window too short": {map[string]string{"LOGIN_CHALLENGE_WINDOW": "10ms"}, "LOGIN_CHALLENGE_WINDOW must be at least 1s"},
+		"a bad signup rule":            {map[string]string{"RATE_LIMIT_SIGNUP": "ten per hour"}, "RATE_LIMIT_SIGNUP"},
+		"limits Redis, no secret":      {map[string]string{"RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"}, "RATE_LIMIT_KEY_SECRET is required"},
+		"a secret that is too short":   {map[string]string{"RATE_LIMIT_KEY_SECRET": "c2hvcnQ="}, "at least 32 random bytes"},
+		"a secret that isn't base64":   {map[string]string{"RATE_LIMIT_KEY_SECRET": "not base64 at all!!"}, "at least 32 random bytes"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -501,5 +506,30 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 				t.Errorf("secret of %d bytes, want %d", len(cfg.Auth.SessionTokenSecret), tt.wantLen)
 			}
 		})
+	}
+}
+
+// The worker reads only its own settings: in production it starts without
+// the API's secrets, which Load would require, and still checks the
+// settings it does use.
+func TestLoadWorker(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production", "REDIS_URL": "redis://localhost:6379/0"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SESSION_TOKEN_SECRET is required") {
+		t.Fatalf("Load: %v, want the API's secret required (else this test proves nothing)", err)
+	}
+	cfg, err := LoadWorker()
+	if err != nil {
+		t.Fatalf("LoadWorker: %v", err)
+	}
+	if cfg.Env != "production" || cfg.DatabaseURL != validURL || cfg.RedisURL != "redis://localhost:6379/0" || cfg.LogLevel != slog.LevelInfo {
+		t.Errorf("worker config %+v, want production, the URLs and info", cfg)
+	}
+
+	setEnv(t, map[string]string{"ENV": "staging", "REDIS_URL": "not a url", "LOG_LEVEL": "loud"})
+	_, err = LoadWorker()
+	for _, want := range []string{"ENV must be", "DATABASE_URL is required", "REDIS_URL is invalid", "LOG_LEVEL must be"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("LoadWorker err %v, want it to report %q", err, want)
+		}
 	}
 }

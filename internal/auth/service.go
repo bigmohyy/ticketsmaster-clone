@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -26,6 +27,16 @@ var (
 	errEmailTakenAPI      = apperr.Conflict("email_taken", "An account with this email already exists.")
 	// errServerBusy: every password hashing slot is in use (ErrHasherBusy).
 	errServerBusy = apperr.TooManyRequests("server_busy", "The server is busy. Please try again in a moment.", time.Second)
+	// errChallengeRequired: the email is over the challenge ceiling, and the
+	// login carried no valid challenge token. The frontend shows the
+	// challenge (a CAPTCHA) and sends the login again with its token. No
+	// Retry-After: solving the challenge is the way through, not waiting.
+	// Its own code, not the global limit's challenge_required (decided
+	// 2026-11-27, after review): that one means "the server is busy, try
+	// again", this one "solve the challenge and send the login again", and
+	// the frontend must tell them apart.
+	errChallengeRequired = apperr.TooManyRequests("login_challenge_required",
+		"Please complete the check that you're not a robot, then log in again.", 0)
 )
 
 // errLoginLocked is the answer while an email + IP is locked out.
@@ -39,46 +50,103 @@ func errPasswordTooLong() error {
 	return apperr.InvalidFields(map[string]string{"password": tooLongProblem})
 }
 
-// errWrongPassword is checkPassword's "no": a wrong password, or an email
-// without an account. Never returned to fans as it is.
-var errWrongPassword = errors.New("auth: wrong password")
-
 // lockoutRuleName prefixes the lockout's keys: ratelimit:login_fail:v1:….
 const lockoutRuleName = "login_fail"
+
+// challengeRuleName prefixes the challenge ceiling's keys, one per email:
+// ratelimit:login_email:v1:<email HMAC>.
+const challengeRuleName = "login_email"
 
 // minKeySecret is the shortest HMAC key accepted for lockout keys.
 const minKeySecret = 32
 
 // Service is fan signup, login and logout: the rules, with no HTTP.
 type Service struct {
-	repo        *Repository
-	sessions    *Sessions
-	hasher      *PasswordHasher
-	lockout     ratelimit.Lockout
-	lockoutRule ratelimit.LockoutRule
-	keySecret   []byte
+	repo          *Repository
+	sessions      *Sessions
+	hasher        *PasswordHasher
+	lockout       ratelimit.Lockout // the email + IP lockout
+	ceiling       ratelimit.Lockout // the per-email challenge ceiling
+	lockoutRule   ratelimit.LockoutRule
+	challengeRule ratelimit.LockoutRule
+	challenges    ChallengeVerifier // nil: no challenge can be passed
+	keySecret     []byte
 }
 
 // LockoutPolicy is how many wrong passwords lock an email + IP out, and
-// for how long (LOGIN_LOCKOUT_FAILURES, LOGIN_LOCKOUT_DURATION).
+// for how long (LOGIN_LOCKOUT_FAILURES, LOGIN_LOCKOUT_DURATION); and how
+// many failed logins of one email, from any IPs, within ChallengeWindow
+// make its logins need a challenge (LOGIN_CHALLENGE_FAILURES,
+// LOGIN_CHALLENGE_WINDOW; see Login).
 type LockoutPolicy struct {
-	Failures int
-	Duration time.Duration
+	Failures          int
+	Duration          time.Duration
+	ChallengeFailures int
+	ChallengeWindow   time.Duration
+}
+
+// ChallengeVerifier checks a challenge token (a solved CAPTCHA) that a
+// login carries once its email is over the challenge ceiling. remoteIP is
+// the client's address (invalid if unknown), which providers use as a
+// signal. An error means the check couldn't be made (the provider is
+// unreachable), not that the token is wrong.
+type ChallengeVerifier interface {
+	Verify(ctx context.Context, token string, remoteIP netip.Addr) (bool, error)
 }
 
 // NewService returns the auth service. keySecret is the HMAC key for the
 // emails in lockout keys (RATE_LIMIT_KEY_SECRET, or a random one made at
-// startup when there is no limits Redis): at least 32 bytes.
+// startup when there is no limits Redis): at least 32 bytes. challenges
+// checks challenge tokens; nil means none can be passed, so an email over
+// the challenge ceiling can't log in until its window ends (main refuses
+// that in production).
+//
+// lockout holds the email + IP lockout, ceiling the per-email challenge
+// ceiling. In memory they must be separate tables (decided 2026-11-27,
+// after review): a full table evicts the window that ends soonest, so in
+// a shared one, the ceiling's 24-hour counts (one per email tried, random
+// emails included) would push out the 15-minute lockouts, active ones too,
+// and unlock guessers early. In Redis they may share the server (it never
+// evicts).
 func NewService(repo *Repository, sessions *Sessions, hasher *PasswordHasher,
-	lockout ratelimit.Lockout, policy LockoutPolicy, keySecret []byte) (*Service, error) {
+	lockout, ceiling ratelimit.Lockout, policy LockoutPolicy, keySecret []byte, challenges ChallengeVerifier) (*Service, error) {
 	if len(keySecret) < minKeySecret {
 		return nil, fmt.Errorf("auth: the lockout key secret must be at least %d bytes", minKeySecret)
 	}
+	lockoutRule := ratelimit.LockoutRule{Name: lockoutRuleName, Failures: policy.Failures, Window: policy.Duration}
+	challengeRule := ratelimit.LockoutRule{Name: challengeRuleName, Failures: policy.ChallengeFailures, Window: policy.ChallengeWindow}
+	// The stores' own check (at least 1 failure, a window of at least 1s),
+	// here at startup: a window of, say, 500ms passed a "> 0" check and
+	// then failed every login with a 500 (found in review, 2026-11-27).
+	if err := lockoutRule.Validate(); err != nil {
+		return nil, fmt.Errorf("auth: the login lockout: %w", err)
+	}
+	if err := challengeRule.Validate(); err != nil {
+		return nil, fmt.Errorf("auth: the challenge ceiling: %w", err)
+	}
 	return &Service{
-		repo: repo, sessions: sessions, hasher: hasher, lockout: lockout,
-		lockoutRule: ratelimit.LockoutRule{Name: lockoutRuleName, Failures: policy.Failures, Window: policy.Duration},
-		keySecret:   keySecret,
+		repo: repo, sessions: sessions, hasher: hasher, lockout: lockout, ceiling: ceiling,
+		lockoutRule:   lockoutRule,
+		challengeRule: challengeRule,
+		challenges:    challenges,
+		keySecret:     keySecret,
 	}, nil
+}
+
+// LoginInput is a login: the credentials, and where it comes from.
+type LoginInput struct {
+	Email, Password string
+	// Client is the rate limit key of the caller's IP (an IPv6 /64 counts
+	// as one client), for the email + IP lockout.
+	Client string
+	// RemoteIP is the caller's address, for the challenge provider
+	// (invalid if unknown).
+	RemoteIP netip.Addr
+	// OldToken is the session cookie the request carried, if any.
+	OldToken string
+	// ChallengeToken is a solved challenge, sent after a
+	// login_challenge_required answer; "" if none.
+	ChallengeToken string
 }
 
 // SignupInput is a validated signup: the password checked against the
@@ -144,29 +212,67 @@ func (s *Service) Signup(ctx context.Context, in SignupInput, oldToken string) (
 	return result, nil
 }
 
-// Login checks an email and password and starts a session. client is the
-// rate limit key of the caller's IP (an IPv6 /64 counts as one client);
-// oldToken is the session cookie the request carried, if any.
+// Login checks an email and password and starts a session (see
+// LoginInput).
 //
 // The order is binding (docs/api-design.md 3.5, "Login order"):
 //
-//  1. The attempt is counted, before any hashing, in one atomic step
-//     (Lockout.Attempt). Over the limit, it is refused at once: a
-//     locked-out guesser costs no CPU. Counting first, not after a wrong
-//     password, is what holds the limit under a burst: with "check, then
-//     count the failure", every request in flight passed the check while
-//     the count was still low, and 30 parallel guesses got 12 passwords
-//     checked, bounded only by the hashing slots (found in review,
-//     2026-11-24). Now at most 5 per window reach a password check (a late
-//     refund can move one of a window's unused 5 into the next: accepted,
-//     see ratelimit.Lockout's Refund).
-//  2. The account and its password. An email without an account gets the
-//     same work (CheckNoAccount), the same count and the same answer as a
-//     wrong password: neither the time, the lockout nor the error tells
-//     which emails have accounts.
-//  3. A re-hash if the stored settings are old, on its own, never in a
+//  1. The email + IP lockout is checked with a read that counts nothing
+//     and stores nothing (Lockout.Peek). Already locked, the login is
+//     refused at once, without a Postgres read or any hashing: a
+//     locked-out guesser costs one store call.
+//
+//  2. The account is looked up. An email without an account gets the same
+//     work (CheckNoAccount) and the same 401 as a wrong password, and
+//     nothing is counted for it, neither the lockout nor the ceiling
+//     (decided 2026-11-27, after review): logins for made-up emails leave
+//     no key in the limits Redis and, in memory, can't push real lockouts
+//     out of the table. They are still capped per IP (RATE_LIMIT_LOGIN,
+//     30/10m). Accepted: an email without an account never locks, so 5
+//     failures tell whether an email has an account, as signup's 409
+//     email_taken already does in one request (docs/api-design.md 3.1).
+//
+//  3. For an email with an account, the attempt is counted, before any
+//     hashing, in one atomic step (Lockout.Attempt). Over the limit (a
+//     burst that passed step 1 together), it is refused at once. Counting
+//     first, not after a wrong password, is what holds the limit under a
+//     burst: with "check, then count the failure", every request in flight
+//     passed the check while the count was still low, and 30 parallel
+//     guesses got 12 passwords checked, bounded only by the hashing slots
+//     (found in review, 2026-11-24). Now at most 5 per window reach a
+//     password check (a late refund can move one of a window's unused 5
+//     into the next: accepted, see ratelimit.Lockout's Refund).
+//
+//  4. The attempt is also counted for the email alone, from any IP: the challenge ceiling (decided 2026-11-27, after
+//     review). The email + IP lockout lets an attacker with many IPs try 5
+//     passwords per IP per 15 minutes against one account (credential
+//     stuffing). Past LOGIN_CHALLENGE_FAILURES (100) in
+//     LOGIN_CHALLENGE_WINDOW (24h), the login needs a valid challenge
+//     token: without one it is refused with 429 login_challenge_required,
+//     before any hashing, and both attempts are refunded (no password was
+//     checked). With one, it goes on as usual, so a real fan always gets
+//     through: the ceiling asks for proof of a human instead of locking, so
+//     nobody can lock a fan out on purpose (the reason the lockout is per
+//     email + IP, decided 2026-11-22). A successful login resets it, like
+//     the lockout.
+//
+//     It is counted after the lookup, only for real accounts (decided
+//     2026-11-27, after review: option d, reusing the lookup, no new
+//     query): logins for made-up emails leave no 24-hour count, so they
+//     can't fill the limits Redis (sized per account) or, in memory, push
+//     real accounts' counts out. Accepted: past the ceiling, an email with
+//     an account asks for a challenge and one without doesn't, so 100
+//     failures tell whether an email has an account; signup's 409
+//     email_taken already tells it in one request (docs/api-design.md 3.1).
+//     The two counts' store calls, which made-up emails skip, are well
+//     inside the hashing's spread.
+//
+//  5. The password.
+//
+//  6. A re-hash if the stored settings are old, on its own, never in a
 //     transaction with CreateSession (that would deadlock).
-//  4. The session, created only while the verified hash is still stored.
+//
+//  7. The session, created only while the verified hash is still stored.
 //
 // An attempt that checked no password (the hasher was busy, the database
 // failed) is refunded, so a fan who saw server_busy isn't locked out by
@@ -177,79 +283,120 @@ func (s *Service) Signup(ctx context.Context, in SignupInput, oldToken string) (
 //
 // email is normalized here too (the request validation already did it):
 // the account looked up and the lockout key must not depend on the caller.
-func (s *Service) Login(ctx context.Context, email, password, client, oldToken string) (LoggedIn, error) {
-	if passwordTooLong(password) {
+func (s *Service) Login(ctx context.Context, in LoginInput) (LoggedIn, error) {
+	if passwordTooLong(in.Password) {
 		return LoggedIn{}, errPasswordTooLong() // before any count: it can't be a guess
 	}
-	email = normalizeEmail(email)
-	key := s.lockoutKey(email, client)
+	email := normalizeEmail(in.Email)
+	key, emailKey := s.lockoutKey(email, in.Client), s.emailKey(email)
+	seen, err := s.lockout.Peek(ctx, s.lockoutRule, key)
+	if err != nil {
+		return LoggedIn{}, fmt.Errorf("login lockout: %w", err)
+	}
+	if seen.Exhausted(s.lockoutRule) {
+		return LoggedIn{}, errLoginLocked(seen.ResetIn) // no Postgres read
+	}
+	account, err := s.repo.userByEmail(ctx, email)
+	if errors.Is(err, errNoUser) {
+		// The same work as a wrong password, and nothing counted.
+		if err := s.hasher.CheckNoAccount(in.Password); err != nil {
+			return LoggedIn{}, hashingError(err)
+		}
+		return LoggedIn{}, errInvalidCredentials
+	}
+	if err != nil {
+		return LoggedIn{}, err
+	}
+
 	attempt, err := s.lockout.Attempt(ctx, s.lockoutRule, key)
 	if err != nil {
 		return LoggedIn{}, fmt.Errorf("login lockout: %w", err)
 	}
 	if attempt.Locked(s.lockoutRule) {
-		return LoggedIn{}, errLoginLocked(attempt.ResetIn)
+		return LoggedIn{}, errLoginLocked(attempt.ResetIn) // a burst passed the peek together
+	}
+	// refund takes back both attempts, for a login that checked no password.
+	refund := func() {
+		s.refund(ctx, s.lockout, s.lockoutRule, key)
+		s.refund(ctx, s.ceiling, s.challengeRule, emailKey)
+	}
+	emailAttempt, err := s.ceiling.Attempt(ctx, s.challengeRule, emailKey)
+	if err != nil {
+		s.refund(ctx, s.lockout, s.lockoutRule, key)
+		return LoggedIn{}, fmt.Errorf("login challenge ceiling: %w", err)
+	}
+	if emailAttempt.Locked(s.challengeRule) && !s.challengePassed(ctx, in) {
+		refund()
+		return LoggedIn{}, errChallengeRequired
 	}
 
-	account, needsRehash, err := s.checkPassword(ctx, email, password)
-	if errors.Is(err, errWrongPassword) {
-		return LoggedIn{}, s.loginFailed(ctx, attempt)
-	}
+	ok, needsRehash, err := s.hasher.Check(in.Password, account.PasswordHash)
 	if err != nil {
-		s.refund(ctx, key)
-		return LoggedIn{}, err
+		// No answer (the hasher is busy, or the stored hash is unreadable):
+		// no password was really checked.
+		refund()
+		return LoggedIn{}, hashingError(err)
+	}
+	if !ok {
+		return LoggedIn{}, s.loginFailed(ctx, attempt)
 	}
 
 	verified := account.PasswordHash
 	if needsRehash {
-		verified = s.rehash(ctx, account, password)
+		verified = s.rehash(ctx, account, in.Password)
 	}
 	token, session, err := s.sessions.Create(ctx, account.ID, verified)
 	if errors.Is(err, errPasswordChanged) {
 		// The password changed between the check and now (or, rarely,
 		// another login re-hashed it: an accepted false 401). Refunded, not
 		// a failure: this password was right a moment ago.
-		s.refund(ctx, key)
+		refund()
 		return LoggedIn{}, errInvalidCredentials
 	}
 	if err != nil {
-		s.refund(ctx, key) // the password was right
+		refund() // the password was right
 		return LoggedIn{}, fmt.Errorf("login: %w", err)
 	}
 
 	// Without the request's cancellation, like refund: a fan who closes the
-	// tab right after logging in must not keep their failure count.
-	if err := s.lockout.Reset(context.WithoutCancel(ctx), s.lockoutRule, key); err != nil {
-		slog.WarnContext(ctx, "login lockout reset failed", "user_id", account.ID, "error", err)
+	// tab right after logging in must not keep their failure counts.
+	for _, r := range []struct {
+		store ratelimit.Lockout
+		rule  ratelimit.LockoutRule
+		key   string
+	}{{s.lockout, s.lockoutRule, key}, {s.ceiling, s.challengeRule, emailKey}} {
+		if err := r.store.Reset(context.WithoutCancel(ctx), r.rule, r.key); err != nil {
+			slog.WarnContext(ctx, "login lockout reset failed", "rule", r.rule.Name, "user_id", account.ID, "error", err)
+		}
 	}
-	s.endOldSession(ctx, oldToken)
+	s.endOldSession(ctx, in.OldToken)
 	return LoggedIn{User: account.User, Token: token, Session: session}, nil
 }
 
-// checkPassword finds email's account and checks password against it.
-// errWrongPassword means a wrong password or an email without an account,
-// after the same work either way. Any other error (the hasher is busy, the
-// database failed, a stored hash is unreadable) means no answer: no
-// password was really checked.
-func (s *Service) checkPassword(ctx context.Context, email, password string) (account userWithHash, needsRehash bool, err error) {
-	account, err = s.repo.userByEmail(ctx, email)
-	if errors.Is(err, errNoUser) {
-		if err := s.hasher.CheckNoAccount(password); err != nil {
-			return userWithHash{}, false, hashingError(err)
-		}
-		return userWithHash{}, false, errWrongPassword
+// challengeVerifyTimeout bounds one challenge check (decided 2026-11-27,
+// after review): a slow provider must not hold the login for the whole
+// request timeout (REQUEST_TIMEOUT, 10s). Past it, the check failed, and
+// the ceiling fails closed.
+const challengeVerifyTimeout = 3 * time.Second
+
+// challengePassed reports whether the login carries a challenge token the
+// verifier accepts. No token, no verifier, a refused token, or a verifier
+// that can't be reached or answer within challengeVerifyTimeout all count
+// as not passed: the ceiling fails closed (an email under attack stays
+// protected while the provider is down; a real fan retries the
+// challenge). A failed check is logged.
+func (s *Service) challengePassed(ctx context.Context, in LoginInput) bool {
+	if in.ChallengeToken == "" || s.challenges == nil {
+		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, challengeVerifyTimeout)
+	defer cancel()
+	ok, err := s.challenges.Verify(ctx, in.ChallengeToken, in.RemoteIP)
 	if err != nil {
-		return userWithHash{}, false, err
+		slog.WarnContext(ctx, "login challenge check failed; the login is refused", "error", err)
+		return false
 	}
-	ok, needsRehash, err := s.hasher.Check(password, account.PasswordHash)
-	if err != nil {
-		return userWithHash{}, false, hashingError(err)
-	}
-	if !ok {
-		return userWithHash{}, false, errWrongPassword
-	}
-	return account, needsRehash, nil
+	return ok
 }
 
 // loginFailed is the answer to a wrong password, already counted by
@@ -262,13 +409,13 @@ func (s *Service) loginFailed(ctx context.Context, attempt ratelimit.Attempt) er
 	return errInvalidCredentials
 }
 
-// refund takes back the attempt of a login that checked no password. It
+// refund takes back an attempt of a login that checked no password. It
 // runs even if the request was cancelled (the fan left): the attempt was
 // counted all the same. It never fails the login: a refund that is lost
 // makes a lockout one attempt early at worst.
-func (s *Service) refund(ctx context.Context, key string) {
-	if err := s.lockout.Refund(context.WithoutCancel(ctx), s.lockoutRule, key); err != nil {
-		slog.WarnContext(ctx, "login lockout refund failed", "error", err)
+func (s *Service) refund(ctx context.Context, store ratelimit.Lockout, rule ratelimit.LockoutRule, key string) {
+	if err := store.Refund(context.WithoutCancel(ctx), rule, key); err != nil {
+		slog.WarnContext(ctx, "login lockout refund failed", "rule", rule.Name, "error", err)
 	}
 }
 
@@ -321,14 +468,22 @@ func (s *Service) endOldSession(ctx context.Context, oldToken string) {
 	}
 }
 
-// lockoutKey is the lockout's key for an email + IP:
-// HMAC-SHA256(secret, email) in hex, then the client's IP key. The HMAC
-// keeps addresses out of Redis, and unlike a plain hash it can't be
-// reversed by hashing a list of known emails (decided 2026-11-22, B5).
+// lockoutKey is the lockout's key for an email + IP: emailKey, then the
+// client's IP key.
 func (s *Service) lockoutKey(email, client string) string {
+	return s.emailKey(email) + ":" + client
+}
+
+// emailKey is HMAC-SHA256(secret, email) in hex, for the email's part of
+// the lockout keys and the challenge ceiling's key. The HMAC keeps
+// addresses out of Redis, and unlike a plain hash it can't be reversed by
+// hashing a list of known emails (decided 2026-11-22, B5). email is
+// already normalized (Login does it), so "Fan@x.com" and "fan@x.com"
+// share one count.
+func (s *Service) emailKey(email string) string {
 	mac := hmac.New(sha256.New, s.keySecret)
 	mac.Write([]byte(email))
-	return hex.EncodeToString(mac.Sum(nil)) + ":" + client
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // hashingError turns a PasswordHasher error into the answer: 429

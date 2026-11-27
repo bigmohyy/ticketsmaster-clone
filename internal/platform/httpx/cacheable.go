@@ -35,10 +35,12 @@ func WriteCacheableJSON(w http.ResponseWriter, r *http.Request, data any, maxAge
 	etag := makeETag(buf.Bytes())
 	h := w.Header()
 	h.Set("ETag", etag)
-	// A response that sets a cookie is for this caller only (the session
-	// middleware clears dead session cookies on any route): a shared cache
-	// that stored it would replay the Set-Cookie to everyone, logging out
-	// every fan who views the page. The browser may still keep it.
+	// A response that sets a cookie is for this caller only: a shared cache
+	// (a CDN) that stored it would replay the Set-Cookie to everyone. A
+	// safety net (docs/api-design.md 3.4 D13): no middleware sets a cookie
+	// on a cacheable route today (the session middleware never does), and
+	// this keeps a future one from having a CDN replay it. The browser may
+	// still keep the response.
 	visibility := "public"
 	if _, setsCookie := h["Set-Cookie"]; setsCookie {
 		visibility = "private"

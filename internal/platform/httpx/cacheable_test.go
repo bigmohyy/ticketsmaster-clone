@@ -85,9 +85,10 @@ func TestWriteCacheableJSONAnswers304WhenTheClientIsUpToDate(t *testing.T) {
 	}
 }
 
-// A response that already sets a cookie (a dead session cookie being
-// cleared) is private: a shared cache must never replay the Set-Cookie to
-// other fans. The 304 is private too.
+// A response that already sets a cookie (none does today: this is D13's
+// safety net, for a future middleware that would) is private: a shared
+// cache must never replay the Set-Cookie to other fans. The 304 is private
+// too.
 func TestWriteCacheableJSONIsPrivateWhenItSetsACookie(t *testing.T) {
 	for _, ifNoneMatch := range []string{"", "*"} {
 		req := httptest.NewRequest(http.MethodGet, "/x", nil)

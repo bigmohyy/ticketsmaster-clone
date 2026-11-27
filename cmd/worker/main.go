@@ -49,7 +49,8 @@ func main() {
 func run() error {
 	_ = godotenv.Load()
 
-	cfg, err := config.Load()
+	// Only the worker's own settings: never the API's secrets.
+	cfg, err := config.LoadWorker()
 	if err != nil {
 		return err
 	}

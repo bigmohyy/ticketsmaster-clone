@@ -181,3 +181,34 @@ func WithTx(ctx context.Context, conn Beginner, fn func(tx pgx.Tx) error) error 
 	}
 	return nil
 }
+
+// optionsBeginner starts a transaction with options: *pgxpool.Pool does.
+// A pgx.Tx doesn't (a savepoint can't change the isolation level).
+type optionsBeginner interface {
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+}
+
+// WithSnapshot runs fn in a read-only REPEATABLE READ transaction: every
+// query in fn sees the database as it was at its first query, so several
+// reads that belong together (a page built from five queries) can't mix
+// moments. fn can't write (Postgres refuses it). The transaction is
+// committed when fn returns nil, rolled back otherwise.
+//
+// conn is usually the pool. When it is a transaction already open (a
+// test's), fn runs in a savepoint of it, with that transaction's own
+// isolation level: Postgres sets the level only when a transaction begins.
+func WithSnapshot(ctx context.Context, conn Beginner, fn func(tx pgx.Tx) error) error {
+	ob, ok := conn.(optionsBeginner)
+	if !ok {
+		return WithTx(ctx, conn, fn)
+	}
+	return WithTx(ctx, snapshotBeginner{ob}, fn)
+}
+
+// snapshotBeginner begins read-only REPEATABLE READ transactions.
+type snapshotBeginner struct{ optionsBeginner }
+
+// Begin begins a read-only REPEATABLE READ transaction.
+func (b snapshotBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
+	return b.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+}

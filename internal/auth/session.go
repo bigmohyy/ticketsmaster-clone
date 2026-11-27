@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -15,18 +16,22 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 )
 
-// A session is what login creates: the cookie holds a random token, and
-// the server keeps only the token's SHA-256 hash with the user and expiry
-// (docs/api-design.md → "Step 3 design" 3.2 and 3.3). Three layers:
+// A session is what signup and login create: the cookie holds a signed
+// token (see tokenSigner), and the server keeps only the token's SHA-256
+// hash with the user and expiry (docs/api-design.md → "Step 3 design" 3.2
+// and 3.3). The layers, from the bottom:
 //
 //   - Repository: the sessions table (Postgres, the truth).
+//   - readLimitedStore: the same methods, with each user's Postgres reads
+//     capped (session_reads.go).
 //   - cachedSessionStore: the same methods, with Redis in front of the
-//     lookups (session_cache.go): the decorator pattern, like
-//     catalog.CachedStore.
-//   - Sessions: the rules (tokens, lifetimes, when to slide), on either.
+//     lookups (session_cache.go), when there is a cache: the decorator
+//     pattern, like catalog.CachedStore.
+//   - Sessions: the rules (tokens, lifetimes, when to slide), on top.
 
 // ErrNoSession means a token doesn't lead to a valid session: unknown,
-// malformed, expired or deleted. The middleware treats them all alike.
+// malformed, expired, deleted, or not matching its row. The middleware
+// treats them all alike.
 var ErrNoSession = errors.New("auth: no valid session")
 
 // errPasswordChanged means CreateSession found a different password hash
@@ -43,38 +48,54 @@ type Session struct {
 	AbsoluteExpiresAt time.Time `json:"absolute_expires_at"`
 }
 
-// A session token is 32 random bytes (256 bits, far beyond guessing)
-// followed by a 16-byte tag: an HMAC of the random part with the server's
-// SESSION_TOKEN_SECRET. 48 bytes, 64 characters in base64url.
+// A session token is 64 bytes, 86 characters in base64url (format v2,
+// decided 2026-11-26, after review):
 //
-// The tag is not what makes a token hard to guess: the random part does
-// that. It lets the server tell a token it issued from a made-up one with
-// one HMAC, before any Redis or Postgres read (decided 2026-11-26, build
-// step 6). Without it, a made-up cookie and a valid one whose session
-// isn't cached look the same until Postgres answers, so the only defence
-// against floods of made-up cookies was a per-IP limit on failed lookups,
-// and that let anyone on a shared IP (campus, office, carrier NAT) get every
-// logged-in fan behind it refused (found in review). With the tag, made-up
-// cookies cost nothing and no such limit exists. Dead real tokens (expired,
-// logged out) still reach a lookup, but only signup and login make real
-// tokens, and both are limited; the cache then remembers "no session" for
-// 5 minutes, and SessionReadLimit caps each token's Postgres reads.
+//	random (32) | user ID (8) | absolute expiry (8) | tag (16)
+//
+// The random part (256 bits, far beyond guessing) is what makes a token
+// impossible to guess. The user ID (int64, big-endian) and the session's
+// absolute expiry (Unix seconds, int64, big-endian) are the session's own,
+// copied into the token when it is made. The tag is the first 16 bytes of
+// HMAC-SHA256(SESSION_TOKEN_SECRET, context | the 48 bytes before it), so
+// nobody without the secret can make a token or change any of its bytes.
+//
+// What the tag buys, all before any Redis or Postgres read:
+//
+//   - A made-up cookie costs one HMAC (D1 in docs/api-design.md 3.4).
+//     Without the tag, a made-up cookie and a valid one whose session isn't
+//     cached look the same until Postgres answers, and the only defence was
+//     a per-IP limit on failed lookups, which let anyone on a shared IP get
+//     every fan behind it refused (found in review).
+//   - A token past its absolute expiry is refused by the server's clock
+//     alone: every token has a hard end, whatever the cache or the database
+//     hold.
+//   - The user ID keys SessionReadLimit, so all of an account's tokens share
+//     one budget of Postgres reads (D14).
+//
+// The user ID and expiry are not secret: the cookie is HttpOnly, and they
+// are only ever compared with the session row, which stays the truth (see
+// Lookup).
 const (
-	tokenRandomBytes = 32
-	tokenTagBytes    = 16
-	tokenBytes       = tokenRandomBytes + tokenTagBytes
+	tokenRandomBytes  = 32
+	tokenUserIDBytes  = 8
+	tokenExpiryBytes  = 8
+	tokenTagBytes     = 16
+	tokenPayloadBytes = tokenRandomBytes + tokenUserIDBytes + tokenExpiryBytes // what the tag signs
+	tokenBytes        = tokenPayloadBytes + tokenTagBytes
 	// minTokenSecret is the shortest SESSION_TOKEN_SECRET accepted.
 	minTokenSecret = 32
 )
 
-// tokenLen is a token's length as text: 48 bytes in base64url without
+// tokenLen is a token's length as text: 64 bytes in base64url without
 // padding.
-var tokenLen = base64.RawURLEncoding.EncodedLen(tokenBytes) // 64
+var tokenLen = base64.RawURLEncoding.EncodedLen(tokenBytes) // 86
 
 // tokenTagContext is mixed into every tag, so the secret's tags can't be
-// mistaken for an HMAC made for any other purpose. Bump the version to
-// change the token format.
-const tokenTagContext = "ticketsmaster session token v1:"
+// mistaken for an HMAC made for any other purpose. Its version is the
+// token format's: v1 was random | tag, so a v1 token can never verify as
+// v2 (its length differs too, but the context doesn't rely on that).
+const tokenTagContext = "ticketsmaster session token v2:"
 
 // tokenSigner makes and checks session tokens with the server's secret.
 type tokenSigner struct {
@@ -88,37 +109,56 @@ func newTokenSigner(key []byte) (tokenSigner, error) {
 	return tokenSigner{key: key}, nil
 }
 
-// newToken returns a new token, for the cookie, and its hash, for the
-// database. The token itself is never stored.
-func (t tokenSigner) newToken() (token string, hash []byte) {
+// tokenClaims is what a token says about its session, once its tag has
+// been checked.
+type tokenClaims struct {
+	userID int64
+	// absoluteExpiresAt is the session's hard end, to the second, in UTC.
+	absoluteExpiresAt time.Time
+}
+
+// newToken returns a new token for userID's session that ends at
+// absoluteExpiresAt (to the second: the fraction is dropped), for the
+// cookie, and its hash, for the database. The token itself is never stored.
+func (t tokenSigner) newToken(userID int64, absoluteExpiresAt time.Time) (token string, hash []byte) {
 	b := make([]byte, tokenBytes)
 	_, _ = rand.Read(b[:tokenRandomBytes]) // never fails (crypto/rand, Go 1.24+)
-	copy(b[tokenRandomBytes:], t.tag(b[:tokenRandomBytes]))
+	binary.BigEndian.PutUint64(b[tokenRandomBytes:], uint64(userID))
+	binary.BigEndian.PutUint64(b[tokenRandomBytes+tokenUserIDBytes:], uint64(absoluteExpiresAt.Unix()))
+	copy(b[tokenPayloadBytes:], t.tag(b[:tokenPayloadBytes]))
 	token = base64.RawURLEncoding.EncodeToString(b)
 	return token, hashToken(token)
 }
 
-// tag is the first tokenTagBytes of HMAC-SHA256(secret, context + random).
-func (t tokenSigner) tag(random []byte) []byte {
+// tag is the first tokenTagBytes of HMAC-SHA256(secret, context | payload).
+func (t tokenSigner) tag(payload []byte) []byte {
 	mac := hmac.New(sha256.New, t.key)
 	mac.Write([]byte(tokenTagContext))
-	mac.Write(random)
+	mac.Write(payload)
 	return mac.Sum(nil)[:tokenTagBytes]
 }
 
-// authentic reports whether token is one this server could have issued:
-// the right length, strict base64url, and a tag that matches (compared in
-// constant time). Anything else is refused before any lookup, so made-up
-// cookies cost us one HMAC.
-func (t tokenSigner) authentic(token string) bool {
+// parse returns what token says, if it is one this server could have
+// issued: the right length, strict base64url, a tag that matches (compared
+// in constant time), and a user ID above 0. Anything else is refused before
+// any lookup, so made-up cookies cost us one HMAC.
+func (t tokenSigner) parse(token string) (tokenClaims, bool) {
 	if len(token) != tokenLen {
-		return false
+		return tokenClaims{}, false
 	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || len(b) != tokenBytes {
-		return false
+		return tokenClaims{}, false
 	}
-	return hmac.Equal(b[tokenRandomBytes:], t.tag(b[:tokenRandomBytes]))
+	if !hmac.Equal(b[tokenPayloadBytes:], t.tag(b[:tokenPayloadBytes])) {
+		return tokenClaims{}, false
+	}
+	userID := int64(binary.BigEndian.Uint64(b[tokenRandomBytes:]))
+	if userID <= 0 {
+		return tokenClaims{}, false // signed by us, so a bug: refuse it
+	}
+	expiry := int64(binary.BigEndian.Uint64(b[tokenRandomBytes+tokenUserIDBytes:]))
+	return tokenClaims{userID: userID, absoluteExpiresAt: time.Unix(expiry, 0).UTC()}, true
 }
 
 // hashToken is the SHA-256 of a token. A plain hash is enough here, unlike
@@ -135,8 +175,10 @@ type sessionStore interface {
 	// hash; created is false if it isn't.
 	create(ctx context.Context, tokenHash []byte, userID int64, verifiedHash string,
 		createdAt, expiresAt, absoluteExpiresAt time.Time) (created bool, err error)
-	// get returns the session valid at now, or ErrNoSession.
-	get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error)
+	// get returns userID's session valid at now, or ErrNoSession. userID is
+	// the user the token names (signed): the repository finds only a row of
+	// that user (GetSession), and the read cap uses it as its key.
+	get(ctx context.Context, tokenHash []byte, userID int64, now time.Time) (Session, error)
 	// slide moves the expiry to expiresAt, capped at the absolute limit,
 	// and returns the new one; ErrNoSession if it is no longer valid.
 	slide(ctx context.Context, tokenHash []byte, expiresAt, now time.Time) (time.Time, error)
@@ -159,8 +201,11 @@ func (r *Repository) create(ctx context.Context, tokenHash []byte, userID int64,
 	return n == 1, nil
 }
 
-func (r *Repository) get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error) {
-	row, err := r.q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash, Now: now})
+// get finds the session only if it belongs to userID: a row of another
+// user is "no session", so it never reaches the cache (found in review,
+// 2026-11-26).
+func (r *Repository) get(ctx context.Context, tokenHash []byte, userID int64, now time.Time) (Session, error) {
+	row, err := r.q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash, UserID: userID, Now: now})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, ErrNoSession
 	}
@@ -255,11 +300,14 @@ type Sessions struct {
 	// slideFailures logs failed slides at most every 10 s: with Postgres
 	// down and Redis up, every request due for a slide fails alike.
 	slideFailures *throttledLog
+	// mismatches logs, at ERROR and at most every 10 s, sessions whose
+	// absolute expiry doesn't match their signed token (see Lookup).
+	mismatches *throttledLog
 }
 
 // NewSessions returns sessions kept in repo, and cached in cache when it
-// isn't nil. reads caps each token's Postgres reads (see SessionReadLimit;
-// required). tokenSecret signs the tokens (SESSION_TOKEN_SECRET, at least
+// isn't nil. reads caps each user's Postgres session reads (see
+// SessionReadLimit; required). tokenSecret signs the tokens (SESSION_TOKEN_SECRET, at least
 // 32 bytes; changing it logs every fan out). now is the clock (time.Now,
 // or a fake in tests).
 //
@@ -284,7 +332,8 @@ func NewSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, l
 	if err != nil {
 		return nil, err
 	}
-	s := &Sessions{store: limited, lifetime: lifetime, tokens: tokens, now: now, slideFailures: newThrottledLog(throttledLogEvery)}
+	s := &Sessions{store: limited, lifetime: lifetime, tokens: tokens, now: now,
+		slideFailures: newThrottledLog(throttledLogEvery), mismatches: newThrottledLog(throttledLogEvery)}
 	if cache != nil {
 		cached := newCachedSessionStore(limited, cache)
 		s.store, s.markDeleted = cached, cached.markDeleted
@@ -311,14 +360,22 @@ func (s *Sessions) Create(ctx context.Context, userID int64, verifiedHash string
 // Repository inside a transaction (signup creates the account and its
 // session together). Skipping the cache that way loses nothing: the cache
 // doesn't hold new sessions, only ones a lookup has read.
+//
+// The absolute expiry is cut to the whole second, so the token (which
+// holds Unix seconds) and the row hold exactly the same instant; the idle
+// expiry is capped at it, as a slide would.
 func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int64, verifiedHash string) (token string, session Session, err error) {
+	if userID <= 0 {
+		return "", Session{}, fmt.Errorf("create session: invalid user ID %d", userID) // a bug: no token could name it
+	}
 	now := s.clock()
-	token, hash := s.tokens.newToken()
+	absolute := now.Add(s.lifetime.Absolute).Truncate(time.Second)
 	session = Session{
 		UserID:            userID,
-		ExpiresAt:         now.Add(s.lifetime.Idle),
-		AbsoluteExpiresAt: now.Add(s.lifetime.Absolute),
+		ExpiresAt:         minTime(now.Add(s.lifetime.Idle), absolute),
+		AbsoluteExpiresAt: absolute,
 	}
+	token, hash := s.tokens.newToken(userID, absolute)
 	created, err := store.create(ctx, hash, userID, verifiedHash, now, session.ExpiresAt, session.AbsoluteExpiresAt)
 	if err != nil {
 		return "", Session{}, err
@@ -329,25 +386,62 @@ func (s *Sessions) createIn(ctx context.Context, store sessionStore, userID int6
 	return token, session, nil
 }
 
+// minTime returns the earlier of a and b.
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // Lookup returns the session token leads to, or ErrNoSession (a
-// *tooManyReadsError when the token is over its read cap). When the
-// session's expiry was last pushed over an hour ago, and it hasn't reached
-// its absolute limit, Lookup pushes it to now + idle (sliding).
+// *tooManyReadsError when the token's user is over the read cap). In this
+// order (docs/api-design.md 3.3):
 //
-// If that push fails, the request still goes through with the session as
-// it is (decided 2026-11-23): it is still valid, and the next request
-// tries again. Other errors (the database is down) are returned.
+//  1. A token this server didn't issue (see tokenSigner.parse):
+//     ErrNoSession, with no store call.
+//  2. A token past its own absolute expiry (by the service's clock):
+//     ErrNoSession, with no cache read, no read cap and no Postgres read,
+//     so no marker either. Its row, if the cleanup job hasn't deleted it
+//     yet, is expired too: both hold the same instant.
+//  3. The store: the cache, then the read cap (keyed by the token's user)
+//     and Postgres, which finds the row only if it belongs to the token's
+//     user (a row of another user is "no session", cached as the marker,
+//     decided 2026-11-26).
+//  4. A session whose user or absolute expiry differs from the token's:
+//     ErrNoSession, logged at ERROR (at most every 10 s, never with the
+//     token or its hash). Both are copied into the token from the row when
+//     it is made, so this is a bug, or someone holding the secret. The user
+//     is checked here too, not only by Postgres's user_id filter (step 3),
+//     because a cache entry is read by the token's hash alone (found in
+//     review, 2026-11-27): an entry naming another user must never log
+//     this token in as that user.
+//
+// When the session's expiry was last pushed over an hour ago, and it hasn't
+// reached its absolute limit, Lookup pushes it to now + idle (sliding). If
+// that push fails, the request still goes through with the session as it
+// is (decided 2026-11-23): it is still valid, and the next request tries
+// again. Other errors (the database is down) are returned.
 func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
-	if !s.tokens.authentic(token) {
+	claims, ok := s.tokens.parse(token)
+	if !ok {
 		return Session{}, ErrNoSession
 	}
 	now := s.clock()
+	if !claims.absoluteExpiresAt.After(now) {
+		return Session{}, ErrNoSession
+	}
 	hash := hashToken(token)
 	getCtx, cancelGet := context.WithTimeout(ctx, lookupTimeout)
-	session, err := s.store.get(getCtx, hash, now)
+	session, err := s.store.get(getCtx, hash, claims.userID, now)
 	cancelGet()
 	if err != nil {
 		return Session{}, err
+	}
+	if session.UserID != claims.userID || !session.AbsoluteExpiresAt.Equal(claims.absoluteExpiresAt) {
+		s.mismatches.error(ctx, "session doesn't match its signed token; refused (a bug, or a leaked SESSION_TOKEN_SECRET)",
+			"token_user_id", claims.userID)
+		return Session{}, ErrNoSession
 	}
 	if !s.dueForSlide(session, now) {
 		return session, nil
@@ -379,9 +473,12 @@ func (s *Sessions) dueForSlide(session Session, now time.Time) bool {
 }
 
 // Delete ends the session token leads to (logout on this device). An
-// unknown or malformed token is not an error: the result is the same.
+// unknown or malformed token is not an error: the result is the same. A
+// token this server didn't issue, or one past its absolute expiry (whose
+// session can't be used any more), needs no store call.
 func (s *Sessions) Delete(ctx context.Context, token string) error {
-	if !s.tokens.authentic(token) {
+	claims, ok := s.tokens.parse(token)
+	if !ok || !claims.absoluteExpiresAt.After(s.clock()) {
 		return nil
 	}
 	_, err := s.store.delete(ctx, hashToken(token))

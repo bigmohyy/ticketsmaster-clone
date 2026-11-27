@@ -68,6 +68,35 @@ func testDatabaseURL(t *testing.T) string {
 	return url
 }
 
+// WithSnapshot on the pool runs a read-only REPEATABLE READ transaction.
+func TestWithSnapshotIsReadOnlyRepeatableRead(t *testing.T) {
+	ctx := context.Background()
+	pool, err := NewPool(ctx, testDatabaseURL(t), DefaultOptions())
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	defer pool.Close()
+
+	var level, readOnly string
+	err = WithSnapshot(ctx, pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, "SHOW transaction_isolation").Scan(&level); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, "SHOW transaction_read_only").Scan(&readOnly)
+	})
+	if err != nil || level != "repeatable read" || readOnly != "on" {
+		t.Errorf("isolation %q, read only %q, err %v; want repeatable read, on", level, readOnly, err)
+	}
+
+	err = WithSnapshot(ctx, pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "CREATE TEMP TABLE snapshot_write_test (x int)")
+		return err
+	})
+	if err == nil {
+		t.Error("a write inside WithSnapshot succeeded, want it refused")
+	}
+}
+
 func TestNewPoolConnects(t *testing.T) {
 	pool, err := NewPool(context.Background(), testDatabaseURL(t), DefaultOptions())
 	if err != nil {

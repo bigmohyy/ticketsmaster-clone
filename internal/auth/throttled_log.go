@@ -33,6 +33,16 @@ func newThrottledLog(every time.Duration) *throttledLog {
 // every ago; then it only counts it. A written line carries "skipped", the
 // number of lines left out since the previous one.
 func (l *throttledLog) warn(ctx context.Context, msg string, args ...any) {
+	l.log(ctx, slog.LevelWarn, msg, args)
+}
+
+// error is warn at ERROR: for what should never happen, which someone
+// must look at, but which a client could still repeat on every request.
+func (l *throttledLog) error(ctx context.Context, msg string, args ...any) {
+	l.log(ctx, slog.LevelError, msg, args)
+}
+
+func (l *throttledLog) log(ctx context.Context, level slog.Level, msg string, args []any) {
 	l.mu.Lock()
 	now := l.now()
 	if now.Before(l.next) {
@@ -44,5 +54,5 @@ func (l *throttledLog) warn(ctx context.Context, msg string, args ...any) {
 	l.skipped, l.next = 0, now.Add(l.every)
 	l.mu.Unlock()
 
-	slog.WarnContext(ctx, msg, append(args, "skipped", skipped)...)
+	slog.Log(ctx, level, msg, append(args, "skipped", skipped)...)
 }

@@ -183,6 +183,46 @@ func TestEventDataReadsEverything(t *testing.T) {
 	}
 }
 
+// A ticket whose seat is not in the event's layout (the database can't
+// refuse one) is not counted as stock: the "buyable now" rule ignores it
+// too, so the event page never shows tickets nobody can buy.
+func TestEventStockCountsOnlySeatsInTheLayout(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, fixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	// Another layout of the same venue, with one seat, and an available
+	// Standard ticket on it.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO layouts (venue_id, layout_name, image_path)
+		  SELECT venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
+		INSERT INTO sections (layout_id, section_name)
+		  SELECT layout_id, 'Elsewhere' FROM layouts WHERE layout_name = 'Repo Other Layout';
+		INSERT INTO seats (section_id, row_label, seat_number)
+		  SELECT s.section_id, 'Z', '1' FROM sections s WHERE s.section_name = 'Elsewhere';
+		INSERT INTO tickets (event_id, seat_id, release_id)
+		  SELECT e.event_id, st.seat_id, r.release_id
+		  FROM events e, seats st JOIN sections s USING (section_id), releases r
+		  WHERE e.event_name = 'Repo Test Event' AND s.section_name = 'Elsewhere'
+		    AND r.event_id = e.event_id AND r.release_name = 'Standard';
+	`); err != nil {
+		t.Fatalf("a ticket outside the layout: %v", err)
+	}
+	var eventID int64
+	if err := tx.QueryRow(ctx, `SELECT event_id FROM events WHERE event_name = 'Repo Test Event'`).Scan(&eventID); err != nil {
+		t.Fatalf("find event: %v", err)
+	}
+
+	data, err := catalog.NewRepository(tx).EventData(ctx, eventID)
+	if err != nil {
+		t.Fatalf("EventData: %v", err)
+	}
+	if got := data.Releases[0].AvailableTickets; got != 3 {
+		t.Errorf("Standard has %d available, want 3: the ticket outside the layout must not count", got)
+	}
+}
+
 // layoutFixture creates a layout with an empty section ("Box") and a section
 // ("Main") whose rows and seats are inserted out of order, with numbers that
 // sort wrongly as plain text ("10" before "2").

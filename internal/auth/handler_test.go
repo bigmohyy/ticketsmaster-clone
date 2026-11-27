@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -243,7 +244,7 @@ func TestLogoutAllEndpoint(t *testing.T) {
 	h := NewHandler(st.svc)
 	email := uniqueEmail("http-logout-all")
 	fan := st.signup(t, email)
-	other, _ := st.svc.Login(ctx, email, goodPassword, "203.0.113.7", "")
+	other, _ := st.svc.Login(ctx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"})
 
 	if rec := call(h.LogoutAll, "", fan.Token); rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthenticated"`) {
 		t.Errorf("no user in the context, even with a cookie: status %d, body %s; want 401", rec.Code, rec.Body)
@@ -275,5 +276,86 @@ func TestSessionCookieMaxAge(t *testing.T) {
 	h.setSessionCookie(rec, LoggedIn{Token: "t", Session: Session{AbsoluteExpiresAt: t0.Add(90 * time.Minute)}})
 	if c := sessionCookieOf(t, rec); c.MaxAge != 5400 {
 		t.Errorf("Max-Age %d, want 5400 (90 minutes)", c.MaxAge)
+	}
+}
+
+// An unknown email and a wrong password for a real one get the same
+// answer over HTTP: status, headers and body (all but the request ID).
+// The ceiling counts only real accounts now (2026-11-27), and that must
+// not show under the ceiling.
+func TestLoginEndpointUnknownEmailLooksLikeAWrongPassword(t *testing.T) {
+	st := newServiceTest(t)
+	h := NewHandler(st.svc)
+	realEmail := uniqueEmail("real")
+	st.signup(t, realEmail)
+
+	send := func(email, password string) *httptest.ResponseRecorder {
+		body := `{"email":"` + email + `","password":"` + password + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(reqctx.WithClientIP(req.Context(), netip.MustParseAddr("203.0.113.7")))
+		rec := httptest.NewRecorder()
+		h.Login(rec, req)
+		return rec
+	}
+	wrong := send(realEmail, "a wrong password, long enough")
+	unknown := send(uniqueEmail("nobody"), "a wrong password, long enough")
+
+	if wrong.Code != http.StatusUnauthorized || unknown.Code != wrong.Code {
+		t.Errorf("status: wrong password %d, unknown email %d; want 401 both", wrong.Code, unknown.Code)
+	}
+	if w, u := wrong.Body.String(), unknown.Body.String(); w != u {
+		t.Errorf("bodies differ:\n wrong password %s\n unknown email  %s", w, u)
+	}
+	if w, u := wrong.Header(), unknown.Header(); len(w) != len(u) {
+		t.Errorf("headers differ: %v vs %v", w, u)
+	} else {
+		for k, v := range w {
+			if strings.Join(u[k], ",") != strings.Join(v, ",") {
+				t.Errorf("header %s: %q vs %q", k, v, u[k])
+			}
+		}
+	}
+}
+
+// Login over HTTP with the challenge ceiling: over it, 429
+// login_challenge_required without Retry-After; the same login with
+// challenge_token logs in, and the verifier gets the token and the
+// client's address; a challenge_token over 2048 bytes is 400.
+func TestLoginEndpointChallenge(t *testing.T) {
+	spy := &spyChallenges{ok: true}
+	st := newCeilingTest(t, spy)
+	h := NewHandler(st.svc)
+	email := uniqueEmail("endpoint")
+	st.signup(t, email)
+	st.failFromManyIPs(t, email, 3)
+
+	send := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(reqctx.WithClientIP(req.Context(), netip.MustParseAddr("203.0.113.7")))
+		rec := httptest.NewRecorder()
+		h.Login(rec, req)
+		return rec
+	}
+	login := `{"email":"` + email + `","password":"` + goodPassword + `"`
+
+	rec := send(login + `}`)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"login_challenge_required"`) {
+		t.Fatalf("no challenge: status %d, body %s; want 429 login_challenge_required", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After %q, want none", got)
+	}
+
+	if rec := send(login + `,"challenge_token":"` + strings.Repeat("x", 2049) + `"}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), `"challenge_token"`) {
+		t.Errorf("an over-long token: status %d, body %s; want 400 naming challenge_token", rec.Code, rec.Body)
+	}
+	if rec := send(login + `,"challenge_token":"solved"}`); rec.Code != http.StatusOK {
+		t.Fatalf("with the challenge: status %d, body %s; want 200", rec.Code, rec.Body)
+	}
+	if len(spy.calls) != 1 || spy.calls[0] != "solved@203.0.113.7" {
+		t.Errorf("verifier calls %v, want the token and the client's address", spy.calls)
 	}
 }

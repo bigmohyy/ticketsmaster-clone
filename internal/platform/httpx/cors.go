@@ -27,7 +27,7 @@ import (
 // so the rate limiters see them too. EndPreflight, placed after the rate
 // limiters, ends them. The order in the router must therefore be:
 //
-//	CORS → GlobalLimit → LoadSession → ClientLimit → EndPreflight
+//	CORS → ConcurrencyLimit → LoadSession → ClientLimit → GlobalLimit → EndPreflight
 //
 // CORS runs before the rate limiters so that a 429 carries CORS headers.
 // Without them the browser hides the 429 from the frontend, which then

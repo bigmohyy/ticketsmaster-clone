@@ -35,7 +35,7 @@ type Deps struct {
 	Limiter ratelimit.Limiter
 	// GlobalLimiter stores the global limit's bucket. Always this server's
 	// own memory: the global limit protects this server's capacity, like
-	// the in-progress cap next to it (decided 2026-11-22). Required.
+	// the in-progress cap (decided 2026-11-22). Required.
 	GlobalLimiter ratelimit.Limiter
 	// TrustedProxies whose X-Forwarded-For is believed (empty: none).
 	TrustedProxies []netip.Prefix
@@ -94,22 +94,32 @@ func New(deps Deps) http.Handler {
 	// 2026-11-22, docs/api-design.md 3.4). After CORS, so its 403 carries
 	// CORS headers and the frontend can read it.
 	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins))
-	// Whole-server protection first, then each client's own limit.
-	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, rl.GlobalConcurrency, healthPaths...))
-	// The logged-in fan, if any. A cookie this server didn't sign costs one
-	// HMAC and no read. With the cache Redis up, a signed one is answered
-	// from it (the session, or the "no session" marker): about one Postgres
-	// read per token per 5 minutes. Without it (unset or down), every
-	// lookup reads Postgres, so each token's reads are capped at
-	// RATE_LIMIT_USER (auth.SessionReadLimit); past that, 429. After
-	// GlobalLimit, so lookups can't come faster than the server's own
-	// limit. It never sets a cookie, and rejects only over the read cap:
+	// At most RATE_LIMIT_GLOBAL_CONCURRENCY requests in progress, before any
+	// lookup: it bounds the work this server does at once, the session
+	// lookups below included.
+	r.Use(httpx.ConcurrencyLimit(rl.GlobalConcurrency, healthPaths...))
+	// The logged-in fan, if any. A cookie this server didn't sign, or one
+	// past its own expiry, costs one HMAC and no read. With the cache Redis
+	// up, a signed one is answered from it (the session, or the "no
+	// session" marker): about one Postgres read per token per 5 minutes.
+	// Without it (unset or down), every lookup reads Postgres, so each
+	// user's reads, across all their tokens, are capped at RATE_LIMIT_USER
+	// (auth.SessionReadLimit); past that, the request goes on as anonymous
+	// and protected routes answer 429. It runs before the global rate
+	// (decided 2026-11-26, after review), so session reads are bounded by
+	// the concurrency cap, the per-user read cap and the pool, not by
+	// RATE_LIMIT_GLOBAL. It never sets a cookie and never rejects:
 	// RequireUser rejects on protected routes. Before the request timeout:
 	// the lookup has its own 2s deadline.
 	r.Use(deps.Sessions.LoadSession)
 	// After LoadSession: logged-in fans are limited per user
 	// (RATE_LIMIT_USER), everyone else per IP (RATE_LIMIT_ANONYMOUS).
 	r.Use(httpx.ClientLimit(deps.Limiter, rl.Anonymous, rl.User, healthPaths...))
+	// The whole server's rate, after each client's own limit (decided
+	// 2026-11-26, after review): a request ClientLimit refused never takes
+	// a global token, so one client flooding the server can't empty the
+	// global bucket for every other fan. It counts admitted work only.
+	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, healthPaths...))
 	// Last: preflights have now been rate limited, so answer them (204)
 	// before routing, which has no OPTIONS routes.
 	r.Use(httpx.EndPreflight)

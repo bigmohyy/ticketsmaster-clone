@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -283,7 +284,7 @@ func TestClientLimitFailsOpen(t *testing.T) {
 }
 
 func TestGlobalLimitRate(t *testing.T) {
-	h := GlobalLimit(ratelimit.NewMemory(100), ratelimit.Rule{Name: "global", Limit: 2, Per: time.Hour}, 100, "/healthz")(ok200)
+	h := GlobalLimit(ratelimit.NewMemory(100), ratelimit.Rule{Name: "global", Limit: 2, Per: time.Hour}, "/healthz")(ok200)
 
 	// Different clients share the one global bucket.
 	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
@@ -315,24 +316,24 @@ func TestGlobalLimitRate(t *testing.T) {
 	}
 }
 
-func TestGlobalLimitConcurrency(t *testing.T) {
+func TestConcurrencyLimit(t *testing.T) {
 	// Two slow requests fill both slots; a third is refused straight away.
 	release := make(chan struct{})
 	var started sync.WaitGroup
 	started.Add(2)
-	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started.Done()
-		<-release
+	var blocking atomic.Bool
+	blocking.Store(true)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blocking.Load() && r.URL.Path != "/healthz" {
+			started.Done()
+			<-release
+		}
 	})
-	h := GlobalLimit(ratelimit.NewMemory(100), ratelimit.Rule{Name: "global", Limit: 1000, Per: time.Second}, 2)(slow)
+	h := ConcurrencyLimit(2, "/healthz")(handler)
 
 	var done sync.WaitGroup
 	for range 2 {
-		done.Add(1)
-		go func() {
-			defer done.Done()
-			h.ServeHTTP(httptest.NewRecorder(), fromIP("/x", "203.0.113.1"))
-		}()
+		done.Go(func() { h.ServeHTTP(httptest.NewRecorder(), fromIP("/x", "203.0.113.1")) })
 	}
 	started.Wait()
 
@@ -342,14 +343,23 @@ func TestGlobalLimitConcurrency(t *testing.T) {
 		t.Errorf("3rd concurrent request: status %d, want 429", rec.Code)
 	}
 	assertErrorCode(t, rec, "challenge_required")
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("missing Retry-After")
+	}
+	// Health checks pass even with every slot taken.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, fromIP("/healthz", "10.0.0.1"))
+	if rec.Code != http.StatusOK {
+		t.Errorf("/healthz with every slot taken: status %d, want 200", rec.Code)
+	}
 
 	// Once the slow requests finish, their slots are free again.
+	blocking.Store(false)
 	close(release)
 	done.Wait()
 	rec = httptest.NewRecorder()
-	GlobalLimit(ratelimit.NewMemory(100), ratelimit.Rule{Name: "global", Limit: 1000, Per: time.Second}, 2)(ok200).
-		ServeHTTP(rec, fromIP("/x", "203.0.113.2"))
+	h.ServeHTTP(rec, fromIP("/x", "203.0.113.2"))
 	if rec.Code != http.StatusOK {
-		t.Errorf("after slots freed: status %d, want 200", rec.Code)
+		t.Errorf("after the slots were freed: status %d, want 200", rec.Code)
 	}
 }

@@ -161,8 +161,12 @@ WHERE
 FOR SHARE;
 
 -- name: GetSession :one
--- GetSession finds a session that is still valid at now. An expired one is
--- "not found", exactly like an unknown token.
+-- GetSession finds a session that is still valid at now and belongs to
+-- user_id, the user the session token names (signed: docs/api-design.md 3.4
+-- D1). An expired one, or one whose user differs from the token's, is "not
+-- found", exactly like an unknown token: the token and the row disagreeing
+-- can only be a bug or a leaked secret, and nothing wrong may reach the
+-- cache. The primary key on token_hash still finds the row.
 SELECT
   user_id,
   expires_at,
@@ -171,6 +175,7 @@ FROM
   sessions
 WHERE
   token_hash = sqlc.arg (token_hash)
+  AND user_id = sqlc.arg (user_id)
   AND expires_at > sqlc.arg (now);
 
 -- name: SlideSession :one

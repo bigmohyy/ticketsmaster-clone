@@ -54,23 +54,29 @@ func testDeps(db Pinger) Deps {
 			Sales:   noEvents{},
 		}, time.Now)),
 	}
-	_, deps.Auth, deps.Sessions = testAuth(nil)
+	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
 	return deps
+}
+
+// roomyReadLimit is a session read cap no test reaches unless it means to.
+func roomyReadLimit() auth.SessionReadLimit {
+	return auth.SessionReadLimit{Limiter: ratelimit.NewMemory(1000), Rule: ratelimit.Rule{Limit: 10_000, Per: time.Minute}}
 }
 
 // testAuth returns the auth service, endpoints and session middleware on
 // conn: nil (no database) for the tests that check routing and middleware
-// only, or a test transaction for the tests that log a fan in.
-func testAuth(conn auth.Conn) (*auth.Service, *auth.Handler, *auth.Middleware) {
+// only, or a test transaction for the tests that log a fan in. There is no
+// cache Redis, so every session lookup reads Postgres, capped by reads.
+func testAuth(conn auth.Conn, reads auth.SessionReadLimit) (*auth.Service, *auth.Handler, *auth.Middleware) {
 	repo := auth.NewRepository(conn)
-	sessions, err := auth.NewSessions(repo, nil,
-		auth.SessionReadLimit{Limiter: ratelimit.NewMemory(1000), Rule: ratelimit.Rule{Limit: 10_000, Per: time.Minute}},
+	sessions, err := auth.NewSessions(repo, nil, reads,
 		auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, []byte(strings.Repeat("t", 32)), time.Now)
 	if err != nil {
 		panic(err)
 	}
-	service, err := auth.NewService(repo, sessions, auth.NewPasswordHasher(1), ratelimit.NewMemoryLockout(10),
-		auth.LockoutPolicy{Failures: 5, Duration: 15 * time.Minute}, make([]byte, 32))
+	service, err := auth.NewService(repo, sessions, auth.NewPasswordHasher(1), ratelimit.NewMemoryLockout(10), ratelimit.NewMemoryCeiling(10),
+		auth.LockoutPolicy{Failures: 5, Duration: 15 * time.Minute, ChallengeFailures: 100, ChallengeWindow: 24 * time.Hour},
+		make([]byte, 32), auth.DevChallenges{})
 	if err != nil {
 		panic(err)
 	}
@@ -97,21 +103,22 @@ func withDB(t *testing.T, deps *Deps) (*auth.Service, pgx.Tx) {
 	}
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	var service *auth.Service
-	service, deps.Auth, deps.Sessions = testAuth(tx)
+	service, deps.Auth, deps.Sessions = testAuth(tx, roomyReadLimit())
 	return service, tx
 }
 
-// signUp creates a fan and returns their session token.
-func signUp(t *testing.T, service *auth.Service) string {
+// signUp signs a new fan up through service and returns them, with their
+// session token: tokens are signed, so only auth can make a real one.
+func signUp(t *testing.T, service *auth.Service) auth.LoggedIn {
 	t.Helper()
-	email := "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid"
 	fan, err := service.Signup(context.Background(), auth.SignupInput{
-		Email: email, Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
+		Email:    "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
+		Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
 	}, "")
 	if err != nil {
 		t.Fatalf("Signup: %v", err)
 	}
-	return fan.Token
+	return fan
 }
 
 // withCookie adds the session cookie to req.
@@ -129,7 +136,7 @@ func TestLoggedInRequestsAreLimitedPerUser(t *testing.T) {
 	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 1, Per: time.Hour}
 	deps.RateLimit.User = ratelimit.Rule{Name: "client_user", Limit: 3, Per: time.Hour}
 	service, _ := withDB(t, &deps)
-	token := signUp(t, service)
+	token := signUp(t, service).Token
 	logs := captureServerLogs(t)
 	h := New(deps)
 
@@ -187,7 +194,7 @@ func TestDeadCookieOnAPublicRouteIsLeftAlone(t *testing.T) {
 	deps := testDeps(fakePinger{})
 	service, _ := withDB(t, &deps)
 	h := New(deps)
-	dead := signedUpToken(t, service) // issued here, then logged out
+	dead := signUp(t, service).Token // issued here, then logged out
 	if err := service.Logout(context.Background(), dead); err != nil {
 		t.Fatal(err)
 	}
@@ -201,6 +208,87 @@ func TestDeadCookieOnAPublicRouteIsLeftAlone(t *testing.T) {
 		if got := rec.Header().Values("Set-Cookie"); len(got) != 0 {
 			t.Errorf("%s: Set-Cookie %q, want none", path, got)
 		}
+	}
+}
+
+// Over the session read cap (here: no cache Redis, as with REDIS_URL
+// unset), the fan is not locked out (decided 2026-11-26, after review):
+// public routes answer as anonymous (limited per IP), login and logout
+// work, and only protected routes answer 429 rate_limited, through the
+// whole chain: with X-Request-ID and the CORS headers. The cap shares the
+// per-client limiter (as in main) but not its buckets: the fan's own
+// ClientLimit bucket counts only the requests made as them.
+func TestSessionReadCapThroughTheWholeChain(t *testing.T) {
+	const origin = "http://localhost:5173"
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{origin}
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 500, Per: time.Minute}
+	// A day to refill, so the login's password hashing can't refill the
+	// fan's bucket before it is checked below.
+	deps.RateLimit.User = ratelimit.Rule{Name: "client_user", Limit: 100, Per: 24 * time.Hour}
+	_, tx := withDB(t, &deps)
+	var service *auth.Service
+	service, deps.Auth, deps.Sessions = testAuth(tx,
+		auth.SessionReadLimit{Limiter: deps.Limiter, Rule: ratelimit.Rule{Limit: 2, Per: time.Hour}})
+	fan := signUp(t, service)
+	logs := captureServerLogs(t)
+	h := New(deps)
+
+	send := func(method, path, body string) *httptest.ResponseRecorder {
+		req := withCookie(httptest.NewRequest(method, path, strings.NewReader(body)), fan.Token)
+		req.Header.Set("Origin", origin)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for i := range 2 {
+		if rec := send(http.MethodGet, "/api/v1/events/42", ""); rec.Code != http.StatusNotFound || rec.Header().Get("X-RateLimit-Limit") != "100" {
+			t.Fatalf("request %d: status %d, X-RateLimit-Limit %q; want 404 under the user rule",
+				i+1, rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+
+	// Over the cap: a public route is served as anonymous (the IP's rule).
+	if rec := send(http.MethodGet, "/api/v1/events/42", ""); rec.Code != http.StatusNotFound || rec.Header().Get("X-RateLimit-Limit") != "500" {
+		t.Errorf("public route over the cap: status %d, X-RateLimit-Limit %q; want 404 as anonymous (500)",
+			rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+	}
+
+	// A protected route: 429 rate_limited, with the headers set before it.
+	rec := send(http.MethodPost, "/api/v1/auth/logout-all", "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("protected route over the cap: status %d, want 429", rec.Code)
+	}
+	assertErrorCode(t, rec, "rate_limited")
+	got := rec.Header()
+	if got.Get("X-Request-ID") == "" || got.Get("Access-Control-Allow-Origin") != origin || got.Get("Retry-After") == "" {
+		t.Errorf("headers %v, want X-Request-ID, Access-Control-Allow-Origin %s and Retry-After", got, origin)
+	}
+	if v := got.Values("Set-Cookie"); len(v) != 0 {
+		t.Errorf("Set-Cookie %v, want none", v)
+	}
+
+	// Login and logout still work: the fan is never locked out of them.
+	login := send(http.MethodPost, "/api/v1/auth/login", `{"email":"`+fan.User.Email+`","password":"correct horse battery staple"}`)
+	if login.Code != http.StatusOK {
+		t.Errorf("login over the cap: status %d, body %s; want 200", login.Code, login.Body)
+	}
+	if logout := send(http.MethodPost, "/api/v1/auth/logout", ""); logout.Code != http.StatusNoContent || len(logout.Header().Values("Set-Cookie")) != 1 {
+		t.Errorf("logout over the cap: status %d, Set-Cookie %v; want 204 and the clearing cookie", logout.Code, logout.Header().Values("Set-Cookie"))
+	}
+
+	used, err := deps.Limiter.Peek(context.Background(), deps.RateLimit.User, strconv.FormatInt(fan.User.ID, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := deps.RateLimit.User.Limit - 2; used.Remaining != want {
+		t.Errorf("the user's ClientLimit bucket has %d left, want %d: only the 2 requests made as the fan count", used.Remaining, want)
+	}
+	if text := logs.String(); !strings.Contains(text, "per-user cap") || strings.Contains(text, fan.Token) {
+		t.Errorf("log %q, want the cap's warning, without the token", text)
 	}
 }
 
@@ -236,7 +324,7 @@ func TestProtectedRouteDuringASessionOutage(t *testing.T) {
 	deps := testDeps(fakePinger{})
 	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
 	service, tx := withDB(t, &deps)
-	token := signedUpToken(t, service) // a real session, before the "outage"
+	token := signUp(t, service).Token // a real session, before the "outage"
 	// An error aborts the transaction: every later query in it fails, as
 	// with the database down.
 	if _, err := tx.Exec(context.Background(), "SELECT 1/0"); err == nil {
@@ -358,6 +446,47 @@ func TestClientsAreRateLimitedButHealthChecksAreNot(t *testing.T) {
 		if rec := send("/healthz"); rec.Code != http.StatusOK {
 			t.Fatalf("/healthz: status %d, want 200 (exempt)", rec.Code)
 		}
+	}
+}
+
+// One client flooding the server is refused by its own limit, and those
+// refusals never take a global token (GlobalLimit runs after ClientLimit,
+// decided 2026-11-26): another client still gets in. With the global limit
+// first, the flood would have emptied the global bucket for everyone.
+func TestOneClientsFloodLeavesTheGlobalBudgetToOthers(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 2, Per: time.Hour}
+	deps.RateLimit.Global = ratelimit.Rule{Name: "global", Limit: 5, Per: time.Hour}
+	h := New(deps)
+	send := func(ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+		req.RemoteAddr = ip + ":1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	refused := 0
+	for range 50 {
+		if rec := send("203.0.113.1"); rec.Code == http.StatusTooManyRequests {
+			assertErrorCode(t, rec, "rate_limited") // its own limit, never the global one
+			refused++
+		}
+	}
+	if refused != 48 {
+		t.Errorf("the flooding client: %d of 50 refused, want 48 (its limit is 2)", refused)
+	}
+	for _, ip := range []string{"203.0.113.2", "203.0.113.3"} {
+		if rec := send(ip); rec.Code != http.StatusNotFound {
+			t.Errorf("%s during the flood: status %d, want 404 (admitted)", ip, rec.Code)
+		}
+	}
+	// The global limit still holds for admitted work: 2 + 2 used, 1 left.
+	send("203.0.113.4")
+	if rec := send("203.0.113.5"); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("6th admitted request: status %d, want 429 challenge_required", rec.Code)
+	} else {
+		assertErrorCode(t, rec, "challenge_required")
 	}
 }
 
@@ -742,16 +871,142 @@ func TestReadyzListsTheRateLimitStore(t *testing.T) {
 	}
 }
 
-// signedUpToken signs a new fan up through service and returns their
-// session token: tokens are signed, so only auth can make a real one.
-func signedUpToken(t *testing.T, service *auth.Service) string {
-	t.Helper()
-	got, err := service.Signup(context.Background(), auth.SignupInput{
-		Email:    "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
-		Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
-	}, "")
-	if err != nil {
-		t.Fatalf("Signup: %v", err)
+// countingPinger counts its pings, and blocks each one until unblock is
+// closed when unblock isn't nil.
+type countingPinger struct {
+	mu      sync.Mutex
+	pings   int
+	unblock chan struct{}
+}
+
+func (c *countingPinger) Ping(ctx context.Context) error {
+	c.mu.Lock()
+	c.pings++
+	c.mu.Unlock()
+	if c.unblock != nil {
+		select {
+		case <-c.unblock:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	return got.Token
+	return nil
+}
+
+func (c *countingPinger) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pings
+}
+
+// /readyz reuses its result for a second: however many calls arrive, the
+// database is pinged once per second (decided 2026-11-26, after review).
+func TestReadyzReusesItsResultForASecond(t *testing.T) {
+	db := &countingPinger{}
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	rd := newReadiness(db, map[string]Pinger{"redis": nil}, readyCacheTTL, func() time.Time { return now })
+	get := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		rd.serve(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return rec
+	}
+
+	for range 50 {
+		if rec := get(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"redis":"disabled"`) {
+			t.Fatalf("status %d, body %s; want 200 with every check", rec.Code, rec.Body)
+		}
+	}
+	if n := db.count(); n != 1 {
+		t.Errorf("%d pings for 50 calls within a second, want 1", n)
+	}
+	now = now.Add(readyCacheTTL)
+	get()
+	if n := db.count(); n != 2 {
+		t.Errorf("%d pings after the second was up, want 2", n)
+	}
+}
+
+// clockPinger is a Pinger whose ping takes took on the clock it moves.
+type clockPinger struct {
+	pings int
+	took  time.Duration
+	clock *time.Time
+}
+
+func (s *clockPinger) Ping(context.Context) error {
+	s.pings++
+	*s.clock = s.clock.Add(s.took)
+	return nil
+}
+
+// The result is fresh for a second from when its check started, not from
+// when it ended (found in review, 2026-11-27): a slow check must not make
+// the answer older than a second.
+func TestReadyzCountsFreshnessFromTheChecksStart(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	db := &clockPinger{took: 900 * time.Millisecond, clock: &now}
+	rd := newReadiness(db, nil, readyCacheTTL, func() time.Time { return now })
+	get := func() {
+		rd.serve(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	}
+
+	get()
+	db.took = 0
+	now = now.Add(99 * time.Millisecond) // 999ms since the check started
+	get()
+	if db.pings != 1 {
+		t.Fatalf("999ms after the check started: %d pings, want still 1", db.pings)
+	}
+	now = now.Add(time.Millisecond) // a second since it started, 100ms since it ended
+	get()
+	if db.pings != 2 {
+		t.Errorf("a second after the check started: %d pings, want 2 (the result is a second old)", db.pings)
+	}
+}
+
+// Callers arriving while a check runs wait for that same check: one ping
+// for all of them. A caller that leaves first gets "unavailable", and its
+// leaving doesn't spoil the result the others get.
+func TestReadyzSharesOneCheckAndSurvivesALeavingCaller(t *testing.T) {
+	db := &countingPinger{unblock: make(chan struct{})}
+	rd := newReadiness(db, nil, readyCacheTTL, time.Now)
+
+	leaving, leave := context.WithCancel(context.Background())
+	first := make(chan *httptest.ResponseRecorder)
+	go func() {
+		rec := httptest.NewRecorder()
+		rd.serve(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(leaving))
+		first <- rec
+	}()
+	for db.count() == 0 { // the first caller has started the check
+		time.Sleep(time.Millisecond)
+	}
+
+	var wg sync.WaitGroup
+	codes := make(chan int, 20)
+	for range 20 {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			rd.serve(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			codes <- rec.Code
+		})
+	}
+	// Let the 20 arrive while the check is still blocked: each would start
+	// a check of its own (and ping) if callers didn't share one.
+	time.Sleep(100 * time.Millisecond)
+	leave()
+	if rec := <-first; rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("the caller that left: status %d, want 503", rec.Code)
+	}
+	close(db.unblock)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("a waiting caller: status %d, want 200 (the check wasn't cancelled)", code)
+		}
+	}
+	if n := db.count(); n != 1 {
+		t.Errorf("%d pings, want 1 shared by every caller", n)
+	}
 }

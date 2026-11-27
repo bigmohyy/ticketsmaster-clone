@@ -82,7 +82,7 @@ func TestSessionsAgainstPostgres(t *testing.T) {
 	if err != nil || !got.ExpiresAt.Equal(want) {
 		t.Fatalf("after 2h: %+v, %v; want expires %s", got, err, want)
 	}
-	row, err := db.New(tx).GetSession(ctx, db.GetSessionParams{TokenHash: hashToken(token), Now: clock.t})
+	row, err := db.New(tx).GetSession(ctx, db.GetSessionParams{TokenHash: hashToken(token), UserID: userID, Now: clock.t})
 	if err != nil || !row.ExpiresAt.Equal(want) {
 		t.Errorf("Postgres has %s, %v; want %s", row.ExpiresAt, err, want)
 	}
@@ -279,5 +279,39 @@ func TestDeadTokenReplayWithTheRealRedis(t *testing.T) {
 	left, found, _ := redisCache.TTL(ctx, key)
 	if string(v) != deletedMarker || !found || left <= 0 || left > sessionCacheTTL {
 		t.Errorf("cache entry %q with %s left, want the deleted marker for at most %s", v, left, sessionCacheTTL)
+	}
+}
+
+// A row changed behind the token's back (its user, or its absolute
+// expiry) is no session, against the real Postgres: what the token says is
+// compared with the row Postgres returns, to the second.
+func TestSessionNotMatchingItsTokenAgainstPostgres(t *testing.T) {
+	changes := map[string]string{
+		"another user":            "UPDATE sessions SET user_id = $2 WHERE token_hash = $1",
+		"another absolute expiry": "UPDATE sessions SET absolute_expires_at = absolute_expires_at + interval '1 second' WHERE token_hash = $1 AND $2::bigint > 0",
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			tx := testTx(t)
+			userID, otherID := createDBUser(t, tx), createDBUser(t, tx)
+			s, err := NewSessions(NewRepository(tx), nil, testReadLimit(), testLifetime, testTokenSecret, dbClock().now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, _, err := s.Create(ctx, userID, "stored-hash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Lookup(ctx, token); err != nil {
+				t.Fatalf("before the change: %v, want the session", err)
+			}
+			if _, err := tx.Exec(ctx, change, hashToken(token), otherID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+				t.Errorf("after the change: %v, want ErrNoSession", err)
+			}
+		})
 	}
 }

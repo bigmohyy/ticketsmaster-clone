@@ -44,6 +44,11 @@ const (
 	// endpoint accepts (every JSON endpoint refuses anything but
 	// application/json, so a plain HTML form from another site can't post).
 	KindUnsupportedMediaType
+
+	// KindUnavailable: the work couldn't be done in time right now, but
+	// the request was fine and a retry may work, e.g. a shared load that
+	// ran past its own limit. The error's RetryAfter says when to try again.
+	KindUnavailable
 )
 
 func (k Kind) String() string {
@@ -66,6 +71,8 @@ func (k Kind) String() string {
 		return "too_many_requests"
 	case KindUnsupportedMediaType:
 		return "unsupported_media_type"
+	case KindUnavailable:
+		return "unavailable"
 	default:
 		return fmt.Sprintf("kind(%d)", int(k))
 	}
@@ -80,8 +87,9 @@ type Error struct {
 
 	Fields map[string]string
 
-	// RetryAfter is set on KindTooManyRequests errors: how long the caller
-	// should wait. The HTTP layer sends it as the Retry-After header.
+	// RetryAfter is set on KindTooManyRequests and KindUnavailable errors:
+	// how long the caller should wait. The HTTP layer sends it as the
+	// Retry-After header.
 	RetryAfter time.Duration
 
 	Cause error
@@ -145,6 +153,14 @@ func Gone(code, message string) *Error {
 // retryAfter before trying again.
 func TooManyRequests(code, message string, retryAfter time.Duration) *Error {
 	e := New(KindTooManyRequests, code, message)
+	e.RetryAfter = retryAfter
+	return e
+}
+
+// Unavailable creates an error for work that couldn't be done in time
+// right now, telling the caller to try again after retryAfter.
+func Unavailable(code, message string, retryAfter time.Duration) *Error {
+	e := New(KindUnavailable, code, message)
 	e.RetryAfter = retryAfter
 	return e
 }

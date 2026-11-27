@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -171,6 +172,13 @@ func TestCursorRoundTrip(t *testing.T) {
 	}
 	if _, err := decodeCursor(strings.Repeat("a", maxCursorLength+1)); err == nil {
 		t.Error("an over-long cursor was accepted")
+	}
+	// A rating key that would overflow the query's int32, or is negative.
+	for _, rating := range []int{math.MaxInt32 + 1, -1} {
+		edited := ticketCursor{EventID: 1, Sort: SortBest, PriceCents: 19900, RatingKey: rating, TicketID: 25}
+		if _, err := decodeCursor(edited.encode()); err == nil {
+			t.Errorf("a cursor with rating key %d was accepted", rating)
+		}
 	}
 }
 

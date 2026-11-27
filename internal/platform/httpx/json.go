@@ -79,8 +79,13 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 //
 // Context errors anywhere in the chain are not bugs, so they are handled
 // first:
-//   - context.DeadlineExceeded: the request ran out of time (see Timeout).
-//     503 with code "timeout", logged as a warning.
+//   - context.DeadlineExceeded, when the request's own deadline has passed:
+//     the request ran out of time (see Timeout). 503 with code "timeout",
+//     logged as a warning. A deadline that isn't the request's (pgx's
+//     connect timeout, a dependency's own limit) is not a slow request but a
+//     failing dependency: it is handled like any unexpected error below, so
+//     a database outage shows up at ERROR, not as a slow request at WARN
+//     (decided 2026-11-26, after review).
 //   - context.Canceled: the client went away. Nobody will read the answer;
 //     it is sent with status 499 so the request log shows what happened.
 //
@@ -88,7 +93,7 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 // client only gets a generic message, so internal details never leak.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) && errors.Is(r.Context().Err(), context.DeadlineExceeded):
 		slog.WarnContext(r.Context(), "request timed out",
 			"error", err, "method", r.Method, "path", r.URL.Path)
 		writeErrorDetail(w, r, http.StatusServiceUnavailable, ErrorDetail{
@@ -178,6 +183,8 @@ func StatusFor(kind apperr.Kind) int {
 		return http.StatusTooManyRequests // 429
 	case apperr.KindUnsupportedMediaType:
 		return http.StatusUnsupportedMediaType // 415
+	case apperr.KindUnavailable:
+		return http.StatusServiceUnavailable // 503
 	default:
 		return http.StatusInternalServerError // 500
 	}

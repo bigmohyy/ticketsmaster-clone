@@ -146,22 +146,21 @@ func TestCacheTTLIsCappedByTheSessionsExpiry(t *testing.T) {
 }
 
 // An entry still in Redis but past the session's expiry is no session,
-// without asking Postgres. The session here is at its absolute limit
-// (idle = absolute), so it can't slide: nothing but the cache's own expiry
-// check stands between the expired entry and a logged-in request. (A
-// session that could slide would be refused by the slide's Postgres call,
-// which would hide a missing check.)
+// without asking Postgres. Asked of the cache layer itself: through
+// Lookup, the token's own expiry (idle = absolute here, so the same
+// instant) or a slide's Postgres call would answer first and hide a
+// missing check. The cache's check still matters for a session past its
+// idle expiry but not its absolute one.
 func TestCachedEntryPastItsExpiryIsNoSession(t *testing.T) {
-	s, store, cache, clock, token, _ := newCachedTest(t, SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour})
+	s, store, cache, _, token, _ := newCachedTest(t, SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour})
 	_, _ = s.Lookup(ctx, token) // cached, expiring at t0+2h
 	// Redis would drop the entry by itself at the expiry; keep it, as a
 	// Redis whose clock runs behind, or a TTL rounded up, would.
 	key := sessionCacheKey(hashToken(token))
 	entry := cache.data[key]
 
-	clock.t = t0.Add(2 * time.Hour)
 	cache.data[key] = entry
-	if _, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+	if _, err := s.store.get(ctx, hashToken(token), 42, t0.Add(2*time.Hour)); !errors.Is(err, ErrNoSession) {
 		t.Errorf("err = %v, want ErrNoSession", err)
 	}
 	if store.count("get") != 1 || store.count("slide") != 0 {
@@ -198,6 +197,37 @@ func replayDead(t *testing.T, s *Sessions, store *fakeStore, token string, n int
 }
 
 // assertMarker checks that key holds the deleted marker, for 5 minutes.
+// A cache entry naming another user than the token is refused, never
+// served (found in review, 2026-11-27): the cache is read by the token's
+// hash alone, so Postgres's user_id filter doesn't cover it. It is logged
+// at ERROR, without the token or its hash.
+func TestLookupRefusesACachedSessionOfAnotherUser(t *testing.T) {
+	logs := captureLogs(t)
+	s, _, cache, _, token, _ := newCachedTest(t, testLifetime)
+	if _, err := s.Lookup(ctx, token); err != nil { // fills the cache
+		t.Fatal(err)
+	}
+	key := sessionCacheKey(hashToken(token))
+	cached, ok := decodeCachedSession(cache.data[key])
+	if !ok {
+		t.Fatalf("the cache holds no session after a lookup: %q", cache.data[key])
+	}
+	cached.UserID++
+	b, _ := json.Marshal(cached)
+	cache.data[key] = b
+
+	if got, err := s.Lookup(ctx, token); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Lookup = user %d, %v; want ErrNoSession", got.UserID, err)
+	}
+	text := logs.String()
+	if !strings.Contains(text, `level=ERROR msg="session doesn't match its signed token`) {
+		t.Errorf("no ERROR line for the mismatch: %s", text)
+	}
+	if strings.Contains(text, token) || strings.Contains(text, hex.EncodeToString(hashToken(token))) {
+		t.Errorf("log %q holds the token or its hash", text)
+	}
+}
+
 func assertMarker(t *testing.T, cache *fakeSessionCache, key string) {
 	t.Helper()
 	if v := cache.data[key]; string(v) != deletedMarker || cache.ttls[key] != sessionCacheTTL {
@@ -259,7 +289,7 @@ func TestPostgresErrorWritesNoMarker(t *testing.T) {
 // Postgres was being read (here, between the read and the fill) stays.
 func TestNoSessionMarkerNeverOverwrites(t *testing.T) {
 	s, store, cache, _, _, _ := newCachedTest(t, testLifetime)
-	dead, _ := testTokens.newToken()
+	dead := unstoredToken(testTokens, 42)
 	key := sessionCacheKey(hashToken(dead))
 	store.afterGet = func() { cache.data[key] = []byte("written meanwhile") }
 
@@ -310,7 +340,7 @@ func TestDeadTokenWithTheCacheDown(t *testing.T) {
 func TestNoSessionMarkerWriteFails(t *testing.T) {
 	logs := captureLogs(t)
 	s, store, cache, _, _, _ := newCachedTest(t, testLifetime)
-	dead, _ := testTokens.newToken()
+	dead := unstoredToken(testTokens, 42)
 	cache.setErr = errors.New("redis: OOM")
 
 	if reads := replayDead(t, s, store, dead, 2); reads != 2 {
@@ -591,7 +621,7 @@ func TestDeletedMarkerAnswersWithoutPostgres(t *testing.T) {
 // tokens must not fill the cache with markers.
 func TestLogoutOfAnUnknownTokenWritesNoMarker(t *testing.T) {
 	s, _, cache, _, _, log := newCachedTest(t, testLifetime)
-	unknown, _ := testTokens.newToken()
+	unknown := unstoredToken(testTokens, 42)
 
 	if err := s.Delete(ctx, unknown); err != nil {
 		t.Fatal(err)

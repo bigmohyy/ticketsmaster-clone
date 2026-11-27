@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
@@ -19,6 +20,9 @@ const (
 	lookupFailedKey ctxKey = iota
 	// tokenHashKey holds the current session's token hash (never the token).
 	tokenHashKey
+	// overReadCapKey holds the Retry-After (a time.Duration) of a request
+	// whose user was over the session read cap: RequireUser answers 429.
+	overReadCapKey
 )
 
 // Middleware finds the logged-in fan of each request (LoadSession) and
@@ -28,8 +32,8 @@ type Middleware struct {
 	// lookupFailures logs failed lookups at most every 10 s: during an
 	// outage, every request with a cookie fails the same way.
 	lookupFailures *throttledLog
-	// overReadCap logs tokens refused by the read cap at most every 10 s:
-	// someone replaying a token while the cache is down sends many.
+	// overReadCap logs requests refused by the read cap at most every 10 s:
+	// someone replaying tokens while the cache is down sends many.
 	overReadCap *throttledLog
 }
 
@@ -41,19 +45,29 @@ func NewMiddleware(sessions *Sessions) *Middleware {
 
 // LoadSession finds the session the request's cookie leads to and puts the
 // fan's user ID in the context (reqctx.WithUserID), for logging, the
-// per-user rate limit and the handlers. It rejects only a token over its
-// read cap: public routes work with or without a login, and RequireUser
-// rejects on the routes that need one.
+// per-user rate limit and the handlers. It never rejects a request: public
+// routes work with or without a login, and RequireUser rejects on the
+// routes that need one.
 //
 //   - No cookie: nothing to do.
 //   - A token this server didn't issue (malformed, or its tag doesn't match:
 //     see tokenSigner): no lookup; anonymous. Made-up cookies cost one
 //     HMAC, so they need no rate limit of their own (decided 2026-11-26,
 //     replacing the per-IP limit on failed lookups).
+//   - An issued token past its own absolute expiry: no lookup either;
+//     anonymous.
 //   - An issued token with no session (expired, logged out): anonymous. A
 //     new session is never issued here: only signup and login do that.
-//   - A token over its read cap (only reachable while the cache is down:
-//     see SessionReadLimit): 429 rate_limited with Retry-After.
+//   - A token whose user is over the read cap: logged (at most every 10 s,
+//     with the user_id whose bucket is empty), and the request goes on as
+//     anonymous, marked so that RequireUser answers 429 rate_limited with
+//     Retry-After (decided 2026-11-26, after review). Public routes, login
+//     and logout included, still work: a global 429 here let anyone holding
+//     an old token of a fan lock that fan out of logging in and out. Only
+//     reads that reach Postgres count, so it is reachable only when the
+//     cache doesn't answer: unset (REDIS_URL empty), down, or failing its
+//     fills (see SessionReadLimit). Going on as anonymous, the request is
+//     then limited per IP by ClientLimit.
 //   - The lookup itself failed (Postgres and Redis down): logged (at most
 //     every 10 s), and the request goes on as anonymous, marked so that
 //     RequireUser answers 503 instead of 401: the frontend mustn't log the
@@ -67,12 +81,15 @@ func NewMiddleware(sessions *Sessions) *Middleware {
 // with the old cookie would find no session, and if its clearing
 // Set-Cookie reached the browser after the login's response, it would
 // delete the new cookie and log the fan out right after logging in. A dead
-// cookie left in the browser costs one cache read per request (the "no
-// session" marker), or one HMAC if unsigned, until it expires.
+// cookie left in the browser costs, per request until it expires, one HMAC
+// if unsigned or past its own expiry, one cache read (the "no session"
+// marker), or, with the cache down, one capped Postgres read.
 //
-// It runs after GlobalLimit, so cookies can't reach the database faster
-// than the server's own limit, and before ClientLimit, which needs the
-// user. It runs before the request timeout: the lookup has its own 2 s
+// It runs after the concurrency cap, which bounds the lookups in progress,
+// and before ClientLimit, which needs the user, and the global rate
+// (decided 2026-11-26: so a client's refused requests can't empty the
+// global bucket). So session reads are bounded by the concurrency cap, the
+// per-user read cap and the pool, not by RATE_LIMIT_GLOBAL. It runs before the request timeout: the lookup has its own 2 s
 // deadline (lookupTimeout).
 func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,16 +99,19 @@ func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 			return
 		}
 
-		// Lookup refuses a token this server didn't sign (ErrNoSession)
-		// before any Redis or Postgres read: one place decides that.
+		// Lookup refuses a token this server didn't sign, or one past its
+		// own expiry (ErrNoSession), before any Redis or Postgres read: one
+		// place decides that.
 		session, err := m.sessions.Lookup(r.Context(), token)
 		var overCap *tooManyReadsError
 		switch {
 		case errors.Is(err, ErrNoSession):
 			next.ServeHTTP(w, r)
 		case errors.As(err, &overCap):
-			m.overReadCap.warn(r.Context(), "session reads over the per-token cap; refused with 429", "rule", sessionReadsRule)
-			httpx.WriteRateLimited(w, r, overCap.retryAfter)
+			m.overReadCap.warn(r.Context(), "session reads over the per-user cap; the request goes on as anonymous",
+				"rule", sessionReadsRule, "user_id", overCap.userID)
+			ctx := context.WithValue(r.Context(), overReadCapKey, overCap.retryAfter)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		case err != nil:
 			if r.Context().Err() == nil { // not just the client going away
 				m.lookupFailures.warn(r.Context(), "session lookup failed; the request goes on as anonymous", "error", err)
@@ -109,8 +129,11 @@ func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 // RequireUser guards the routes that need a logged-in fan, after
 // LoadSession: with a user in the context the request goes on; when the
 // session lookup failed, 503 service_unavailable with Retry-After (our
-// outage, not the fan's missing login); otherwise 401 unauthenticated, the
-// same answer for no cookie, an unknown token and an expired session.
+// outage, not the fan's missing login); when the token's user was over the
+// session read cap, 429 rate_limited with its Retry-After (not 401: the
+// frontend mustn't log the fan out over a limit); otherwise 401
+// unauthenticated, the same answer for no cookie, an unknown token and an
+// expired session.
 func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := reqctx.UserID(r.Context()); ok {
@@ -121,6 +144,10 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 			w.Header().Set("Retry-After", "5")
 			httpx.WriteErrorStatus(w, r, http.StatusServiceUnavailable, "service_unavailable",
 				"We can't check your login right now. Please try again in a moment.")
+			return
+		}
+		if retryAfter, over := r.Context().Value(overReadCapKey).(time.Duration); over {
+			httpx.WriteRateLimited(w, r, retryAfter)
 			return
 		}
 		httpx.WriteError(w, r, errUnauthenticated)

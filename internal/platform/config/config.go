@@ -106,13 +106,20 @@ type AuthConfig struct {
 	// It must be at least SessionIdle. (SESSION_ABSOLUTE_TIMEOUT)
 	SessionAbsolute time.Duration
 	// PasswordHashConcurrency caps the password hashes running at once:
-	// each holds 19 MiB. (PASSWORD_HASH_CONCURRENCY, default: the CPUs)
+	// each holds 19 MiB. At most maxHashesPerCPU per CPU.
+	// (PASSWORD_HASH_CONCURRENCY, default: the CPUs)
 	PasswordHashConcurrency int
 	// LockoutFailures wrong passwords for one email from one IP lock that
 	// pair out for LockoutDuration, counted from the first failure.
 	// (LOGIN_LOCKOUT_FAILURES, LOGIN_LOCKOUT_DURATION)
 	LockoutFailures int
 	LockoutDuration time.Duration
+	// ChallengeFailures failed logins for one email, from any IPs, within
+	// ChallengeWindow make its logins need a challenge (a CAPTCHA), counted
+	// from the first; a successful login resets it (decided 2026-11-27).
+	// (LOGIN_CHALLENGE_FAILURES, LOGIN_CHALLENGE_WINDOW)
+	ChallengeFailures int
+	ChallengeWindow   time.Duration
 	// SessionTokenSecret signs session tokens, so a made-up cookie is
 	// refused before any lookup (decided 2026-11-26). Required in
 	// production; elsewhere it may be empty, and main makes a random one
@@ -122,10 +129,79 @@ type AuthConfig struct {
 	SessionTokenSecret []byte
 }
 
+// maxHashesPerCPU bounds PASSWORD_HASH_CONCURRENCY at this many hashes per
+// CPU (decided 2026-11-26, after review). Hashing is CPU-bound, so more
+// hashes than CPUs only queue inside the process while each holds its
+// 19 MiB; a few per CPU leaves room for waiting on I/O around them. Without
+// a bound, a typo like 1000 would let a burst of logins take about 19 GB.
+const maxHashesPerCPU = 4
+
 // minKeySecretBytes is the shortest secret accepted (RATE_LIMIT_KEY_SECRET,
 // SESSION_TOKEN_SECRET): 256 bits, as long as the HMAC-SHA256 key it
 // becomes.
 const minKeySecretBytes = 32
+
+// WorkerConfig holds the settings the worker (cmd/worker) needs, and only
+// those (decided 2026-11-26, after review): it never reads the API's
+// secrets (SESSION_TOKEN_SECRET, RATE_LIMIT_KEY_SECRET), so they live in
+// fewer places, and a worker can't fail to start over a setting it never
+// uses. Its fields mean what Config's do.
+type WorkerConfig struct {
+	Env         string
+	DatabaseURL string
+	LogLevel    slog.Level
+	RedisURL    string
+}
+
+// LoadWorker reads the worker's configuration from environment variables:
+// ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, checked as Load checks them.
+// Every problem is reported together.
+func LoadWorker() (WorkerConfig, error) {
+	var errs []error
+	cfg := loadShared(&errs)
+	if len(errs) > 0 {
+		return WorkerConfig{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
+	}
+	return cfg, nil
+}
+
+// loadShared reads the settings both the API and the worker use.
+func loadShared(errs *[]error) WorkerConfig {
+	cfg := WorkerConfig{
+		Env:         getEnv("ENV", "development"),
+		DatabaseURL: os.Getenv("DATABASE_URL"),
+		RedisURL:    os.Getenv("REDIS_URL"),
+	}
+
+	// ENV: optional, but must be a known value.
+	switch cfg.Env {
+	case "development", "production", "test":
+	default:
+		*errs = append(*errs, fmt.Errorf("ENV must be development, production or test, got %q", cfg.Env))
+	}
+
+	if cfg.DatabaseURL == "" {
+		*errs = append(*errs, errors.New("DATABASE_URL is required"))
+	} else if _, err := pgx.ParseConfig(cfg.DatabaseURL); err != nil {
+		*errs = append(*errs, fmt.Errorf("DATABASE_URL is invalid: %w", err))
+	}
+
+	// REDIS_URL: optional, but if set it must parse. The error says only that
+	// it is invalid: the URL can hold a password, so it is never echoed.
+	if cfg.RedisURL != "" {
+		if _, err := redis.ParseURL(cfg.RedisURL); err != nil {
+			*errs = append(*errs, errors.New("REDIS_URL is invalid: use the form redis://[:password@]host:port/db"))
+		}
+	}
+
+	// LOG_LEVEL: optional. Defaults to debug in development, info elsewhere.
+	level, err := parseLogLevel(os.Getenv("LOG_LEVEL"), cfg.Env)
+	if err != nil {
+		*errs = append(*errs, err)
+	}
+	cfg.LogLevel = level
+	return cfg
+}
 
 // Addr returns the address for the HTTP server to listen on, e.g. ":8081".
 func (c Config) Addr() string {
@@ -138,17 +214,12 @@ func (c Config) Addr() string {
 func Load() (Config, error) {
 	var errs []error
 
+	shared := loadShared(&errs)
 	cfg := Config{
-		Env:         getEnv("ENV", "development"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
-		RedisURL:    os.Getenv("REDIS_URL"),
-	}
-
-	// ENV: optional, but must be a known value.
-	switch cfg.Env {
-	case "development", "production", "test":
-	default:
-		errs = append(errs, fmt.Errorf("ENV must be development, production or test, got %q", cfg.Env))
+		Env:         shared.Env,
+		DatabaseURL: shared.DatabaseURL,
+		RedisURL:    shared.RedisURL,
+		LogLevel:    shared.LogLevel,
 	}
 
 	// PORT: optional, must be a valid port number. Defaults to 8081, not the
@@ -159,27 +230,6 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("PORT must be a number between 1 and 65535, got %q", rawPort))
 	}
 	cfg.Port = port
-
-	if cfg.DatabaseURL == "" {
-		errs = append(errs, errors.New("DATABASE_URL is required"))
-	} else if _, err := pgx.ParseConfig(cfg.DatabaseURL); err != nil {
-		errs = append(errs, fmt.Errorf("DATABASE_URL is invalid: %w", err))
-	}
-
-	// REDIS_URL: optional, but if set it must parse. The error says only that
-	// it is invalid: the URL can hold a password, so it is never echoed.
-	if cfg.RedisURL != "" {
-		if _, err := redis.ParseURL(cfg.RedisURL); err != nil {
-			errs = append(errs, errors.New("REDIS_URL is invalid: use the form redis://[:password@]host:port/db"))
-		}
-	}
-
-	// LOG_LEVEL: optional. Defaults to debug in development, info elsewhere.
-	level, err := parseLogLevel(os.Getenv("LOG_LEVEL"), cfg.Env)
-	if err != nil {
-		errs = append(errs, err)
-	}
-	cfg.LogLevel = level
 
 	// TRUSTED_PROXIES: optional, comma-separated IPs or CIDR ranges.
 	proxies, err := parseProxies(os.Getenv("TRUSTED_PROXIES"))
@@ -225,12 +275,24 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("SESSION_ABSOLUTE_TIMEOUT (%s) must be at least SESSION_IDLE_TIMEOUT (%s)", cfg.Auth.SessionAbsolute, cfg.Auth.SessionIdle))
 	}
 	cfg.Auth.PasswordHashConcurrency = getPositiveInt(&errs, "PASSWORD_HASH_CONCURRENCY", runtime.NumCPU())
+	if maxHashes := maxHashesPerCPU * runtime.NumCPU(); cfg.Auth.PasswordHashConcurrency > maxHashes {
+		errs = append(errs, fmt.Errorf("PASSWORD_HASH_CONCURRENCY must be at most %d (%d per CPU; each hash holds 19 MiB), got %d",
+			maxHashes, maxHashesPerCPU, cfg.Auth.PasswordHashConcurrency))
+	}
 	cfg.Auth.LockoutFailures = getPositiveInt(&errs, "LOGIN_LOCKOUT_FAILURES", 5)
 	cfg.Auth.LockoutDuration = getDuration(&errs, "LOGIN_LOCKOUT_DURATION", "15m")
 	if cfg.Auth.LockoutDuration > 0 && cfg.Auth.LockoutDuration < time.Second {
 		// Redis counts the window in whole milliseconds, and PEXPIRE 0 would
 		// delete the key: the lockout would silently be off.
 		errs = append(errs, fmt.Errorf("LOGIN_LOCKOUT_DURATION must be at least 1s, got %s", cfg.Auth.LockoutDuration))
+	}
+	// 100 failures per email per 24h: NIST SP 800-63B allows up to 100.
+	cfg.Auth.ChallengeFailures = getPositiveInt(&errs, "LOGIN_CHALLENGE_FAILURES", 100)
+	cfg.Auth.ChallengeWindow = getDuration(&errs, "LOGIN_CHALLENGE_WINDOW", "24h")
+	if cfg.Auth.ChallengeWindow > 0 && cfg.Auth.ChallengeWindow < time.Second {
+		// The same reason as LOGIN_LOCKOUT_DURATION: Redis counts whole
+		// milliseconds.
+		errs = append(errs, fmt.Errorf("LOGIN_CHALLENGE_WINDOW must be at least 1s, got %s", cfg.Auth.ChallengeWindow))
 	}
 	cfg.Auth.SessionTokenSecret = getSecret(&errs, "SESSION_TOKEN_SECRET",
 		cfg.Env == "production", "in production (ENV=production)")

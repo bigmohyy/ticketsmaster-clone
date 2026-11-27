@@ -284,11 +284,13 @@ FROM
   sessions
 WHERE
   token_hash = $1
-  AND expires_at > $2
+  AND user_id = $2
+  AND expires_at > $3
 `
 
 type GetSessionParams struct {
 	TokenHash []byte
+	UserID    int64
 	Now       time.Time
 }
 
@@ -298,10 +300,14 @@ type GetSessionRow struct {
 	AbsoluteExpiresAt time.Time
 }
 
-// GetSession finds a session that is still valid at now. An expired one is
-// "not found", exactly like an unknown token.
+// GetSession finds a session that is still valid at now and belongs to
+// user_id, the user the session token names (signed: docs/api-design.md 3.4
+// D1). An expired one, or one whose user differs from the token's, is "not
+// found", exactly like an unknown token: the token and the row disagreeing
+// can only be a bug or a leaked secret, and nothing wrong may reach the
+// cache. The primary key on token_hash still finds the row.
 func (q *Queries) GetSession(ctx context.Context, arg GetSessionParams) (GetSessionRow, error) {
-	row := q.db.QueryRow(ctx, getSession, arg.TokenHash, arg.Now)
+	row := q.db.QueryRow(ctx, getSession, arg.TokenHash, arg.UserID, arg.Now)
 	var i GetSessionRow
 	err := row.Scan(&i.UserID, &i.ExpiresAt, &i.AbsoluteExpiresAt)
 	return i, err

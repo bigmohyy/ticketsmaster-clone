@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
@@ -103,6 +104,14 @@ func run() error {
 	memoryLockout := ratelimit.NewMemoryLockout(cfg.RateLimit.MaxKeys)
 	go memoryLockout.RunCleanup(ctx, time.Minute)
 	var lockout ratelimit.Lockout = memoryLockout
+	// The per-email challenge ceiling has a memory table of its own (decided
+	// 2026-11-27, after review): its 24-hour counts would otherwise push the
+	// 15-minute lockouts out of a full table (see auth.NewService).
+	memoryCeiling := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
+	go memoryCeiling.RunCleanup(ctx, time.Minute)
+	var ceiling ratelimit.Lockout = memoryCeiling
+	// limitsClient stays nil without the limits Redis.
+	var limitsClient *redis.Client
 
 	// With RATE_LIMIT_REDIS_URL, buckets live in the limits Redis, shared by
 	// every API instance and kept across restarts; Fallback answers from
@@ -111,7 +120,7 @@ func run() error {
 		// A few connections are kept open and ready: every request checks a
 		// limit, so a burst right after startup shouldn't have to open them
 		// all at once (measured: that can take longer than a call may wait).
-		limitsClient, err := redisx.NewClient(cfg.RateLimit.RedisURL, limitsIdleConns)
+		limitsClient, err = redisx.NewClient(cfg.RateLimit.RedisURL, limitsIdleConns)
 		if err != nil {
 			return err
 		}
@@ -133,10 +142,16 @@ func run() error {
 
 		redisLockout := ratelimit.NewRedisLockout(limitsClient)
 		lockoutFallback := ratelimit.NewLockoutFallback(redisLockout, memoryLockout)
+		// Two fallbacks, two breakers: when the limits Redis goes down, a
+		// login can wait for one store timeout in each (2 × 200ms) before
+		// both answer from memory for their cool-down. Accepted (decided
+		// 2026-11-27, after review; docs/api-design.md "Rate limits").
+		ceilingFallback := ratelimit.NewLockoutFallback(redisLockout, memoryCeiling)
 		if err := redisLockout.Prepare(ctx); err != nil {
 			lockoutFallback.MarkUnavailable(ctx, err)
+			ceilingFallback.MarkUnavailable(ctx, err)
 		}
-		lockout = lockoutFallback
+		lockout, ceiling = lockoutFallback, ceilingFallback
 	}
 
 	// The HMAC key for emails in lockout keys. config requires it with the
@@ -159,7 +174,8 @@ func run() error {
 	}
 
 	// The seat map is read through Redis when it is configured, and straight
-	// from Postgres when it isn't. (The event page is not cached.)
+	// from Postgres when it isn't. (The event page is kept in memory for a
+	// second instead: see catalog.EventMicroCache.)
 	catalogRepo := catalog.NewRepository(pool)
 	var seatMap catalog.Store = catalogRepo
 
@@ -185,6 +201,12 @@ func run() error {
 			logger.Warn("redis unreachable at startup; serving from the database until it is back", "error", err)
 		}
 
+		if limitsClient != nil {
+			if err := checkRedisServersDiffer(ctx, redisCache, limitsClient); err != nil {
+				return err
+			}
+		}
+
 		seatMap = catalog.NewCachedStore(catalogRepo, redisCache)
 		cachePinger = redisCache
 		sessionCache = redisCache
@@ -194,8 +216,9 @@ func run() error {
 	// hashing capped at PASSWORD_HASH_CONCURRENCY, and the login lockout.
 	authRepo := auth.NewRepository(pool)
 	sessions, err := auth.NewSessions(authRepo, sessionCache,
-		// Each token's Postgres reads are capped at the per-user limit, in
-		// the per-client limiter (decided 2026-11-26; see SessionReadLimit).
+		// Each user's Postgres session reads are capped at the per-user
+		// limit, in the per-client limiter, in buckets of their own (decided
+		// 2026-11-26; see SessionReadLimit).
 		auth.SessionReadLimit{Limiter: limiter, Rule: cfg.RateLimit.User},
 		auth.SessionLifetime{Idle: cfg.Auth.SessionIdle, Absolute: cfg.Auth.SessionAbsolute}, sessionTokenSecret, time.Now)
 	if err != nil {
@@ -203,8 +226,15 @@ func run() error {
 	}
 	// Makes one hash right away (the dummy for logins with unknown emails).
 	hasher := auth.NewPasswordHasher(cfg.Auth.PasswordHashConcurrency)
-	authService, err := auth.NewService(authRepo, sessions, hasher, lockout,
-		auth.LockoutPolicy{Failures: cfg.Auth.LockoutFailures, Duration: cfg.Auth.LockoutDuration}, lockoutKeySecret)
+	challenges, err := loginChallenges(cfg.Env)
+	if err != nil {
+		return err
+	}
+	authService, err := auth.NewService(authRepo, sessions, hasher, lockout, ceiling,
+		auth.LockoutPolicy{
+			Failures: cfg.Auth.LockoutFailures, Duration: cfg.Auth.LockoutDuration,
+			ChallengeFailures: cfg.Auth.ChallengeFailures, ChallengeWindow: cfg.Auth.ChallengeWindow,
+		}, lockoutKeySecret, challenges)
 	if err != nil {
 		return err
 	}
@@ -226,7 +256,10 @@ func run() error {
 			// Each feature is built from the inside out:
 			// repository (database) → service (rules) → handler (HTTP).
 			Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
-				Events:   catalogRepo,
+				// The event page's data, kept in this server's memory for a
+				// second (decided 2026-11-26): its five queries run about
+				// once a second per event, however many fans load the page.
+				Events:   catalog.NewEventMicroCache(catalogRepo, catalog.EventMicroCacheTTL, time.Now),
 				Layouts:  seatMap,
 				Sections: seatMap,
 				Sales:    seatMap,
@@ -313,5 +346,45 @@ func run() error {
 	logger.Info("server stopped")
 
 	// Returning runs the deferred cleanup: the database pool closes here.
+	return nil
+}
+
+// loginChallenges returns the verifier for the challenge an email over the
+// login ceiling must pass. Outside production, the dev verifier (it accepts
+// auth.DevChallengeToken). In production it is an error (decided
+// 2026-11-27, after review): there is no provider yet (Cloudflare
+// Turnstile, decided the same day), and without one a challenge can never
+// pass, so anyone could lock a fan out for a day by failing 100 logins for
+// their email. Refusing to start makes "the provider comes before the
+// first deploy" a rule the code enforces, not a note.
+func loginChallenges(env string) (auth.ChallengeVerifier, error) {
+	if env != "production" {
+		return auth.DevChallenges{}, nil
+	}
+	return nil, errors.New("no login challenge provider for production (Cloudflare Turnstile, not built yet): " +
+		"without one, any fan's logins could be refused for a day; the API doesn't start")
+}
+
+// checkRedisServersDiffer refuses to start when the cache Redis and the
+// rate limit Redis turn out to be one server (the same run_id, see
+// redisx.RunID): the cache evicts keys when full, which would silently reset
+// limits and lockouts. config already refuses equal addresses; this catches
+// two addresses for one server (localhost and 127.0.0.1, an alias), decided
+// 2026-11-26, after review. If either server doesn't answer now, it can't
+// tell: it logs that and lets the API start (both Redis are optional), and
+// the check runs again at the next start.
+func checkRedisServersDiffer(ctx context.Context, cacheRedis *cache.Redis, limits *redis.Client) error {
+	checkCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	cacheID, cacheErr := cacheRedis.RunID(checkCtx)
+	limitsID, limitsErr := redisx.RunID(checkCtx, limits)
+	switch {
+	case cacheErr != nil || limitsErr != nil:
+		slog.WarnContext(ctx, "couldn't check that the cache Redis and the rate limit Redis are different servers",
+			"cache_error", cacheErr, "limits_error", limitsErr)
+	case cacheID == limitsID:
+		return errors.New("REDIS_URL and RATE_LIMIT_REDIS_URL lead to the same Redis server (the same run_id): " +
+			"the cache evicts keys, which would reset limits; use redis-limits")
+	}
 	return nil
 }

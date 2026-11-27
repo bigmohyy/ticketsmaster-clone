@@ -1,5 +1,5 @@
 $kind: http-request
-description: "An email without an account, from this IP: it locks exactly like a real account would (so the lockout reveals nothing). Runs itself 5 times: 401 four times, then 429 login_locked with Retry-After on the 5th."
+description: "Wrong passwords from this IP for a real account of its own, signed up on its first try, so the fan the later requests use is never locked. Runs itself 5 times: 401 four times, then 429 login_locked with Retry-After on the 5th. Only emails with an account are counted (decided 2026-11-27): a made-up email never locks. It runs first in the folder: a signup ends the browser's old session, and Postman's cookie jar would send the fan's."
 url: "{{base_url}}/api/v1/auth/login"
 method: POST
 headers:
@@ -8,13 +8,27 @@ headers:
 body:
   type: json
   content: |-
-    {"email": "nobody-{{lock_run}}@example.com", "password": "guess number {{lock_try}}"}
+    {"email": "lock-{{lock_run}}@example.com", "password": "guess number {{lock_try}}"}
 scripts:
   - type: beforeRequest
     code: |-
       if (!pm.collectionVariables.get('lock_try')) {
+          const run = String(Date.now());
           pm.collectionVariables.set('lock_try', 1);
-          pm.collectionVariables.set('lock_run', String(Date.now()));
+          pm.collectionVariables.set('lock_run', run);
+          pm.sendRequest({
+              url: pm.variables.replaceIn('{{base_url}}/api/v1/auth/signup'),
+              method: 'POST',
+              header: {'Content-Type': 'application/json', 'Origin': pm.variables.replaceIn('{{origin}}')},
+              body: {mode: 'raw', raw: JSON.stringify({
+                  email: 'lock-' + run + '@example.com', password: 'a long passphrase only for this check',
+                  first_name: 'Postman', last_name: 'Fan'})}
+          }, (err, res) => {
+              pm.test('the lockout check account is signed up (201)', () => {
+                  pm.expect(err).to.eql(null);
+                  pm.expect(res.code).to.eql(201);
+              });
+          });
       }
     language: text/javascript
   - type: afterResponse
@@ -36,4 +50,4 @@ scripts:
           pm.collectionVariables.unset('lock_try');
       }
     language: text/javascript
-order: 9000
+order: 500

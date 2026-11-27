@@ -140,6 +140,105 @@ func TestMemoryLockoutStaysBounded(t *testing.T) {
 	}
 }
 
+// A refund that brings a count to zero deletes the key (decided
+// 2026-11-27, after review): an empty count must not occupy the table for
+// its whole window.
+// Peek reports the current window without counting, and never stores a
+// key: not for an unknown key, and not for one whose window ended.
+func TestMemoryLockoutPeek(t *testing.T) {
+	l, clock := newTestMemoryLockout()
+	if a, err := l.Peek(ctx, loginRule, "k"); err != nil || a != (Attempt{}) || l.Len() != 0 {
+		t.Fatalf("Peek of an unknown key = %+v, %v with %d windows; want a zero Attempt and no window", a, err, l.Len())
+	}
+	for range 5 {
+		_, _ = l.Attempt(ctx, loginRule, "k")
+	}
+	for range 3 { // peeking twice counts nothing
+		if a, _ := l.Peek(ctx, loginRule, "k"); a.Count != 5 || a.ResetIn != 15*time.Minute || !a.Exhausted(loginRule) {
+			t.Fatalf("Peek after 5 attempts = %+v, want count 5, 15m left, exhausted", a)
+		}
+	}
+	clock.advance(15 * time.Minute)
+	if a, _ := l.Peek(ctx, loginRule, "k"); a != (Attempt{}) {
+		t.Errorf("Peek after the window ended = %+v, want a zero Attempt", a)
+	}
+	if a, _ := l.Attempt(ctx, loginRule, "k"); a.Count != 1 {
+		t.Errorf("the attempt after the peeks: count %d, want 1 (peeks count nothing)", a.Count)
+	}
+}
+
+func TestMemoryLockoutRefundToZeroDeletesTheKey(t *testing.T) {
+	l, _ := newTestMemoryLockout()
+	_, _ = l.Attempt(ctx, loginRule, "k")
+	_, _ = l.Attempt(ctx, loginRule, "k")
+	_ = l.Refund(ctx, loginRule, "k")
+	if l.Len() != 1 {
+		t.Fatalf("%d windows after refunding 1 of 2 attempts, want 1", l.Len())
+	}
+	_ = l.Refund(ctx, loginRule, "k")
+	if l.Len() != 0 {
+		t.Errorf("%d windows after refunding the last attempt, want 0", l.Len())
+	}
+}
+
+// A full ceiling table drops an ended window first, even one that was at
+// the ceiling (decided 2026-11-27, after review): only live counts protect
+// an account.
+func TestMemoryCeilingEvictsEndedWindowsFirst(t *testing.T) {
+	rule := LockoutRule{Name: "ceiling", Failures: 3, Window: time.Hour}
+	l, clock := newTestMemoryLockout()
+	l.keepCounts, l.maxKeys = true, 2
+	for _, k := range []string{"a", "b"} {
+		for range 3 {
+			_, _ = l.Attempt(ctx, rule, k)
+		}
+	}
+	clock.advance(time.Hour) // both ended, at the ceiling, not cleaned up yet
+	if a, _ := l.Attempt(ctx, rule, "new"); a.Count != 1 {
+		t.Fatalf("new key: %+v", a)
+	}
+	if a, _ := l.Attempt(ctx, rule, "new"); a.Count != 2 {
+		t.Errorf("second attempt for the new key: count %d, want 2 (it was stored over an ended window)", a.Count)
+	}
+	if l.Len() != 2 {
+		t.Errorf("%d windows, want 2", l.Len())
+	}
+}
+
+// A full ceiling table drops the window with the fewest attempts, and
+// never one at or over its rule's Failures (decided 2026-11-27, after
+// review): a flood of other keys can't wipe the count of an account under
+// attack. When every window is at the ceiling, a new key isn't stored.
+func TestMemoryCeilingKeepsCountsAtTheCeiling(t *testing.T) {
+	rule := LockoutRule{Name: "ceiling", Failures: 3, Window: 24 * time.Hour}
+	l := NewMemoryCeiling(10)
+	for range 3 {
+		_, _ = l.Attempt(ctx, rule, "victim") // opened first: it ends soonest
+	}
+	for i := range 200 {
+		_, _ = l.Attempt(ctx, rule, "flood"+strconv.Itoa(i))
+	}
+	if n := l.Len(); n > 10 {
+		t.Fatalf("%d windows stored, want at most 10", n)
+	}
+	if a, _ := l.Attempt(ctx, rule, "victim"); !a.Locked(rule) {
+		t.Errorf("the victim's next attempt: count %d, want 4 (its count survived the flood)", a.Count)
+	}
+
+	full := NewMemoryCeiling(2)
+	for _, k := range []string{"a", "b"} {
+		for range 3 {
+			_, _ = full.Attempt(ctx, rule, k)
+		}
+	}
+	if a, _ := full.Attempt(ctx, rule, "c"); a.Count != 1 || full.Len() != 2 {
+		t.Errorf("a new key in a table full of ceilings: count %d, %d windows; want 1, not stored (2)", a.Count, full.Len())
+	}
+	if a, _ := full.Attempt(ctx, rule, "a"); !a.Locked(rule) {
+		t.Errorf("a: count %d, want 4 (kept)", a.Count)
+	}
+}
+
 // Concurrent attempts for one key each get their own count: exactly one
 // sees each of 1..100. Run with -race.
 func TestMemoryLockoutUnderConcurrency(t *testing.T) {
@@ -228,13 +327,46 @@ func TestRedisLockoutRefund(t *testing.T) {
 		t.Error("a refund created the key")
 	}
 	_, _ = l.Attempt(ctx, rule, "k")
+	_, _ = l.Attempt(ctx, rule, "k")
 	_ = l.Refund(ctx, rule, "k")
-	_ = l.Refund(ctx, rule, "k")
-	if got, _ := r.client.Get(ctx, key).Int(); got != 0 {
-		t.Errorf("count %d after refunding more than counted, want 0", got)
+	if got, _ := r.client.Get(ctx, key).Int(); got != 1 {
+		t.Errorf("count %d after 2 attempts and a refund, want 1", got)
 	}
 	if ttl, _ := r.client.PTTL(ctx, key).Result(); ttl <= 0 {
 		t.Errorf("TTL %s after a refund, want the window's expiry kept", ttl)
+	}
+	// The refund to zero deletes the key (decided 2026-11-27): no empty
+	// count waiting out its window. More refunds create nothing.
+	_ = l.Refund(ctx, rule, "k")
+	_ = l.Refund(ctx, rule, "k")
+	if n, _ := r.client.Exists(ctx, key).Result(); n != 0 {
+		t.Error("the key is still there after refunding its last attempt")
+	}
+}
+
+// Peek on Redis: reads the count and the time left, and never creates a
+// key.
+func TestRedisLockoutPeek(t *testing.T) {
+	l, r := newTestRedisLockout(t)
+	rule := uniqueLockoutRule(t, r, 5, time.Minute)
+	key := lockoutKey(rule, "k")
+
+	if a, err := l.Peek(ctx, rule, "k"); err != nil || a != (Attempt{}) {
+		t.Fatalf("Peek of an unknown key = %+v, %v; want a zero Attempt", a, err)
+	}
+	if n, _ := r.client.Exists(ctx, key).Result(); n != 0 {
+		t.Fatal("Peek created the key")
+	}
+	for range 5 {
+		_, _ = l.Attempt(ctx, rule, "k")
+	}
+	for range 3 {
+		if a, err := l.Peek(ctx, rule, "k"); err != nil || a.Count != 5 || a.ResetIn <= 0 || a.ResetIn > time.Minute || !a.Exhausted(rule) {
+			t.Fatalf("Peek after 5 attempts = %+v, %v; want count 5 within the minute, exhausted", a, err)
+		}
+	}
+	if got, _ := r.client.Get(ctx, key).Int(); got != 5 {
+		t.Errorf("count %d after 5 attempts and 3 peeks, want 5", got)
 	}
 }
 
@@ -319,6 +451,13 @@ func (b *brokenLockout) Attempt(ctx context.Context, rule LockoutRule, key strin
 	return b.inner.Attempt(ctx, rule, key)
 }
 
+func (b *brokenLockout) Peek(ctx context.Context, rule LockoutRule, key string) (Attempt, error) {
+	if err := b.fail(); err != nil {
+		return Attempt{}, err
+	}
+	return b.inner.Peek(ctx, rule, key)
+}
+
 func (b *brokenLockout) Refund(ctx context.Context, rule LockoutRule, key string) error {
 	if err := b.fail(); err != nil {
 		return err
@@ -359,6 +498,21 @@ func TestLockoutFallbackKeepsCountingWhenRedisFails(t *testing.T) {
 	}
 	if primary.calls != 1 {
 		t.Errorf("Redis called %d times during the cool-down, want 1", primary.calls)
+	}
+}
+
+// Peek follows the fallback too: during an outage it reads memory, and an
+// error from Redis is never returned.
+func TestLockoutFallbackPeek(t *testing.T) {
+	f, primary, backup := newTestLockoutFallback()
+	primary.setErr(errors.New("redis: connection refused"))
+	_, _ = f.Attempt(ctx, loginRule, "k") // counted in memory
+	a, err := f.Peek(ctx, loginRule, "k")
+	if err != nil || a.Count != 1 {
+		t.Errorf("Peek during the outage = %+v, %v; want memory's count 1", a, err)
+	}
+	if backup.Len() != 1 {
+		t.Errorf("%d windows in memory, want 1 (the peek stores none)", backup.Len())
 	}
 }
 

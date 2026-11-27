@@ -64,18 +64,30 @@ ORDER BY
 
 -- name: ListEventReleaseStock :many
 -- ListEventReleaseStock returns each of the event's releases with its price
--- in cents and how many of its tickets are still 'available'. The LEFT JOIN
--- keeps releases with no tickets at all (they count 0).
+-- in cents and how many of its tickets are still 'available'. The LEFT JOINs
+-- keep releases with no tickets at all (they count 0).
+--
+-- A ticket counts only if its seat is in the event's layout, the condition
+-- the "buyable now" rule uses (ListSectionAvailability, ListBuyableTickets:
+-- sec.layout_id = e.layout_id), so the counts and what can be bought can't
+-- disagree (found in review, 2026-11-26). The database can't enforce that a
+-- ticket's seat is in its event's layout (CLAUDE.md), so the rule is
+-- written in each query, like the rest of "buyable now" (decided
+-- 2026-11-21), and a database test checks this one.
 SELECT
   r.release_id,
   (r.price * 100)::bigint AS price_cents,
   count(t.ticket_id) FILTER (
     WHERE
       t.ticket_status = 'available'
+      AND sec.layout_id = e.layout_id
   ) AS available_tickets
 FROM
   releases r
+  JOIN events e ON e.event_id = r.event_id
   LEFT JOIN tickets t ON t.release_id = r.release_id
+  LEFT JOIN seats st ON st.seat_id = t.seat_id
+  LEFT JOIN sections sec ON sec.section_id = st.section_id
 WHERE
   r.event_id = $1
 GROUP BY

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,15 +29,15 @@ type countingStore struct {
 	gets int
 }
 
-func (c *countingStore) get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error) {
+func (c *countingStore) get(ctx context.Context, tokenHash []byte, userID int64, now time.Time) (Session, error) {
 	c.gets++
-	return c.sessionStore.get(ctx, tokenHash, now)
+	return c.sessionStore.get(ctx, tokenHash, userID, now)
 }
 
 // downStore fails every lookup, like Postgres and Redis both unreachable.
 type downStore struct{ sessionStore }
 
-func (downStore) get(context.Context, []byte, time.Time) (Session, error) {
+func (downStore) get(context.Context, []byte, int64, time.Time) (Session, error) {
 	return Session{}, errors.New("connection refused")
 }
 
@@ -47,6 +48,7 @@ type seen struct {
 	loggedIn     bool
 	tokenHash    []byte
 	lookupFailed bool
+	overReadCap  bool
 }
 
 // middlewareTest is a service test with the middleware on its sessions.
@@ -83,6 +85,7 @@ func (mt middlewareTest) load(req *http.Request) (*httptest.ResponseRecorder, se
 		s.userID, s.loggedIn = reqctx.UserID(r.Context())
 		s.tokenHash, _ = sessionTokenHash(r.Context())
 		s.lookupFailed, _ = r.Context().Value(lookupFailedKey).(bool)
+		_, s.overReadCap = r.Context().Value(overReadCapKey).(time.Duration)
 	})
 	rec := httptest.NewRecorder()
 	mt.mw.LoadSession(next).ServeHTTP(rec, req)
@@ -136,15 +139,16 @@ func TestLoadSessionTokenNotIssuedHere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherServers, _ := other.newToken()
+	otherServers := unstoredToken(other, 42)
 	tokens := map[string]string{
-		"too short":                 "x",
-		"not base64url":             strings.Repeat("!", tokenLen),
-		"too long":                  strings.Repeat("a", tokenLen+1),
-		"the right shape, made up":  strings.Repeat("a", tokenLen),
-		"a wrong tag":               flipLastTagBit(t, mt.sessions.tokens),
-		"signed with another key":   otherServers,
-		"the old 43-character form": strings.Repeat("a", 43),
+		"too short":                  "x",
+		"not base64url":              strings.Repeat("!", tokenLen),
+		"too long":                   strings.Repeat("a", tokenLen+1),
+		"the right shape, made up":   strings.Repeat("a", tokenLen),
+		"a wrong tag":                flipLastTagBit(t, mt.sessions.tokens),
+		"signed with another key":    otherServers,
+		"the old 43-character form":  strings.Repeat("a", 43),
+		"a v1 token (64 characters)": v1Token(bytes.Repeat([]byte{7}, tokenRandomBytes)),
 	}
 	for name, token := range tokens {
 		rec, s := mt.load(request(token))
@@ -161,8 +165,7 @@ func TestLoadSessionTokenNotIssuedHere(t *testing.T) {
 // flipLastTagBit returns an issued token with one bit of its tag changed.
 func flipLastTagBit(t *testing.T, tokens tokenSigner) string {
 	t.Helper()
-	token, _ := tokens.newToken()
-	b, err := base64.RawURLEncoding.DecodeString(token)
+	b, err := base64.RawURLEncoding.DecodeString(unstoredToken(tokens, 42))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +197,7 @@ func TestMadeUpCookiesDontAffectNeighbours(t *testing.T) {
 // request goes on as anonymous.
 func TestLoadSessionDeadToken(t *testing.T) {
 	tokens := map[string]func(t *testing.T, mt middlewareTest) string{
-		"issued, never stored": func(_ *testing.T, mt middlewareTest) string { token, _ := mt.sessions.tokens.newToken(); return token },
+		"issued, never stored": func(_ *testing.T, mt middlewareTest) string { return unstoredToken(mt.sessions.tokens, 42) },
 		"logged out": func(t *testing.T, mt middlewareTest) string {
 			fan := mt.signup(t, uniqueEmail("gone"))
 			if err := mt.svc.Logout(ctx, fan.Token); err != nil {
@@ -224,6 +227,25 @@ func TestLoadSessionDeadToken(t *testing.T) {
 				t.Errorf("%d lookups, want 1", n)
 			}
 		})
+	}
+}
+
+// A token past its own absolute expiry is refused by the clock alone: no
+// lookup, anonymous, the cookie left alone.
+func TestLoadSessionTokenPastItsOwnExpiry(t *testing.T) {
+	mt := newMiddlewareTest(t)
+	fan := mt.signup(t, uniqueEmail("ended"))
+	at := fan.Session.AbsoluteExpiresAt
+	mt.sessions.now = func() time.Time { return at }
+	gets := mt.store.gets
+
+	rec, s := mt.load(request(fan.Token))
+	if !s.reached || s.loggedIn || s.lookupFailed {
+		t.Errorf("seen %+v, want an anonymous request, unmarked", s)
+	}
+	assertNoCookie(t, rec)
+	if n := mt.store.gets - gets; n != 0 {
+		t.Errorf("%d lookups, want none", n)
 	}
 }
 
@@ -272,7 +294,7 @@ func TestLoadSessionSlides(t *testing.T) {
 	if _, s := mt.load(request(fan.Token)); !s.loggedIn {
 		t.Fatalf("seen %+v, want logged in", s)
 	}
-	got, err := mt.repo.get(ctx, hashToken(fan.Token), later)
+	got, err := mt.repo.get(ctx, hashToken(fan.Token), fan.User.ID, later)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,6 +330,14 @@ func TestRequireUser(t *testing.T) {
 		t.Errorf("lookup failed: Retry-After %q, want 5", retry)
 	}
 
+	over := send(req.WithContext(context.WithValue(req.Context(), overReadCapKey, 42*time.Second)))
+	if reached || over.Code != http.StatusTooManyRequests || !strings.Contains(over.Body.String(), `"rate_limited"`) {
+		t.Errorf("over the read cap: status %d, reached %v, body %s; want 429 rate_limited", over.Code, reached, over.Body)
+	}
+	if retry := over.Header().Get("Retry-After"); retry != "42" {
+		t.Errorf("over the read cap: Retry-After %q, want 42", retry)
+	}
+
 	anonymous := send(req)
 	if reached || anonymous.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous: status %d, reached %v; want 401", anonymous.Code, reached)
@@ -339,7 +369,7 @@ func TestLoadSessionThenRequireUser(t *testing.T) {
 	if rec := send(""); rec.Code != http.StatusUnauthorized {
 		t.Errorf("no cookie: status %d, want 401", rec.Code)
 	}
-	dead, _ := mt.sessions.tokens.newToken()
+	dead := unstoredToken(mt.sessions.tokens, 42)
 	rec := send(dead)
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("a dead cookie: status %d, want 401", rec.Code)
@@ -359,14 +389,14 @@ func TestLoginWithADeadCookieEndsWithTheNewSession(t *testing.T) {
 	mt := newMiddlewareTest(t)
 	email := uniqueEmail("relogin")
 	mt.signup(t, email)
-	dead, _ := mt.sessions.tokens.newToken()
+	dead := unstoredToken(mt.sessions.tokens, 42)
 
 	rec := mt.login(t, email, dead)
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 {
 		t.Fatalf("Set-Cookie %v, want one", rec.Header().Values("Set-Cookie"))
 	}
-	if cookies[0].MaxAge <= 0 || !mt.sessions.tokens.authentic(cookies[0].Value) {
+	if cookies[0].MaxAge <= 0 || !authentic(mt.sessions.tokens, cookies[0].Value) {
 		t.Errorf("cookie %+v, want the new session", cookies[0])
 	}
 	if _, err := mt.sessions.Lookup(ctx, cookies[0].Value); err != nil {
@@ -414,9 +444,11 @@ func TestInFlightRequestCantUndoARelogin(t *testing.T) {
 	}
 }
 
-// Past the read cap (only reachable while the cache is down), LoadSession
-// answers 429 rate_limited with Retry-After, without reading or going on,
-// and logs it without the token.
+// Past the read cap (only reachable while the cache doesn't answer),
+// LoadSession reads nothing, logs the user_id (never the token), and lets
+// the request go on as anonymous, marked for RequireUser's 429: public
+// routes, login and logout keep working for the fan (decided 2026-11-26,
+// after review).
 func TestLoadSessionOverTheReadCap(t *testing.T) {
 	logs := captureLogs(t)
 	mt := newMiddlewareTest(t)
@@ -434,17 +466,26 @@ func TestLoadSessionOverTheReadCap(t *testing.T) {
 		}
 	}
 	rec, s := mt.load(request(fan.Token))
-	if s.reached || rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"rate_limited"`) {
-		t.Errorf("over the cap: status %d, reached %v, body %s; want 429 rate_limited", rec.Code, s.reached, rec.Body)
-	}
-	if retry := rec.Header().Get("Retry-After"); retry == "" || retry == "0" {
-		t.Errorf("Retry-After %q, want the seconds until the next read", retry)
+	if !s.reached || s.loggedIn || s.lookupFailed || !s.overReadCap {
+		t.Errorf("over the cap: seen %+v, want an anonymous request marked over the read cap", s)
 	}
 	assertNoCookie(t, rec)
 	if n := mt.store.gets - gets; n != 2 {
 		t.Errorf("%d Postgres reads, want 2", n)
 	}
-	if text := logs.String(); !strings.Contains(text, "per-token cap") || strings.Contains(text, fan.Token) {
-		t.Errorf("log %q, want the warning, without the token", text)
+	text := logs.String()
+	if !strings.Contains(text, "per-user cap") || !strings.Contains(text, "user_id="+strconv.FormatInt(fan.User.ID, 10)) || strings.Contains(text, fan.Token) {
+		t.Errorf("log %q, want the warning with the fan's user_id, without the token", text)
+	}
+
+	// On a protected route, RequireUser answers 429 with the cap's
+	// Retry-After, never 401 (which would log the fan out).
+	rec = httptest.NewRecorder()
+	mt.mw.LoadSession(mt.mw.RequireUser(http.NotFoundHandler())).ServeHTTP(rec, request(fan.Token))
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"rate_limited"`) {
+		t.Errorf("protected route: status %d, body %s; want 429 rate_limited", rec.Code, rec.Body)
+	}
+	if retry := rec.Header().Get("Retry-After"); retry == "" || retry == "0" {
+		t.Errorf("Retry-After %q, want the seconds until the next read", retry)
 	}
 }

@@ -102,14 +102,17 @@ func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStor
 // marker) replayed as fast as possible read Postgres on every request:
 // LoadSession runs before the per-IP limit, so only the global limit
 // capped it. With the marker, each dead token costs about one Postgres
-// read per 5 minutes. Only signed tokens get here (Sessions.Lookup refuses
-// the others before any read), so markers can't pile up for made-up
-// strings: only signup and login make tokens, and both are limited. A
-// token can't turn valid later either: its session row exists before the
-// token is ever sent to a browser, and an expired session never comes
-// back. Only a definite "no session" is cached, never a Postgres error or
-// the read cap's refusal (see SessionReadLimit).
-func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time.Time) (Session, error) {
+// read per 5 minutes. Only signed tokens before their own absolute expiry
+// get here (Sessions.Lookup refuses the others before any read), so
+// markers can't pile up for made-up strings: only signup and login make
+// tokens, and both are limited. A token can't turn valid later either: its
+// session row exists before the token is ever sent to a browser, and an
+// expired session never comes back. Only a definite "no session" is
+// cached, never a Postgres error or the read cap's refusal (see
+// SessionReadLimit).
+//
+// userID only passes through, to the read cap below.
+func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID int64, now time.Time) (Session, error) {
 	key := sessionCacheKey(tokenHash)
 	b, found, err := c.cache.Get(ctx, key)
 	readFailed := err != nil
@@ -137,7 +140,7 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, now time
 		}
 	}
 
-	s, err := c.next.get(ctx, tokenHash, now)
+	s, err := c.next.get(ctx, tokenHash, userID, now)
 	// If the read just failed, Redis is most likely down: writing would
 	// only make the request wait for another timeout.
 	if errors.Is(err, ErrNoSession) && !readFailed {

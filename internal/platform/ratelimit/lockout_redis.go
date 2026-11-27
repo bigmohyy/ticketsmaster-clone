@@ -43,16 +43,31 @@ return {attempts, ttl}
 `)
 
 // refundScript takes back one attempt from the key's current window. DECR
-// keeps the key's expiry, so the window's end doesn't move; a key that is
+// keeps the key's expiry, so the window's end doesn't move; the last
+// attempt's refund deletes the key instead, so an empty count doesn't stay
+// for the whole window (decided 2026-11-27, after review). A key that is
 // gone (its window ended) or already at zero is left alone, so a refund
 // never creates a key or goes negative. A late refund can come out of the
 // window after its attempt's (see Lockout.Refund: accepted).
 var refundScript = redis.NewScript(`
 local attempts = tonumber(redis.call("GET", KEYS[1]) or "0")
-if attempts > 0 then
+if attempts > 1 then
   redis.call("DECR", KEYS[1])
+elseif attempts == 1 then
+  redis.call("DEL", KEYS[1])
 end
 return 0
+`)
+
+// peekScript reads a key's count and the time left in its window, in one
+// call, writing nothing. A key that doesn't exist reads as {0, -2}.
+//
+//	KEYS[1] the key
+//
+// It returns {attempts, milliseconds until the window ends}.
+var peekScript = redis.NewScript(`
+local attempts = tonumber(redis.call("GET", KEYS[1]) or "0")
+return {attempts, redis.call("PTTL", KEYS[1])}
 `)
 
 // Attempt counts one attempt, opening the window at the first one.
@@ -68,6 +83,28 @@ func (l *RedisLockout) Attempt(ctx context.Context, rule LockoutRule, key string
 	}
 	if len(reply) != 2 {
 		return Attempt{}, fmt.Errorf("lockout %s: unexpected reply %v", rule.Name, reply)
+	}
+	return Attempt{Count: int(reply[0]), ResetIn: time.Duration(reply[1]) * time.Millisecond}, nil
+}
+
+// Peek reports key's current window, without counting or creating a key.
+func (l *RedisLockout) Peek(ctx context.Context, rule LockoutRule, key string) (Attempt, error) {
+	if err := rule.validate(); err != nil {
+		return Attempt{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	defer cancel()
+	reply, err := peekScript.Run(ctx, l.client, []string{lockoutKey(rule, key)}).Int64Slice()
+	if err != nil {
+		return Attempt{}, fmt.Errorf("lockout peek %s: %w", rule.Name, err)
+	}
+	if len(reply) != 2 {
+		return Attempt{}, fmt.Errorf("lockout peek %s: unexpected reply %v", rule.Name, reply)
+	}
+	if reply[0] <= 0 || reply[1] <= 0 {
+		// No key, or (never in practice) one without an expiry: Attempt
+		// would open a new window for it.
+		return Attempt{}, nil
 	}
 	return Attempt{Count: int(reply[0]), ResetIn: time.Duration(reply[1]) * time.Millisecond}, nil
 }
@@ -98,12 +135,12 @@ func (l *RedisLockout) Reset(ctx context.Context, rule LockoutRule, key string) 
 	return nil
 }
 
-// Prepare loads both scripts into Redis, like Redis.Prepare. An error only
+// Prepare loads the scripts into Redis, like Redis.Prepare. An error only
 // means Redis isn't reachable yet: LockoutFallback covers that.
 func (l *RedisLockout) Prepare(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	for _, s := range []*redis.Script{attemptScript, refundScript} {
+	for _, s := range []*redis.Script{attemptScript, peekScript, refundScript} {
 		if err := s.Load(ctx, l.client).Err(); err != nil {
 			return fmt.Errorf("load lockout script: %w", err)
 		}
@@ -150,6 +187,13 @@ func (f *LockoutFallback) MarkUnavailable(ctx context.Context, err error) {
 // Attempt counts one attempt.
 func (f *LockoutFallback) Attempt(ctx context.Context, rule LockoutRule, key string) (Attempt, error) {
 	return fallbackCall(f, ctx, rule, key, Lockout.Attempt)
+}
+
+// Peek reports key's current window, from the store answering now. During
+// an outage that is memory, which sees only what it counted itself, like
+// Attempt.
+func (f *LockoutFallback) Peek(ctx context.Context, rule LockoutRule, key string) (Attempt, error) {
+	return fallbackCall(f, ctx, rule, key, Lockout.Peek)
 }
 
 // Refund takes back one attempt, in the store answering now, which may not

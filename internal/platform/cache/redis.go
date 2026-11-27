@@ -173,6 +173,15 @@ func (r *Redis) Ping(ctx context.Context) error {
 	return r.client.Ping(ctx).Err()
 }
 
+// RunID returns the run_id of this cache's Redis server (see
+// redisx.RunID), within opTimeout.
+func (r *Redis) RunID(ctx context.Context) (string, error) {
+	ctx, cancel := withTimeout(ctx, opTimeout)
+	defer cancel()
+
+	return redisx.RunID(ctx, r.client)
+}
+
 // Close closes the connections to Redis.
 func (r *Redis) Close() error {
 	return r.client.Close()

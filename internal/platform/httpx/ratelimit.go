@@ -125,22 +125,54 @@ func limitBy(limiter ratelimit.Limiter, pick func(r *http.Request) (rule ratelim
 
 // WriteRateLimited sends the refusal of a per-client or per-action limit:
 // 429, code "rate_limited", and Retry-After. The limits here use it, and so
-// does auth's per-token cap on session reads.
+// does auth's per-user cap on session reads.
 func WriteRateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
 	WriteError(w, r, apperr.TooManyRequests("rate_limited",
 		"Too many requests. Please slow down and try again shortly.", retryAfter))
 }
 
-// GlobalLimit returns middleware that protects the whole server, whoever
-// the requests come from:
+// ConcurrencyLimit returns middleware that caps how many requests this
+// server processes at the same time: at most maxInFlight; extra ones are
+// turned away at once instead of queueing. This catches slow requests
+// piling up (say, a struggling database), which a rate can't see. It runs
+// early, before any lookup (docs/api-design.md "Rate limits"), so it bounds the work
+// in progress, the session lookups included.
 //
-//   - maxInFlight: at most this many requests are processed at the same
-//     time; extra ones are turned away at once instead of queueing. This
-//     catches slow requests piling up (say, a struggling database), which a
-//     rate can't see.
-//   - rule: at most this many requests per period across all clients,
-//     which catches floods from many IPs that each stay under their own
-//     limit.
+// Refused requests get 429 challenge_required (see GlobalLimit). Requests to
+// exempt paths (health checks) are never limited.
+func ConcurrencyLimit(maxInFlight int, exempt ...string) func(http.Handler) http.Handler {
+	slots := make(chan struct{}, maxInFlight) // one token per request in progress
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if slices.Contains(exempt, r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			// Take a slot without waiting; if none is free, the server is
+			// already as busy as it should be.
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }() // give it back when the request ends
+			default:
+				refuseChallenge(w, r, time.Second)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// GlobalLimit returns middleware that caps the requests this server admits
+// per period across all clients (rule): it catches floods from many IPs
+// that each stay under their own limit.
+//
+// It runs after ClientLimit (decided 2026-11-26, after review): a request
+// a client's own limit refuses never takes a global token, so one client
+// flooding the server is refused by its own limit without emptying the
+// global bucket for everyone else. The global limit then counts admitted
+// work only. A flood from many IPs, each under its own limit, still drains
+// it: only edge protection (a CDN or WAF) stops that.
 //
 // Refused requests get 429 with code "challenge_required" and a
 // Retry-After header. No X-RateLimit headers are sent, so the server's
@@ -153,23 +185,11 @@ func WriteRateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Du
 // while bots stay blocked. Until then, challenge_required simply refuses.
 //
 // Requests to exempt paths (health checks) are never limited.
-func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, maxInFlight int, exempt ...string) func(http.Handler) http.Handler {
-	slots := make(chan struct{}, maxInFlight) // one token per request in progress
-
+func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, exempt ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if slices.Contains(exempt, r.URL.Path) {
 				next.ServeHTTP(w, r)
-				return
-			}
-
-			// Take a slot without waiting; if none is free, the server is
-			// already as busy as it should be.
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }() // give it back when the request ends
-			default:
-				refuseChallenge(w, r, time.Second)
 				return
 			}
 
@@ -195,7 +215,8 @@ func logLimiterError(r *http.Request, rule ratelimit.Rule, err error) {
 	slog.ErrorContext(r.Context(), "rate limiter failed", "rule", rule.Name, "error", err)
 }
 
-// refuseChallenge sends the global limit's response.
+// refuseChallenge sends the response of the global limit and the
+// concurrency cap.
 func refuseChallenge(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
 	WriteError(w, r, apperr.TooManyRequests("challenge_required",
 		"The service is very busy right now. Please try again shortly.", retryAfter))

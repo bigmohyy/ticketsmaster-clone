@@ -10,6 +10,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 )
 
 // errEventNotFound is returned both for an event that doesn't exist and for
@@ -22,7 +23,15 @@ var errLayoutNotFound = apperr.NotFound("layout_not_found", "This layout doesn't
 // Repository reads catalog data. It runs sqlc's queries and converts their
 // rows into this package's own types, so nothing above it sees sqlc or pgx.
 type Repository struct {
-	q *db.Queries
+	q    *db.Queries
+	conn Conn
+}
+
+// Conn is what a Repository runs on: the pool, or a transaction. Both run
+// queries and can begin a transaction (inside a transaction, a savepoint).
+type Conn interface {
+	db.DBTX
+	database.Beginner
 }
 
 // The service depends on interfaces, not on *Repository. These lines make
@@ -36,16 +45,34 @@ var (
 	_ CacheRefresher     = (*CachedStore)(nil)
 )
 
-// NewRepository returns a Repository that runs its queries on dbtx: the
+// NewRepository returns a Repository that runs its queries on conn: the
 // connection pool, or a transaction.
-func NewRepository(dbtx db.DBTX) *Repository {
-	return &Repository{q: db.New(dbtx)}
+func NewRepository(conn Conn) *Repository {
+	return &Repository{q: db.New(conn), conn: conn}
 }
 
 // EventData loads everything the event page needs. A missing event returns
 // an apperr NotFound error; drafts are returned like any other event.
+//
+// Its five queries run in one read-only REPEATABLE READ transaction
+// (database.WithSnapshot, decided 2026-11-26, after review), so the page
+// shows one moment: without it, a ticket sold or an organizer edit
+// committing between two queries could pair one moment's releases with
+// another's stock. The cost: one pool connection is held for the five
+// queries plus BEGIN and COMMIT.
 func (r *Repository) EventData(ctx context.Context, eventID int64) (EventData, error) {
-	row, err := r.q.GetEventPage(ctx, eventID)
+	var data EventData
+	err := database.WithSnapshot(ctx, r.conn, func(tx pgx.Tx) error {
+		var err error
+		data, err = eventData(ctx, db.New(tx), eventID)
+		return err
+	})
+	return data, err
+}
+
+// eventData runs EventData's queries on q.
+func eventData(ctx context.Context, q *db.Queries, eventID int64) (EventData, error) {
+	row, err := q.GetEventPage(ctx, eventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EventData{}, errEventNotFound
 	}
@@ -53,19 +80,19 @@ func (r *Repository) EventData(ctx context.Context, eventID int64) (EventData, e
 		return EventData{}, fmt.Errorf("get event %d: %w", eventID, err)
 	}
 
-	performers, err := r.q.ListEventPerformers(ctx, eventID)
+	performers, err := q.ListEventPerformers(ctx, eventID)
 	if err != nil {
 		return EventData{}, fmt.Errorf("list performers of event %d: %w", eventID, err)
 	}
-	matches, err := r.q.ListEventMatches(ctx, eventID)
+	matches, err := q.ListEventMatches(ctx, eventID)
 	if err != nil {
 		return EventData{}, fmt.Errorf("list matches of event %d: %w", eventID, err)
 	}
-	stock, err := r.q.ListEventReleaseStock(ctx, eventID)
+	stock, err := q.ListEventReleaseStock(ctx, eventID)
 	if err != nil {
 		return EventData{}, fmt.Errorf("list release stock of event %d: %w", eventID, err)
 	}
-	windows, err := r.q.ListEventSaleWindows(ctx, eventID)
+	windows, err := q.ListEventSaleWindows(ctx, eventID)
 	if err != nil {
 		return EventData{}, fmt.Errorf("list sale windows of event %d: %w", eventID, err)
 	}

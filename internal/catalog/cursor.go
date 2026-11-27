@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 )
@@ -60,6 +61,12 @@ func decodeCursor(s string) (ticketCursor, error) {
 	}
 	if c.EventID <= 0 || c.TicketID <= 0 {
 		return ticketCursor{}, errors.New("cursor is missing its IDs")
+	}
+	// The query takes the rating key as an int32: a hand-edited cursor
+	// outside that range would wrap around instead of failing (found in
+	// review, 2026-11-26). Real keys are 0 to 5.
+	if c.RatingKey < 0 || c.RatingKey > math.MaxInt32 {
+		return ticketCursor{}, errors.New("cursor rating out of range")
 	}
 	return c, nil
 }

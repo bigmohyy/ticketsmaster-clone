@@ -248,20 +248,23 @@ func TestDeleteOtherUserSessionsWithoutKeepEndsThemAll(t *testing.T) {
 }
 
 // A session is valid strictly before expires_at: at that exact moment it
-// is gone, like an unknown token.
+// is gone, like an unknown token. Asked for another user (the token names
+// a user the row doesn't belong to), it is not found either.
 func TestGetSessionOnlyWhileValid(t *testing.T) {
 	q := testTxQueries(t)
 	ctx := context.Background()
 	u := createTestUser(t, q, "session")
+	other := createTestUser(t, q, "session-other")
 	createTestSession(t, q, u.UserID, "tok", time.Hour, 24*time.Hour)
 
-	got, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("tok"), Now: base.Add(time.Hour - time.Microsecond)})
+	got, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("tok"), UserID: u.UserID, Now: base.Add(time.Hour - time.Microsecond)})
 	if err != nil || got.UserID != u.UserID || !got.ExpiresAt.Equal(base.Add(time.Hour)) {
 		t.Errorf("just before expiry: %+v, %v; want the session", got, err)
 	}
 	for name, params := range map[string]db.GetSessionParams{
-		"at expires_at": {TokenHash: tokenHash("tok"), Now: base.Add(time.Hour)},
-		"unknown token": {TokenHash: tokenHash("other"), Now: base},
+		"at expires_at":  {TokenHash: tokenHash("tok"), UserID: u.UserID, Now: base.Add(time.Hour)},
+		"unknown token":  {TokenHash: tokenHash("other"), UserID: u.UserID, Now: base},
+		"another user's": {TokenHash: tokenHash("tok"), UserID: other.UserID, Now: base},
 	} {
 		if _, err := q.GetSession(ctx, params); !errors.Is(err, pgx.ErrNoRows) {
 			t.Errorf("%s: err = %v, want pgx.ErrNoRows", name, err)
@@ -325,7 +328,7 @@ func TestDeleteSessions(t *testing.T) {
 	if err != nil || len(deleted) != 1 || !slices.Equal(deleted[0], tokenHash("b")) {
 		t.Errorf("DeleteUserSessions = %x, %v; want only b's hash", deleted, err)
 	}
-	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("z"), Now: base}); err != nil {
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("z"), UserID: other.UserID, Now: base}); err != nil {
 		t.Errorf("the other user's session: %v; want it untouched", err)
 	}
 }
@@ -348,7 +351,7 @@ func TestDeleteExpiredSessionsInBatches(t *testing.T) {
 			t.Errorf("batch %d: deleted %d, %v; want %d", i+1, n, err, want)
 		}
 	}
-	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("live"), Now: now}); err != nil {
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("live"), UserID: u.UserID, Now: now}); err != nil {
 		t.Errorf("the valid session: %v; want it untouched", err)
 	}
 }
@@ -435,7 +438,7 @@ func TestCreateSessionWaitsForAPasswordChange(t *testing.T) {
 	if res.err != nil || res.rows != 0 {
 		t.Errorf("CreateSession during a password change = %d rows, %v; want 0", res.rows, res.err)
 	}
-	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), Now: base}); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), UserID: u.UserID, Now: base}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("the login's session exists after the password change (err = %v); want none", err)
 	}
 }
@@ -499,7 +502,7 @@ func TestDeleteExpiredSessionsSparesASessionExtendedMeanwhile(t *testing.T) {
 		t.Fatalf("DeleteExpiredSessions: %v", err)
 	}
 
-	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), Now: base.Add(5 * time.Minute)}); err != nil {
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), UserID: u.UserID, Now: base.Add(5 * time.Minute)}); err != nil {
 		t.Errorf("the extended session: %v; want it kept (it is valid until base+1h)", err)
 	}
 }
@@ -584,7 +587,7 @@ func TestDeleteExpiredSessionsAtTheExactExpiry(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Errorf("deleted %d, %v; want 1 (the session whose expires_at is now)", n, err)
 	}
-	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("a-moment-later"), Now: base.Add(time.Hour)}); err != nil {
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("a-moment-later"), UserID: u.UserID, Now: base.Add(time.Hour)}); err != nil {
 		t.Errorf("the session valid one more microsecond: %v; want it kept", err)
 	}
 }

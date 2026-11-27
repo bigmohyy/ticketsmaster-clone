@@ -1,7 +1,10 @@
 package redisx
 
 import (
+	"context"
 	"log/slog"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -92,5 +95,51 @@ func TestTimeoutsAreOrdered(t *testing.T) {
 	}
 	if ioTimeout < 2*time.Second {
 		t.Errorf("ioTimeout %s is shorter than the cache's bulk deadline (2s)", ioTimeout)
+	}
+}
+
+// RunID names the server, not the address: the cache Redis reached as
+// localhost and as 127.0.0.1 gives one run_id, and the rate limit Redis
+// another (needs REDIS_URL and RATE_LIMIT_REDIS_URL, else skipped).
+func TestRunIDNamesTheServer(t *testing.T) {
+	cacheURL, limitsURL := os.Getenv("REDIS_URL"), os.Getenv("RATE_LIMIT_REDIS_URL")
+	if cacheURL == "" || limitsURL == "" {
+		t.Skip("REDIS_URL or RATE_LIMIT_REDIS_URL not set; skipping test that needs both Redis servers")
+	}
+	u, err := url.Parse(cacheURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := *u
+	switch u.Hostname() {
+	case "localhost":
+		other.Host = "127.0.0.1:" + u.Port()
+	case "127.0.0.1":
+		other.Host = "localhost:" + u.Port()
+	default:
+		t.Skipf("REDIS_URL host %q has no second name to try", u.Hostname())
+	}
+
+	runID := func(raw string) string {
+		t.Helper()
+		c, err := NewClient(raw, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		id, err := RunID(ctx, c)
+		if err != nil {
+			t.Fatalf("RunID: %v", err)
+		}
+		return id
+	}
+	a, b, limits := runID(cacheURL), runID(other.String()), runID(limitsURL)
+	if len(a) != 40 || a != b {
+		t.Errorf("one server under two names: run_ids %q and %q, want the same 40 characters", a, b)
+	}
+	if limits == a {
+		t.Error("the rate limit Redis has the cache's run_id, want a different server")
 	}
 }

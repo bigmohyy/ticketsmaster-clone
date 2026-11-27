@@ -68,6 +68,24 @@ func NewClient(url string, minIdleConns int) (*redis.Client, error) {
 	return redis.NewClient(opts), nil
 }
 
+// RunID returns the run_id of the Redis server c talks to: a random ID the
+// server picks at each start (INFO server). Two clients with the same
+// run_id talk to the same server, whatever their addresses say
+// (localhost:6380 and 127.0.0.1:6380, or a DNS alias). main uses it to
+// refuse a cache Redis and a rate limit Redis that are one server.
+func RunID(ctx context.Context, c *redis.Client) (string, error) {
+	info, err := c.Info(ctx, "server").Result()
+	if err != nil {
+		return "", fmt.Errorf("redis info: %w", err)
+	}
+	for _, line := range strings.Split(info, "\n") {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(line), "run_id:"); ok && id != "" {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("redis info: no run_id")
+}
+
 // slogAdapter sends go-redis's own log lines to slog, so they get our
 // format (JSON in production) instead of being printed to stderr in
 // go-redis's own format. They rarely carry a request ID: go-redis opens

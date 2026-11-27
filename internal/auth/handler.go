@@ -68,11 +68,19 @@ func (r *signupRequest) Validate() error {
 	return nil
 }
 
-// loginRequest is POST /auth/login's body.
+// loginRequest is POST /auth/login's body. ChallengeToken is optional: a
+// solved challenge, sent again after a login_challenge_required answer.
 type loginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	Email          string `json:"email"`
+	Password       string `json:"password"`
+	ChallengeToken string `json:"challenge_token"`
 }
+
+// maxChallengeTokenLen is the longest challenge token accepted, in bytes.
+// Providers' tokens are up to 2048 characters (Cloudflare Turnstile's
+// documented limit), all ASCII, so 2048 bytes; anything longer is not one,
+// and is refused before it is sent on.
+const maxChallengeTokenLen = 2048
 
 // Validate checks only that both are there, and not absurdly long: never
 // the password rules (see newPasswordProblem), and never the email's
@@ -94,6 +102,9 @@ func (r *loginRequest) Validate() error {
 		problems["password"] = "is required"
 	case passwordTooLong(r.Password):
 		problems["password"] = tooLongProblem
+	}
+	if len(r.ChallengeToken) > maxChallengeTokenLen {
+		problems["challenge_token"] = "must be at most 2048 bytes"
 	}
 	if len(problems) > 0 {
 		return apperr.InvalidFields(problems)
@@ -137,7 +148,11 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		client = "unknown"
 	}
-	result, err := h.service.Login(r.Context(), req.Email, req.Password, client, sessionToken(r))
+	remoteIP, _ := reqctx.ClientIP(r.Context())
+	result, err := h.service.Login(r.Context(), LoginInput{
+		Email: req.Email, Password: req.Password, Client: client, RemoteIP: remoteIP,
+		OldToken: sessionToken(r), ChallengeToken: req.ChallengeToken,
+	})
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

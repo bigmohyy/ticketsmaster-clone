@@ -39,9 +39,14 @@ services:
   #     saved to disk once a second, and replayed on start, so counters and
   #     lockouts survive a restart (a crash loses at most the last second).
   #     The file lives in the redis-limits-data volume.
-  #   - 256mb (RATE_LIMIT_REDIS_MAXMEMORY): the worst case per API server is
-  #     about 1000 new keys a second (its global limit) living at most 15
-  #     minutes, and a key takes 117-237 bytes (measured), so ~215 MB.
+  #   - 512mb (RATE_LIMIT_REDIS_MAXMEMORY): the short-lived keys' worst case
+  #     per API server is about 1000 new keys a second (its global limit)
+  #     living at most 15 minutes, at 117-237 bytes a key (measured), so
+  #     ~215 MB. On top of that, the login challenge ceiling keeps one
+  #     24-hour count per account that failed a login: ~166 bytes each
+  #     (measured), ~166 MB per million accounts. Made-up emails leave no
+  #     count, so it grows only with real accounts. Raised from 256mb
+  #     (2026-11-27); size it again as accounts grow.
   # On host port 6380, since the cache uses 6379.
   redis-limits:
     image: redis:7.4-alpine
@@ -54,7 +59,7 @@ services:
       - --appendfsync
       - everysec
       - --maxmemory
-      - ${RATE_LIMIT_REDIS_MAXMEMORY:-256mb}
+      - ${RATE_LIMIT_REDIS_MAXMEMORY:-512mb}
       - --maxmemory-policy
       - noeviction
     ports:

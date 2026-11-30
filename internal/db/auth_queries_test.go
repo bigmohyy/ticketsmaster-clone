@@ -325,8 +325,10 @@ func TestDeleteSessions(t *testing.T) {
 	}
 }
 
-// The cleanup job deletes in batches until a batch comes back short, and
-// never touches a valid session.
+// DeleteExpiredSessions deletes at most batch_size expired sessions a
+// call, and never touches a valid one. (The cleanup job calls it until a
+// call deletes nothing: a short batch can just mean locked rows were
+// skipped, see the next test.)
 func TestDeleteExpiredSessionsInBatches(t *testing.T) {
 	q := testTxQueries(t)
 	ctx := context.Background()
@@ -438,9 +440,12 @@ func TestCreateSessionWaitsForAPasswordChange(t *testing.T) {
 // The cleanup must never delete a session that was extended while it ran.
 // The race: SlideSession has updated the row (and holds its lock, not yet
 // committed) when the cleanup reaches it, still expired in the cleanup's
-// snapshot. The cleanup waits for the lock; once the slide commits, it must
-// see the new expiry and leave the row alone. The fan would otherwise be
-// logged out right after being kept in.
+// snapshot. SKIP LOCKED makes the cleanup skip that row and finish without
+// waiting; the test requires that (found in review, 2026-12-01: it used to
+// pass with SKIP LOCKED removed, since a cleanup that waited for the lock
+// then saw the new expiry too). The expiry check on the DELETE itself
+// stays as a safeguard. The fan would otherwise be logged out right after
+// being kept in.
 //
 // Unlike the other tests, this one needs two connections and committed
 // rows, so it cleans up after itself instead of rolling back.
@@ -484,14 +489,23 @@ func TestDeleteExpiredSessionsSparesASessionExtendedMeanwhile(t *testing.T) {
 		done <- err
 	}()
 
-	// Commit the slide only once the cleanup is waiting for the row's lock
-	// (or has already finished, if it skipped the locked row).
+	// The cleanup must finish while the slide still holds the row's lock:
+	// it skips the row instead of waiting for it.
 	waitUntilBlockedOrDone(t, pool, pid, done)
-	if err := slide.Commit(ctx); err != nil {
-		t.Fatalf("commit the slide: %v", err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DeleteExpiredSessions: %v", err)
+		}
+	default:
+		t.Error("the cleanup is waiting for the locked row; want it skipped (SKIP LOCKED)")
+		if err := slide.Commit(ctx); err != nil { // let it finish
+			t.Fatalf("commit the slide: %v", err)
+		}
+		<-done
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("DeleteExpiredSessions: %v", err)
+	if err := slide.Commit(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		t.Fatalf("commit the slide: %v", err)
 	}
 
 	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), UserID: u.UserID, Now: base.Add(5 * time.Minute)}); err != nil {

@@ -188,6 +188,8 @@ WHERE
         sessions s
       WHERE
         s.expires_at <= $1
+      ORDER BY
+        s.expires_at
       LIMIT
         $2
       FOR UPDATE
@@ -203,16 +205,24 @@ type DeleteExpiredSessionsParams struct {
 }
 
 // DeleteExpiredSessions deletes up to batch_size sessions expired at now,
-// for the hourly cleanup job, which calls it until it returns fewer than
-// batch_size: short transactions instead of one long one. Their Redis
-// entries need no cleanup: they expire with the session (3.3).
+// for the cleanup job, which calls it until it deletes none: short
+// statements instead of one long transaction. Their Redis entries need no
+// cleanup: they expire with the session (3.3).
 //
-// The expiry test is on the DELETE itself too, not only in the subquery:
-// when the DELETE has to wait for a row that SlideSession is extending,
-// Postgres re-checks only the DELETE's own WHERE on the new row, not the
-// subquery, and would delete the session just extended. SKIP LOCKED leaves
-// rows that are being changed to the next run, and lets two overlapping
-// cleanup runs take different rows instead of waiting for each other.
+// ORDER BY expires_at makes Postgres walk sessions_expires_at_idx from the
+// oldest expiry and stop after batch_size rows (found in review,
+// 2026-11-30): without an order it read the table from the start until it
+// had batch_size expired rows, past every live session, in every batch
+// (measured on 1M rows: 31 ms for the first batch, 100 ms by the fifth).
+//
+// SKIP LOCKED skips rows another transaction is changing (a session
+// SlideSession is extending right now): they wait for the next batch or
+// run, and two overlapping cleanup runs take different rows instead of
+// waiting for each other. The rows the subquery returns are locked by
+// this statement, so the DELETE never waits for them; FOR UPDATE also
+// re-checks the subquery's expiry test on a row committed meanwhile. The
+// same test on the DELETE itself is a safeguard: a session extended
+// before the lock is never deleted, whatever the plan.
 //
 // The batch is picked once, as an array (= ANY (ARRAY (...)): an InitPlan,
 // run exactly once). With IN (SELECT ...), the planner may choose a nested

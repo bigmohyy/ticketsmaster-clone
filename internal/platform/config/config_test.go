@@ -25,7 +25,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"RATE_LIMIT_USER", "SESSION_TOKEN_SECRET",
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
-		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT",
+		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -531,6 +531,20 @@ func TestLoadWorker(t *testing.T) {
 	}
 	if cfg.Env != "production" || cfg.DatabaseURL != validURL || cfg.RedisURL != "redis://localhost:6379/0" || cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("worker config %+v, want production, the URLs and info", cfg)
+	}
+	if cfg.SessionCleanupInterval != time.Hour {
+		t.Errorf("default SessionCleanupInterval = %s, want 1h", cfg.SessionCleanupInterval)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "SESSION_CLEANUP_INTERVAL": "15m"})
+	if cfg, err := LoadWorker(); err != nil || cfg.SessionCleanupInterval != 15*time.Minute {
+		t.Errorf("SESSION_CLEANUP_INTERVAL=15m: %s, %v; want 15m", cfg.SessionCleanupInterval, err)
+	}
+	for _, raw := range []string{"30s", "25h", "0", "-1h", "hourly"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "SESSION_CLEANUP_INTERVAL": raw})
+		if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "SESSION_CLEANUP_INTERVAL") {
+			t.Errorf("SESSION_CLEANUP_INTERVAL=%s: %v, want refused", raw, err)
+		}
 	}
 
 	setEnv(t, map[string]string{"ENV": "staging", "REDIS_URL": "not a url", "LOG_LEVEL": "loud"})

@@ -245,16 +245,33 @@ RETURNING
 
 -- name: DeleteExpiredSessions :execrows
 -- DeleteExpiredSessions deletes up to batch_size sessions expired at now,
--- for the hourly cleanup job, which calls it until it returns fewer than
--- batch_size: short transactions instead of one long one. Their Redis
--- entries need no cleanup: they expire with the session (3.3).
+-- for the cleanup job, which calls it until it deletes none: short
+-- statements instead of one long transaction. Their Redis entries need no
+-- cleanup: they expire with the session (3.3).
 --
--- The expiry test is on the DELETE itself too, not only in the subquery:
--- when the DELETE has to wait for a row that SlideSession is extending,
--- Postgres re-checks only the DELETE's own WHERE on the new row, not the
--- subquery, and would delete the session just extended. SKIP LOCKED leaves
--- rows that are being changed to the next run, and lets two overlapping
--- cleanup runs take different rows instead of waiting for each other.
+-- ORDER BY expires_at makes Postgres walk sessions_expires_at_idx from the
+-- oldest expiry and stop after batch_size rows (found in review,
+-- 2026-11-30). Without an order, picking a batch wasn't bounded by its
+-- size: the review measured 1M rows, 31 ms for the first batch and 100 ms
+-- by the fifth (before the fix); docs/api-design.md build step 8 has the
+-- measurements before and after.
+--
+-- A huge backlog gets slower batch by batch while a long transaction is
+-- open anywhere in the database: deleted rows stay in the index until
+-- vacuum removes them, vacuum can't while that transaction is open, and
+-- each batch walks past the earlier batches' leftovers (the review measured
+-- 600k expired rows: 23 ms for the first batch, about 1.1 s by the 500th,
+-- 520 s in all). Accepted and documented (2026-12-01): a backlog that size
+-- needs a long outage of the worker, and the run's deadline bounds it.
+--
+-- SKIP LOCKED skips rows another transaction is changing (a session
+-- SlideSession is extending right now): they wait for the next batch or
+-- run, and two overlapping cleanup runs take different rows instead of
+-- waiting for each other. The rows the subquery returns are locked by
+-- this statement, so the DELETE never waits for them; FOR UPDATE also
+-- re-checks the subquery's expiry test on a row committed meanwhile. The
+-- same test on the DELETE itself is a safeguard: a session extended
+-- before the lock is never deleted, whatever the plan.
 --
 -- The batch is picked once, as an array (= ANY (ARRAY (...)): an InitPlan,
 -- run exactly once). With IN (SELECT ...), the planner may choose a nested
@@ -271,6 +288,8 @@ WHERE
         sessions s
       WHERE
         s.expires_at <= sqlc.arg (now)
+      ORDER BY
+        s.expires_at
       LIMIT
         sqlc.arg (batch_size)
       FOR UPDATE

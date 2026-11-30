@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-11-30 (step 3, build step 7: the final password-change limits).
+Last updated: 2026-11-30 (step 3, build step 8: the expired-session cleanup).
 
 ## Review findings, not fixed yet
 
@@ -20,7 +20,7 @@ Last updated: 2026-11-30 (step 3, build step 7: the final password-change limits
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Build step 8: the worker's hourly expired-session cleanup | Next build step | Step 3; then build step 9 (docs, the full Postman run). |
+| Build step 9: the step 3 docs and the full Postman run | Next build step | Step 3's last. The seed's presale window ended on 2026-11-29, so 3 Catalog assertions fail until the seed is reloaded (the owner runs the reset). |
 | Email change, with email verification | With password reset | `PATCH /me` refuses `email` until then (`email_change_unavailable`, decided 2026-11-28). |
 | Narrow cache warming to high-demand events | Phase 3 | It warms every event opening soon until then. |
 | Postman: about 7 signups per run against `RATE_LIMIT_SIGNUP` 10/1h per IP | Accepted for now | A second full run within the hour gets 429; documented in the collection. Run the API with a higher limit for that process, or wait. |
@@ -35,7 +35,28 @@ Last updated: 2026-11-30 (step 3, build step 7: the final password-change limits
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-11-30, the final password-change limits)
+## Closed in the last round (2026-11-30, build step 8)
+
+- The worker's `session-cleanup` job: `auth.SessionCleaner`, batches of 1,000 with no pause and no cap per run, expired sessions deleted at once (options 1A, 2A, 3A, 6A); every `SESSION_CLEANUP_INTERVAL` (default 1h, 1m to 24h; 5B). One Info line per run that deleted something (4A); errors always logged at ERROR, with the count deleted before them.
+- Review fixes (2026-11-30):
+  - The job starts last in the worker, after every setup step that can fail (a later failure closed the pool under a running DELETE). Not testable as a unit; the comment says why.
+  - `ORDER BY expires_at` in `DeleteExpiredSessions`: each batch walks the index. Evidence: `EXPLAIN ANALYZE` on 300k sessions in a rolled-back transaction, an index scan to pick the batch, the primary key to delete it, about 5 ms; without the order, a sequential scan to pick it. The query comment no longer says the DELETE can wait for a sliding session (SKIP LOCKED skips it; the DELETE's own expiry check stays as a safeguard).
+  - A run ends only on a batch deleting none (`TestSessionCleanerGoesOnAfterAShortBatch`); the cutoff is read once (`TestSessionCleanerReadsTheCutoffOnce`); a batch cut off by the deadline says "stopped" (`TestSessionCleanerCutOffMidBatchSaysStopped`).
+  - Clocks: every server keeps its clock synced (NTP), documented on `SessionCleaner` and in build step 8.
+  - `cmd/worker` has tests: `TestCleanSessionsLogging`; both jobs' Info lines carry `job=`.
+  - `MarkDeleted`'s comment covers the unknown commit and the rollback; the rollback side effect (every device of the fan logged out for up to 5 minutes when cancelled between the delete and the commit) is accepted and written in 3.5.
+  - The refund table has "hashing busy at the re-check: counted".
+  - Evidence: 6 mutations (stop on a short batch, "failed" when cut off, the cutoff per batch, a refund at the re-check, a log line on an empty run, no `job=`), each caught; `go vet` clean, every package passes under `-race`.
+- Second review fixes (2026-12-01):
+  - Two stale comments in `internal/db/auth_queries_test.go` (a run ends on a batch deleting none; the cleanup skips the locked row, the DELETE's own expiry check is the safeguard).
+  - The measurements labelled before and after the fix, in the query comment and build step 8. The scan before the fix: the review saw a bitmap heap scan over every expired row, our run a sequential scan; both are written down, since the plan depends on the data and neither was bounded by the batch.
+  - The logged count can be up to one batch short when the deadline cuts a batch off; noted on `DeleteExpired` and in build step 8.
+  - Documented: a huge backlog slows batch by batch while a long transaction blocks vacuum (the review's 600k rows: 23 ms to about 1.1 s a batch, 520 s in all).
+  - `SKIP LOCKED` is now proven: `TestDeleteExpiredSessionsSparesASessionExtendedMeanwhile` requires the cleanup to finish while the slide holds the lock. Evidence: removing `SKIP LOCKED` fails it.
+  - The cleaner tests touch only their own rows (sessions expiring in 1990, the cutoff just after), so they can't lock another package's committed rows; their counts are exact now.
+  - "Stopped" only when the error is the cancellation itself (`errors.Is(err, ctx.Err())`). Evidence: `TestSessionCleanerFailureNearTheDeadlineSaysFailed`, which the old rule fails.
+
+## Closed earlier (2026-11-30, the final password-change limits)
 
 Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 10 mutations of `me.go` and `service.go`, each caught by a test (named below).
 

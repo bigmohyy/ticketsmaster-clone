@@ -157,14 +157,33 @@ type WorkerConfig struct {
 	DatabaseURL string
 	LogLevel    slog.Level
 	RedisURL    string
+	// SessionCleanupInterval is how often the worker deletes expired
+	// sessions (SESSION_CLEANUP_INTERVAL, default 1h, decided 2026-11-30,
+	// option 5B). Only the worker reads it; Load leaves it 0.
+	SessionCleanupInterval time.Duration
 }
 
+// The bounds of SESSION_CLEANUP_INTERVAL. Each run's deadline is one
+// interval, so under a minute a large backlog could never finish; over a
+// day, expired rows pile up for longer than any session's idle limit
+// matters.
+const (
+	minSessionCleanupInterval = time.Minute
+	maxSessionCleanupInterval = 24 * time.Hour
+)
+
 // LoadWorker reads the worker's configuration from environment variables:
-// ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, checked as Load checks them.
-// Every problem is reported together.
+// ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, checked as Load checks them,
+// and the worker's own SESSION_CLEANUP_INTERVAL. Every problem is reported
+// together.
 func LoadWorker() (WorkerConfig, error) {
 	var errs []error
 	cfg := loadShared(&errs)
+	cfg.SessionCleanupInterval = getDuration(&errs, "SESSION_CLEANUP_INTERVAL", "1h")
+	if d := cfg.SessionCleanupInterval; d != 0 && (d < minSessionCleanupInterval || d > maxSessionCleanupInterval) {
+		errs = append(errs, fmt.Errorf("SESSION_CLEANUP_INTERVAL must be between %s and %s, got %s",
+			minSessionCleanupInterval, maxSessionCleanupInterval, d))
+	}
 	if len(errs) > 0 {
 		return WorkerConfig{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
 	}

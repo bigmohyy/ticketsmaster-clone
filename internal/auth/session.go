@@ -493,11 +493,16 @@ func (s *Sessions) DeleteAll(ctx context.Context, userID int64) error {
 }
 
 // MarkDeleted tells the cache that sessions are gone, after a transaction
-// that deleted them has committed (the password change, PATCH /me). Their
-// cache entries become "deleted" markers, so a lookup that read them just
-// before the delete can't put them back (see cachedSessionStore). Without
-// a cache it does nothing. It never fails: a failure is logged, and a
-// cached entry left behind expires within the cache's 5 minutes.
+// that deleted them (the password change, PATCH /me). Their cache entries
+// become "deleted" markers, so a lookup that read them just before the
+// delete can't put them back (see cachedSessionStore). The password change
+// calls it whatever the transaction's outcome (decided 2026-11-30): after a
+// commit, after a commit whose result is unknown, and after a rollback too
+// (an error, or the request cancelled, between the delete and the commit),
+// when the sessions still exist and look logged out for up to the markers'
+// 5 minutes: accepted, the window is milliseconds. Without a cache it does
+// nothing. It never fails: a failure is logged, and a cached entry left
+// behind expires within the cache's 5 minutes.
 func (s *Sessions) MarkDeleted(ctx context.Context, hashes [][]byte) {
 	if s.markDeleted != nil {
 		s.markDeleted(ctx, hashes)

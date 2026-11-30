@@ -282,6 +282,7 @@ type hookConn struct {
 	// contains it fail (e.g. "GetUserPasswordHash"); failBegin makes every
 	// transaction fail to begin: database errors at exact points.
 	failQuery string
+	failExec  string // the same, for an Exec outside a transaction
 	failBegin bool
 	// failCommit commits, then reports an error: a commit whose result
 	// the caller can't know (the connection lost during COMMIT).
@@ -296,6 +297,13 @@ func (c *hookConn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Ro
 		return errRow{}
 	}
 	return c.Conn.QueryRow(ctx, sql, args...)
+}
+
+func (c *hookConn) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if c.failExec != "" && strings.Contains(sql, c.failExec) {
+		return pgconn.CommandTag{}, errHook
+	}
+	return c.Conn.Exec(ctx, sql, args...)
 }
 
 // errRow is a row whose Scan fails with errHook.
@@ -695,6 +703,18 @@ func TestPasswordChangeLimitRefundsOnlyWhenNothingWasHashed(t *testing.T) {
 			hook := &hookConn{Conn: st.tx, failBegin: true}
 			return setup{serviceWith(t, st, hook, ratelimit.NewMemoryCeiling(100), ratelimit.NewMemoryCeiling(100)), ctx, changeInput(newGoodPassword), nil}
 		}, "", 1},
+		"hashing busy at the re-check: counted": {func(t *testing.T, st serviceTest, fan LoggedIn) setup {
+			// A re-hash makes the first write miss; the retry's re-check
+			// then finds the hasher full. Two hashes already ran.
+			hook := &hookConn{Conn: st.tx}
+			hook.beforeBegin = func(n int) {
+				if n == 1 {
+					rehashTo(t, st, fan.User.ID, goodPassword)
+					fillHasher(t, st.hasher) // freed by t.Cleanup
+				}
+			}
+			return setup{serviceWith(t, st, hook, ratelimit.NewMemoryCeiling(100), ratelimit.NewMemoryCeiling(100)), ctx, changeInput(newGoodPassword), nil}
+		}, "server_busy", 1},
 		"a conflict: counted": {func(t *testing.T, st serviceTest, fan LoggedIn) setup {
 			hook := &hookConn{Conn: st.tx}
 			hook.beforeBegin = func(int) { rehashTo(t, st, fan.User.ID, goodPassword) }

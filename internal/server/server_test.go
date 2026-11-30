@@ -292,6 +292,80 @@ func TestSessionReadCapThroughTheWholeChain(t *testing.T) {
 	}
 }
 
+// GET and PATCH /me through the whole router (build step 9; until then only
+// Postman covered it): 401 without a session (RequireUser's own 503 is in
+// TestProtectedRouteDuringASessionOutage), CheckOrigin refuses a PATCH
+// without an allowed Origin before the handler,
+// a name change keeps the cookie, and a password change sends a new one
+// and ends the old session.
+func TestMeThroughTheRouter(t *testing.T) {
+	const origin = "http://localhost:5173"
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{origin}
+	service, _ := withDB(t, &deps)
+	fan := signUp(t, service)
+	h := New(deps)
+	send := func(method, body, token string, withOrigin bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/v1/me", strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if withOrigin {
+			req.Header.Set("Origin", origin)
+		}
+		if token != "" {
+			req = withCookie(req, token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(http.MethodGet, "", "", false); rec.Code != http.StatusUnauthorized {
+		t.Errorf("GET /me without a session: status %d, want 401", rec.Code)
+	} else {
+		assertErrorCode(t, rec, "unauthenticated")
+	}
+	if rec := send(http.MethodGet, "", fan.Token, false); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"first_name":"Server"`) {
+		t.Errorf("GET /me: status %d, body %s; want 200 and the fan", rec.Code, rec.Body)
+	}
+
+	if rec := send(http.MethodPatch, `{"first_name":"Ada"}`, fan.Token, false); rec.Code != http.StatusForbidden {
+		t.Errorf("PATCH /me without an Origin: status %d, want 403", rec.Code)
+	} else {
+		assertErrorCode(t, rec, "origin_not_allowed")
+	}
+	if rec := send(http.MethodPatch, `{"first_name":"Ada"}`, "", true); rec.Code != http.StatusUnauthorized {
+		t.Errorf("PATCH /me without a session: status %d, want 401", rec.Code)
+	}
+
+	rec := send(http.MethodPatch, `{"first_name":"Ada"}`, fan.Token, true)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"first_name":"Ada"`) || len(rec.Header().Values("Set-Cookie")) != 0 {
+		t.Errorf("a name change: status %d, body %s, Set-Cookie %v; want 200, the new name, no cookie",
+			rec.Code, rec.Body, rec.Header().Values("Set-Cookie"))
+	}
+
+	rec = send(http.MethodPatch, `{"new_password":"an entirely new passphrase","current_password":"correct horse battery staple"}`, fan.Token, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a password change: status %d, body %s; want 200", rec.Code, rec.Body)
+	}
+	var newToken string
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookie {
+			newToken = c.Value
+		}
+	}
+	if newToken == "" || newToken == fan.Token {
+		t.Fatalf("a password change: Set-Cookie %v, want a new session cookie", rec.Header().Values("Set-Cookie"))
+	}
+	if rec := send(http.MethodGet, "", fan.Token, false); rec.Code != http.StatusUnauthorized {
+		t.Errorf("GET /me with the old cookie: status %d, want 401 (ended by the change)", rec.Code)
+	}
+	if rec := send(http.MethodGet, "", newToken, false); rec.Code != http.StatusOK {
+		t.Errorf("GET /me with the new cookie: status %d, want 200", rec.Code)
+	}
+}
+
 // Logout-all is behind RequireUser: without a session it never reaches
 // the handler (401); logout stays public.
 func TestLogoutAllNeedsALogin(t *testing.T) {
@@ -343,6 +417,19 @@ func TestProtectedRouteDuringASessionOutage(t *testing.T) {
 	assertErrorCode(t, rec, "service_unavailable")
 	if got := rec.Header().Get("Set-Cookie"); got != "" {
 		t.Errorf("Set-Cookie %q: a cookie that couldn't be checked must be kept", got)
+	}
+
+	// /me is behind RequireUser too: the handler alone would answer 401
+	// (build step 9; a 401 can't tell the two apart, a 503 can).
+	for _, method := range []string{http.MethodGet, http.MethodPatch} {
+		req := withCookie(httptest.NewRequest(method, "/api/v1/me", strings.NewReader(`{"first_name":"Ada"}`)), token)
+		req.Header.Set("Origin", "http://localhost:5173")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s /me: status %d, want 503 (RequireUser)", method, rec.Code)
+		}
 	}
 
 	rec = httptest.NewRecorder()

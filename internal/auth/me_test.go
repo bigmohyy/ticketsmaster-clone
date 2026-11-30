@@ -5,9 +5,11 @@ package auth
 // over HTTP.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -789,6 +791,56 @@ func TestLogoutAllResetsNothing(t *testing.T) {
 	_, err = svc.UpdateMe(ctx, fan.User.ID, changeInput(newGoodPassword))
 	if e, _ := apperr.As(err); errCode(err) != "password_check_locked" || e.RetryAfter > testPolicy.Duration {
 		t.Errorf("the fan's change right after: %v, want password_check_locked for at most %s", err, testPolicy.Duration)
+	}
+}
+
+// The cache refusing the "deleted" markers after a password change (Redis
+// down at that moment) doesn't fail the change: it is committed, the fan
+// gets the new cookie, and the failure is logged. The accepted risk: a copy
+// of an old session already in the cache works until its entry expires,
+// within the cache's 5 minutes; Postgres no longer has it.
+func TestPasswordChangeWhenMarkingDeletedFails(t *testing.T) {
+	st := newServiceTest(t)
+	cache := newFakeSessionCache(&[]string{})
+	sessions, err := NewSessions(st.repo, cache, testReadLimit(), testLifetime, testTokenSecret, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(st.repo, sessions, st.hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100),
+		testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fan, err := svc.Signup(ctx, SignupInput{Email: uniqueEmail("mark-fails"), Password: goodPassword, FirstName: "Test", LastName: "Fan"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessions.Lookup(ctx, fan.Token); err != nil { // now cached
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	cache.setErr = errors.New("redis down")
+	result, err := svc.UpdateMe(ctx, fan.User.ID, changeInput(newGoodPassword))
+	cache.setErr = nil
+	if err != nil || result.Token == "" {
+		t.Fatalf("UpdateMe = %v, token %q; want the change made with a new session", err, result.Token)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "session cache update after a delete failed") {
+		t.Errorf("logs %q, want the failed marker write logged as a warning", logs.String())
+	}
+	var stored int
+	if err := st.tx.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE token_hash = $1`, hashToken(fan.Token)).Scan(&stored); err != nil || stored != 0 {
+		t.Errorf("the old session in Postgres: %d rows, %v; want deleted", stored, err)
+	}
+	if _, err := sessions.Lookup(ctx, fan.Token); err != nil {
+		t.Errorf("the old session's cached copy: %v; want it still served (the accepted risk, at most 5 minutes)", err)
+	}
+	if _, err := sessions.Lookup(ctx, result.Token); err != nil {
+		t.Errorf("the new session: %v, want it working", err)
 	}
 }
 

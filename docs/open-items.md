@@ -2,14 +2,13 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-11-30 (step 3, build step 8: the expired-session cleanup).
+Last updated: 2026-12-01 (step 3 complete: build step 9).
 
 ## Review findings, not fixed yet
 
 | Item | Where | Notes |
 |---|---|---|
-| Untested: `MarkDeleted` failing after a password change | `internal/auth/me.go` | Same accepted risk as logout-all: a cached entry can live up to 5 minutes. |
-| `PATCH /me` through the real router (`RequireUser`, `CheckOrigin`) is only covered by Postman | `internal/server` | A router-level test would cover it in `go test`. |
+| None (2026-12-01) | | Step 3's findings are all closed. |
 
 ## Deferred work
 
@@ -20,7 +19,7 @@ Last updated: 2026-11-30 (step 3, build step 8: the expired-session cleanup).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Build step 9: the step 3 docs and the full Postman run | Next build step | Step 3's last. The seed's presale window ended on 2026-11-29, so 3 Catalog assertions fail until the seed is reloaded (the owner runs the reset). |
+| Step 4: holds and their expiry job | Next step | Its design decisions come first (hold length, tickets per hold, what other fans see of held seats). |
 | Email change, with email verification | With password reset | `PATCH /me` refuses `email` until then (`email_change_unavailable`, decided 2026-11-28). |
 | Narrow cache warming to high-demand events | Phase 3 | It warms every event opening soon until then. |
 | Postman: about 7 signups per run against `RATE_LIMIT_SIGNUP` 10/1h per IP | Accepted for now | A second full run within the hour gets 429; documented in the collection. Run the API with a higher limit for that process, or wait. |
@@ -35,7 +34,14 @@ Last updated: 2026-11-30 (step 3, build step 8: the expired-session cleanup).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-11-30, build step 8)
+## Closed in the last round (2026-12-01, build step 9: step 3 complete)
+
+- The full Postman run on a fresh seed (the owner reloaded it): 51 requests, 270 assertions, 0 failures; no ERROR in the API's log.
+- Untested `MarkDeleted` failing after a password change: `TestPasswordChangeWhenMarkingDeletedFails` (the change is made, the failure logged at WARN, a cached copy of an old session still answers until its entry expires: the accepted risk, now pinned).
+- `PATCH /me` through the real router: `TestMeThroughTheRouter` (401, CheckOrigin's 403, a name change without a cookie, a password change with a new cookie ending the old one). A 401 can't prove `RequireUser` is on the route (the handler answers 401 too; moving `/me` out of the group passed it), so `TestProtectedRouteDuringASessionOutage` checks `/me` answers 503; that mutation fails it now.
+- `docs/api-design.md` 3.8 lists the files as built; build step 9 marked ✓.
+
+## Closed earlier (2026-11-30, build step 8)
 
 - The worker's `session-cleanup` job: `auth.SessionCleaner`, batches of 1,000 with no pause and no cap per run, expired sessions deleted at once (options 1A, 2A, 3A, 6A); every `SESSION_CLEANUP_INTERVAL` (default 1h, 1m to 24h; 5B). One Info line per run that deleted something (4A); errors always logged at ERROR, with the count deleted before them.
 - Review fixes (2026-11-30):

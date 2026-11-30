@@ -246,11 +246,12 @@ func (r *Repository) deleteUser(ctx context.Context, userID int64) ([][]byte, er
 
 // DeleteOtherSessions removes all of a user's sessions except the one
 // whose token hashes to keepHash, and returns their hashes. It takes the
-// hash, not the token: the plain token never reaches the data layer. It is
-// for the password change, inside its transaction: after
-// UpdateUserPasswordHash, in one READ COMMITTED transaction (see "Password
-// change order" in docs/api-design.md 3.5). The caller then passes the
-// hashes to Sessions.MarkDeleted, after the commit.
+// hash, not the token: the plain token never reaches the data layer. It
+// was meant for the password change, which now ends every session instead
+// (decided 2026-11-28, D10), so nothing uses it yet; kept for a later "log
+// out my other devices" (docs/open-items.md). Used inside a transaction
+// after a password update, the caller passes the hashes to
+// Sessions.MarkDeleted after the commit.
 func (r *Repository) DeleteOtherSessions(ctx context.Context, userID int64, keepHash []byte) ([][]byte, error) {
 	hashes, err := r.q.DeleteOtherUserSessions(ctx, db.DeleteOtherUserSessionsParams{
 		UserID: userID, Keep: keepHash,
@@ -307,9 +308,9 @@ type Sessions struct {
 
 // NewSessions returns sessions kept in repo, and cached in cache when it
 // isn't nil. reads caps each user's Postgres session reads (see
-// SessionReadLimit; required). tokenSecret signs the tokens (SESSION_TOKEN_SECRET, at least
-// 32 bytes; changing it logs every fan out). now is the clock (time.Now,
-// or a fake in tests).
+// SessionReadLimit; required). tokenSecret signs the tokens
+// (SESSION_TOKEN_SECRET, at least 32 bytes; changing it logs every fan
+// out). now is the clock (time.Now, or a fake in tests).
 //
 // Without Redis, pass a nil interface, never a nil *cache.Redis: an
 // interface holding a nil pointer is not nil, and the first lookup would
@@ -491,13 +492,12 @@ func (s *Sessions) DeleteAll(ctx context.Context, userID int64) error {
 	return err
 }
 
-// MarkDeleted tells the cache that sessions are gone, after
-// Repository.DeleteOtherSessions has deleted them in a transaction that is
-// now committed (the password change). Their cache entries become
-// "deleted" markers, so a lookup that read them just before the delete
-// can't put them back (see cachedSessionStore). Without a cache it does
-// nothing. It never fails: a failure is logged, and a cached entry left
-// behind expires within the cache's 5 minutes.
+// MarkDeleted tells the cache that sessions are gone, after a transaction
+// that deleted them has committed (the password change, PATCH /me). Their
+// cache entries become "deleted" markers, so a lookup that read them just
+// before the delete can't put them back (see cachedSessionStore). Without
+// a cache it does nothing. It never fails: a failure is logged, and a
+// cached entry left behind expires within the cache's 5 minutes.
 func (s *Sessions) MarkDeleted(ctx context.Context, hashes [][]byte) {
 	if s.markDeleted != nil {
 		s.markDeleted(ctx, hashes)

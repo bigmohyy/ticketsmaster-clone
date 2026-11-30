@@ -76,7 +76,7 @@ func testAuth(conn auth.Conn, reads auth.SessionReadLimit) (*auth.Service, *auth
 	}
 	service, err := auth.NewService(repo, sessions, auth.NewPasswordHasher(1), ratelimit.NewMemoryLockout(10), ratelimit.NewMemoryCeiling(10),
 		auth.LockoutPolicy{Failures: 5, Duration: 15 * time.Minute, ChallengeFailures: 100, ChallengeWindow: 24 * time.Hour},
-		make([]byte, 32), auth.DevChallenges{})
+		make([]byte, 32), auth.DevChallenges{}, auth.PasswordChangeLimit{Changes: ratelimit.NewMemoryCeiling(10), Checks: ratelimit.NewMemoryCeiling(10), Rule: ratelimit.Rule{Limit: 100, Per: time.Hour}})
 	if err != nil {
 		panic(err)
 	}

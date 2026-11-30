@@ -21,7 +21,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
-		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_KEY_SECRET",
+		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_PASSWORD_CHANGE", "RATE_LIMIT_KEY_SECRET",
 		"RATE_LIMIT_USER", "SESSION_TOKEN_SECRET",
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
@@ -153,12 +153,16 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.User.Name != "client_user" || rl.User.Limit != 1200 || rl.User.Per != time.Minute {
 		t.Errorf("default User = %+v, want client_user 1200/1m", rl.User)
 	}
+	if rl.PasswordChange.Name != "password_change" || rl.PasswordChange.Limit != 20 || rl.PasswordChange.Per != time.Hour {
+		t.Errorf("default PasswordChange = %+v, want password_change 20/1h", rl.PasswordChange)
+	}
 
 	setEnv(t, map[string]string{
 		"DATABASE_URL":                  validURL,
 		"RATE_LIMIT_GLOBAL":             "50/s",
 		"RATE_LIMIT_ANONYMOUS":          "10/1h",
 		"RATE_LIMIT_USER":               "20/1h",
+		"RATE_LIMIT_PASSWORD_CHANGE":    "3/2h",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY": "20",
 		"RATE_LIMIT_MAX_KEYS":           "1000",
 	})
@@ -175,6 +179,9 @@ func TestLoadRateLimits(t *testing.T) {
 	}
 	if rl.User.Limit != 20 || rl.User.Per != time.Hour {
 		t.Errorf("overrides not applied: user %+v", rl.User)
+	}
+	if rl.PasswordChange.Limit != 3 || rl.PasswordChange.Per != 2*time.Hour {
+		t.Errorf("overrides not applied: password change %+v", rl.PasswordChange)
 	}
 }
 
@@ -439,6 +446,7 @@ func TestLoadRejectsBadAuthSettings(t *testing.T) {
 		"no challenge failures":        {map[string]string{"LOGIN_CHALLENGE_FAILURES": "0"}, "LOGIN_CHALLENGE_FAILURES"},
 		"a challenge window too short": {map[string]string{"LOGIN_CHALLENGE_WINDOW": "10ms"}, "LOGIN_CHALLENGE_WINDOW must be at least 1s"},
 		"a bad signup rule":            {map[string]string{"RATE_LIMIT_SIGNUP": "ten per hour"}, "RATE_LIMIT_SIGNUP"},
+		"a bad password change rule":   {map[string]string{"RATE_LIMIT_PASSWORD_CHANGE": "5 an hour"}, "RATE_LIMIT_PASSWORD_CHANGE"},
 		"limits Redis, no secret":      {map[string]string{"RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0"}, "RATE_LIMIT_KEY_SECRET is required"},
 		"a secret that is too short":   {map[string]string{"RATE_LIMIT_KEY_SECRET": "c2hvcnQ="}, "at least 32 random bytes"},
 		"a secret that isn't base64":   {map[string]string{"RATE_LIMIT_KEY_SECRET": "not base64 at all!!"}, "at least 32 random bytes"},

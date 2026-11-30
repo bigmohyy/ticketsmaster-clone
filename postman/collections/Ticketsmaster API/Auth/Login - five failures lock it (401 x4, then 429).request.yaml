@@ -1,5 +1,5 @@
 $kind: http-request
-description: "Wrong passwords from this IP for a real account of its own, signed up on its first try, so the fan the later requests use is never locked. Runs itself 5 times: 401 four times, then 429 login_locked with Retry-After on the 5th. Only emails with an account are counted (decided 2026-11-27): a made-up email never locks. It runs first in the folder: a signup ends the browser's old session, and Postman's cookie jar would send the fan's."
+description: "Wrong passwords from this IP for a real account of its own, signed up on its first try, so the fan the later requests use is never locked. Runs itself 5 times: 401 four times, then 429 login_locked with Retry-After on the 5th. Only emails with an account are counted (decided 2026-11-27): a made-up email never locks. It runs first in the folder: a signup ends the browser's old session, and Postman's cookie jar would send the fan's. Each run leaves its lock-…@example.com account behind (until the seed reset), and its signup counts toward the 10 an hour per IP."
 url: "{{base_url}}/api/v1/auth/login"
 method: POST
 headers:

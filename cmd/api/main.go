@@ -110,6 +110,16 @@ func run() error {
 	memoryCeiling := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
 	go memoryCeiling.RunCleanup(ctx, time.Minute)
 	var ceiling ratelimit.Lockout = memoryCeiling
+	// The password-change counts and the current-password lockout get a
+	// table each (decided 2026-11-29, after review), so a flood of logins
+	// can't push them out; ceiling tables, so a count at its limit is never
+	// evicted (see auth.PasswordChangeLimit).
+	memoryChanges := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
+	go memoryChanges.RunCleanup(ctx, time.Minute)
+	var passwordChanges ratelimit.Lockout = memoryChanges
+	memoryChecks := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
+	go memoryChecks.RunCleanup(ctx, time.Minute)
+	var passwordChecks ratelimit.Lockout = memoryChecks
 	// limitsClient stays nil without the limits Redis.
 	var limitsClient *redis.Client
 
@@ -142,16 +152,23 @@ func run() error {
 
 		redisLockout := ratelimit.NewRedisLockout(limitsClient)
 		lockoutFallback := ratelimit.NewLockoutFallback(redisLockout, memoryLockout)
-		// Two fallbacks, two breakers: when the limits Redis goes down, a
-		// login can wait for one store timeout in each (2 × 200ms) before
-		// both answer from memory for their cool-down. Accepted (decided
-		// 2026-11-27, after review; docs/api-design.md "Rate limits").
+		// One fallback per memory table, each with its own breaker: when the
+		// limits Redis goes down, a login can wait for one store timeout in
+		// each of its two (2 × 200ms) before both answer from memory for
+		// their cool-down. Accepted (decided 2026-11-27, after review;
+		// docs/api-design.md "Rate limits"). A password change uses the
+		// changes' and the checks' (the same 2 × 200ms).
 		ceilingFallback := ratelimit.NewLockoutFallback(redisLockout, memoryCeiling)
+		changesFallback := ratelimit.NewLockoutFallback(redisLockout, memoryChanges)
+		checksFallback := ratelimit.NewLockoutFallback(redisLockout, memoryChecks)
 		if err := redisLockout.Prepare(ctx); err != nil {
 			lockoutFallback.MarkUnavailable(ctx, err)
 			ceilingFallback.MarkUnavailable(ctx, err)
+			changesFallback.MarkUnavailable(ctx, err)
+			checksFallback.MarkUnavailable(ctx, err)
 		}
 		lockout, ceiling = lockoutFallback, ceilingFallback
+		passwordChanges, passwordChecks = changesFallback, checksFallback
 	}
 
 	// The HMAC key for emails in lockout keys. config requires it with the
@@ -240,7 +257,11 @@ func run() error {
 		auth.LockoutPolicy{
 			Failures: cfg.Auth.LockoutFailures, Duration: cfg.Auth.LockoutDuration,
 			ChallengeFailures: cfg.Auth.ChallengeFailures, ChallengeWindow: cfg.Auth.ChallengeWindow,
-		}, lockoutKeySecret, challenges)
+		}, lockoutKeySecret, challenges,
+		// Each user's password changes, counted like a lockout so that tries
+		// that hashed nothing are refunded (decided 2026-11-29, after
+		// review): each costs two argon2 hashes.
+		auth.PasswordChangeLimit{Changes: passwordChanges, Checks: passwordChecks, Rule: cfg.RateLimit.PasswordChange})
 	if err != nil {
 		return err
 	}
@@ -383,8 +404,16 @@ func checkRedisServersDiffer(ctx context.Context, cacheRedis *cache.Redis, limit
 	limitsID, limitsErr := redisx.RunID(checkCtx, limits)
 	switch {
 	case cacheErr != nil || limitsErr != nil:
-		slog.WarnContext(ctx, "couldn't check that the cache Redis and the rate limit Redis are different servers",
-			"cache_error", cacheErr, "limits_error", limitsErr)
+		// Only the errors there are: a nil one would log as <nil> (found in
+		// review, 2026-11-27).
+		var attrs []any
+		if cacheErr != nil {
+			attrs = append(attrs, "cache_error", cacheErr)
+		}
+		if limitsErr != nil {
+			attrs = append(attrs, "limits_error", limitsErr)
+		}
+		slog.WarnContext(ctx, "couldn't check that the cache Redis and the rate limit Redis are different servers", attrs...)
 	case cacheID == limitsID:
 		return errors.New("REDIS_URL and RATE_LIMIT_REDIS_URL lead to the same Redis server (the same run_id): " +
 			"the cache evicts keys, which would reset limits; use redis-limits")

@@ -1,0 +1,21 @@
+$kind: http-request
+description: "A PATCH with no field to change is a client bug: 400 (decided 2026-11-28)."
+url: "{{base_url}}/api/v1/me"
+method: PATCH
+headers:
+  Content-Type: application/json
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{session_token}}"
+body:
+  type: json
+  content: |-
+    {}
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 nothing_to_change', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('nothing_to_change');
+      });
+    language: text/javascript
+order: 9400

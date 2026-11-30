@@ -22,8 +22,8 @@ const readyTimeout = 2 * time.Second
 // dependencies are checked at most once a second, however many calls
 // arrive; a status up to a second old is harmless to a load balancer. The
 // better fix is to serve health checks on an internal port the public
-// can't reach (docs/api-design.md "Conventions", health checks): it needs the probes set up on that
-// port, so it waits for the deployment.
+// can't reach (docs/api-design.md "Conventions", health checks): it
+// needs the probes set up on that port, so it waits for the deployment.
 const readyCacheTTL = time.Second
 
 // Pinger is anything that can check it is reachable. *pgxpool.Pool

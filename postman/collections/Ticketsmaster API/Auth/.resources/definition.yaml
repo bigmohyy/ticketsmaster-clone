@@ -1,8 +1,9 @@
 $kind: collection
 description: |-
-  Fan signup, login, logout and logout-all (docs/api-design.md, "Step 3 design").
+  Fan signup, login, logout, logout-all, and the fan's own account, GET and
+  PATCH /me (docs/api-design.md, "Step 3 design").
 
-  Every POST sends `Origin: {{origin}}`: the API refuses state-changing requests
+  Every POST and PATCH sends `Origin: {{origin}}`: the API refuses state-changing requests
   from origins not in CORS_ALLOWED_ORIGINS (CSRF protection), so the server must
   run with `CORS_ALLOWED_ORIGINS=http://localhost:5173`.
 

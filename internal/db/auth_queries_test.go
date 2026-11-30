@@ -156,18 +156,9 @@ func TestCreateUserRefusesAnUppercaseEmail(t *testing.T) {
 	}
 }
 
-// PATCH /me's 409 email_taken depends on the same error as signup's.
-func TestUpdateUserProfileRefusesATakenEmail(t *testing.T) {
-	q := testTxQueries(t)
-	taken := createTestUser(t, q, "owner")
-	mover := createTestUser(t, q, "mover")
-
-	_, err := q.UpdateUserProfile(context.Background(), db.UpdateUserProfileParams{UserID: mover.UserID, Email: &taken.Email})
-	if code, constraint := pgCode(err); code != "23505" || constraint != "users_email_key" {
-		t.Errorf("err = %v (code %q, constraint %q), want 23505 on users_email_key", err, code, constraint)
-	}
-}
-
+// UpdateUserProfile changes only the names given, and never the email: it
+// has no email parameter until email verification exists (decided
+// 2026-11-28).
 func TestUpdateUserProfileChangesOnlyTheGivenFields(t *testing.T) {
 	q := testTxQueries(t)
 	ctx := context.Background()
@@ -182,9 +173,10 @@ func TestUpdateUserProfileChangesOnlyTheGivenFields(t *testing.T) {
 		t.Errorf("after changing first_name only: %+v", got)
 	}
 
-	newEmail := testEmail("moved")
-	if got, err = q.UpdateUserProfile(ctx, db.UpdateUserProfileParams{UserID: u.UserID, Email: &newEmail}); err != nil || got.Email != newEmail {
-		t.Errorf("email change = %+v, %v", got, err)
+	newLast := "Moved"
+	if got, err = q.UpdateUserProfile(ctx, db.UpdateUserProfileParams{UserID: u.UserID, LastName: &newLast}); err != nil ||
+		got.FirstName != "Renamed" || got.LastName != "Moved" || got.Email != u.Email {
+		t.Errorf("after changing last_name only: %+v, %v", got, err)
 	}
 }
 
@@ -589,5 +581,98 @@ func TestDeleteExpiredSessionsAtTheExactExpiry(t *testing.T) {
 	}
 	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash("a-moment-later"), UserID: u.UserID, Now: base.Add(time.Hour)}); err != nil {
 		t.Errorf("the session valid one more microsecond: %v; want it kept", err)
+	}
+}
+
+// ChangeUserPassword (PATCH /me) writes only over the hash the current
+// password was checked against: after another change, 0 rows.
+func TestChangeUserPasswordOnlyOverTheCheckedHash(t *testing.T) {
+	q := testTxQueries(t)
+	ctx := context.Background()
+	u := createTestUser(t, q, "change-checked")
+
+	n, err := q.ChangeUserPassword(ctx, db.ChangeUserPasswordParams{UserID: u.UserID, OldHash: "another hash", NewHash: "new"})
+	if err != nil || n != 0 {
+		t.Errorf("a change over a hash that isn't stored = %d rows, %v; want 0", n, err)
+	}
+	if got, _ := q.GetUserPasswordHash(ctx, u.UserID); got != testPasswordHash {
+		t.Errorf("stored hash = %q, want it unchanged", got)
+	}
+	n, err = q.ChangeUserPassword(ctx, db.ChangeUserPasswordParams{UserID: u.UserID, OldHash: testPasswordHash, NewHash: "new"})
+	if err != nil || n != 1 {
+		t.Errorf("a change over the stored hash = %d rows, %v; want 1", n, err)
+	}
+	if got, _ := q.GetUserPasswordHash(ctx, u.UserID); got != "new" {
+		t.Errorf("stored hash = %q, want the new one", got)
+	}
+}
+
+// The password change's own order (step 7: ChangeUserPassword, then
+// DeleteUserSessions, then the new session, in one transaction) against a
+// login that verified the old password: the login waits for the change
+// and creates nothing, so nobody who knew the old password keeps a
+// session. The same race as TestCreateSessionWaitsForAPasswordChange.
+func TestCreateSessionWaitsForChangeUserPassword(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	u := createTestUser(t, q, "change-order")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
+	})
+	token := "change-order-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+
+	change, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer change.Rollback(ctx)
+	inChange := db.New(change)
+	if n, err := inChange.ChangeUserPassword(ctx, db.ChangeUserPasswordParams{UserID: u.UserID, OldHash: testPasswordHash, NewHash: "new password"}); err != nil || n != 1 {
+		t.Fatalf("ChangeUserPassword = %d, %v", n, err)
+	}
+	if _, err := inChange.DeleteUserSessions(ctx, u.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := inChange.CreateSession(ctx, db.CreateSessionParams{
+		TokenHash: tokenHash(token + "-changer"), UserID: u.UserID, VerifiedHash: "new password",
+		CreatedAt: base, ExpiresAt: base.Add(time.Hour), AbsoluteExpiresAt: base.Add(2 * time.Hour),
+	}); err != nil || n != 1 {
+		t.Fatalf("the changer's new session = %d, %v; want created in its own transaction", n, err)
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var pid int32
+	if err := conn.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		rows int64
+		err  error
+	}
+	created := make(chan result, 1)
+	done := make(chan error, 1)
+	go func() {
+		n, err := db.New(conn).CreateSession(ctx, db.CreateSessionParams{
+			TokenHash: tokenHash(token), UserID: u.UserID, VerifiedHash: testPasswordHash,
+			CreatedAt: base, ExpiresAt: base.Add(time.Hour), AbsoluteExpiresAt: base.Add(2 * time.Hour),
+		})
+		created <- result{n, err}
+		done <- err
+	}()
+
+	waitUntilBlockedOrDone(t, pool, pid, done)
+	if err := change.Commit(ctx); err != nil {
+		t.Fatalf("commit the password change: %v", err)
+	}
+	if res := <-created; res.err != nil || res.rows != 0 {
+		t.Errorf("CreateSession with the old password during the change = %d rows, %v; want 0", res.rows, res.err)
+	}
+	if _, err := q.GetSession(ctx, db.GetSessionParams{TokenHash: tokenHash(token), UserID: u.UserID, Now: base}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("the old-password session exists after the change (err = %v); want none", err)
 	}
 }

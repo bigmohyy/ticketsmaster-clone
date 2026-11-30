@@ -38,9 +38,10 @@ import (
 // tokens K times the budget. Per user, more budget takes more accounts, and
 // signup is limited per IP.
 //
-// Accepted (docs/api-design.md 3.4, "Noted for later"): anyone holding a
-// token that was once a fan's, within its 30 days, can use up that fan's
-// budget while the cache is down, even after a logout or a password change.
+// Accepted (docs/api-design.md 3.4, "Accepted risks of the per-user read
+// cap"): anyone holding a token that was once a fan's, within its 30 days,
+// can use up that fan's budget during a cache outage, and all the time
+// when REDIS_URL is unset, even after a logout or a password change.
 // They never get access; the fan keeps public pages, login and logout, but
 // gets 429 on protected routes until the bucket refills or the cache is
 // back. Answering anonymous rather than 429 on every route is what keeps

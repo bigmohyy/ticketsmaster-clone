@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Names change without a password, trimmed, and keep the session: no Set-Cookie."
+url: "{{base_url}}/api/v1/me"
+method: PATCH
+headers:
+  Content-Type: application/json
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{session_token}}"
+body:
+  type: json
+  content: |-
+    {"first_name": "  Postman ", "last_name": "Renamed"}
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 with the new names, trimmed', () => {
+          pm.response.to.have.status(200);
+          const user = pm.response.json().user;
+          pm.expect(user.first_name).to.eql('Postman');
+          pm.expect(user.last_name).to.eql('Renamed');
+      });
+      pm.test('no Set-Cookie: the session is kept', () => {
+          pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false;
+      });
+    language: text/javascript
+order: 9200

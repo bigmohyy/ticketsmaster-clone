@@ -88,9 +88,10 @@ func NewMiddleware(sessions *Sessions) *Middleware {
 // It runs after the concurrency cap, which bounds the lookups in progress,
 // and before ClientLimit, which needs the user, and the global rate
 // (decided 2026-11-26: so a client's refused requests can't empty the
-// global bucket). So session reads are bounded by the concurrency cap, the
-// per-user read cap and the pool, not by RATE_LIMIT_GLOBAL. It runs before the request timeout: the lookup has its own 2 s
-// deadline (lookupTimeout).
+// global bucket). So session reads are bounded by the concurrency cap,
+// the per-user read cap and the pool, not by RATE_LIMIT_GLOBAL. It runs
+// before the request timeout: the lookup has its own 2 s deadline
+// (lookupTimeout).
 func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := sessionToken(r)
@@ -155,9 +156,11 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 }
 
 // sessionTokenHash returns the hash of the current request's session token,
-// put there by LoadSession; ok is false without a session. It is for the
-// password change (PATCH /me, build step 7), which keeps this session while
-// ending the fan's others. The token itself is never kept in the context.
+// put there by LoadSession; ok is false without a session. The token itself
+// is never kept in the context. It was meant for the password change to
+// keep this session while ending the others; since the change ends every
+// session (decided 2026-11-28, D10), nothing uses it yet. Kept for a later
+// "log out my other devices" (docs/open-items.md).
 func sessionTokenHash(ctx context.Context) (hash []byte, ok bool) {
 	hash, ok = ctx.Value(tokenHashKey).([]byte)
 	return hash, ok

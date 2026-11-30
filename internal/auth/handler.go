@@ -234,3 +234,60 @@ func clearSessionCookie(w http.ResponseWriter) {
 		SameSite: http.SameSiteStrictMode,
 	})
 }
+
+// updateMeRequest is PATCH /me's body. A field left out (nil) is kept.
+// Email is only there to be refused: changing it waits for email
+// verification (decided 2026-11-28). It has no Validate: every rule is in
+// the service (Service.UpdateMe), which reports all problems at once.
+type updateMeRequest struct {
+	FirstName       *string `json:"first_name"`
+	LastName        *string `json:"last_name"`
+	Email           *string `json:"email"`
+	NewPassword     *string `json:"new_password"`
+	CurrentPassword *string `json:"current_password"`
+}
+
+// Me handles GET /api/v1/me: 200 and the logged-in fan's account. The route
+// is behind RequireUser, which answers 401 without a session; the check here
+// only guards against a route mounted without it.
+func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
+	userID, ok := reqctx.UserID(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, errUnauthenticated)
+		return
+	}
+	user, err := h.service.Me(r.Context(), userID)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, userResponse{User: user})
+}
+
+// UpdateMe handles PATCH /api/v1/me: 200 and the updated account. A
+// password change also sends a new session cookie: every session of the
+// fan has ended, this one included (decided 2026-11-28).
+func (h *Handler) UpdateMe(w http.ResponseWriter, r *http.Request) {
+	userID, ok := reqctx.UserID(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, errUnauthenticated)
+		return
+	}
+	req, err := httpx.DecodeJSON[updateMeRequest](w, r)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	result, err := h.service.UpdateMe(r.Context(), userID, UpdateMeInput{
+		FirstName: req.FirstName, LastName: req.LastName, Email: req.Email,
+		NewPassword: req.NewPassword, CurrentPassword: req.CurrentPassword,
+	})
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if result.Token != "" {
+		h.setSessionCookie(w, result)
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, userResponse{User: result.User})
+}

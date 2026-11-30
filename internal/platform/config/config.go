@@ -88,6 +88,12 @@ type RateLimitConfig struct {
 	// Anonymous: every request counts, successful or not.
 	Signup ratelimit.Rule // (RATE_LIMIT_SIGNUP)
 	Login  ratelimit.Rule // (RATE_LIMIT_LOGIN)
+	// PasswordChange limits each user's password change attempts (PATCH /me
+	// with new_password) that ran argon2, right or wrong: each costs two
+	// argon2 hashes, and a success resets the current-password lockout, so
+	// without it a few accounts could keep every hashing slot busy (decided
+	// 2026-11-28, after review; 20/1h since 2026-11-30).
+	PasswordChange ratelimit.Rule // (RATE_LIMIT_PASSWORD_CHANGE)
 	// KeySecret is the HMAC key for emails in rate limit keys (the login
 	// lockout), so the limits Redis holds no addresses (decided 2026-11-22,
 	// B5). Required with RedisURL; without it, nil, and main makes a random
@@ -262,6 +268,7 @@ func Load() (Config, error) {
 
 	cfg.RateLimit.Signup = getRule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
 	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
+	cfg.RateLimit.PasswordChange = getRule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
 	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
 		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 

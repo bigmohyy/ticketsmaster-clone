@@ -1,0 +1,15 @@
+$kind: http-request
+description: "Without a session, /me answers 401. The cookie is sent empty on purpose: Postman's cookie jar would otherwise add the fan's session."
+url: "{{base_url}}/api/v1/me"
+method: GET
+headers:
+  Cookie: "__Host-session="
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('401 unauthenticated', () => {
+          pm.response.to.have.status(401);
+          pm.expect(pm.response.json().error.code).to.eql('unauthenticated');
+      });
+    language: text/javascript
+order: 9100

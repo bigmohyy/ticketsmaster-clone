@@ -51,7 +51,7 @@ func newServiceTest(t *testing.T) serviceTest {
 		t.Fatal(err)
 	}
 	hasher := newPasswordHasher(cheapParams, 4)
-	svc, err := NewService(repo, sessions, hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100), testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+	svc, err := NewService(repo, sessions, hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100), testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +300,31 @@ func TestTheRightPasswordOnTheLastAttemptLogsIn(t *testing.T) {
 	}
 }
 
+// Twelve wrong logins in a row for one account from one IP: exactly 5
+// passwords are compared (4 answer 401, the 5th login_locked), and the
+// other 7 are refused by the peek, before any hashing.
+func TestTwelveTriesFromOneIPCompareFive(t *testing.T) {
+	st := newServiceTest(t)
+	email := uniqueEmail("twelve")
+	st.signup(t, email)
+	compared := st.hasher.compared.Load()
+	var codes []string
+	for range 12 {
+		_, err := st.svc.Login(ctx, LoginInput{Email: email, Password: "a wrong password", Client: "203.0.113.7"})
+		codes = append(codes, errCode(err))
+	}
+	if n := st.hasher.compared.Load() - compared; n != 5 {
+		t.Errorf("%d passwords compared, want 5", n)
+	}
+	want := []string{"invalid_credentials", "invalid_credentials", "invalid_credentials", "invalid_credentials"}
+	for range 8 {
+		want = append(want, "login_locked")
+	}
+	if strings.Join(codes, ",") != strings.Join(want, ",") {
+		t.Errorf("answers %v, want 4 invalid_credentials then 8 login_locked", codes)
+	}
+}
+
 // The review's burst: 30 parallel wrong logins for one email from one IP.
 // Each is counted before any hashing, so exactly 5 passwords are compared
 // (4 answer 401, the 5th login_locked) and the other 25 are refused at
@@ -331,7 +356,7 @@ func TestLoginBurstComparesAtMostTheAllowedPasswords(t *testing.T) {
 				// 30 slots: no server_busy, so the lockout is the only limit.
 				hasher := newPasswordHasher(cheapParams, 30)
 				// One store for both is fine here: nothing fills it.
-				svc, err := NewService(repo, sessions, hasher, lockout, lockout, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+				svc, err := NewService(repo, sessions, hasher, lockout, lockout, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -465,15 +490,9 @@ func TestResetAndRefundIgnoreTheRequestsCancellation(t *testing.T) {
 	if _, err := st.svc.Login(reqCtx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"}); err != nil {
 		t.Fatal(err)
 	}
-	var releases []func()
-	for range 4 {
-		release, _ := st.hasher.acquire()
-		releases = append(releases, release)
-	}
+	release := fillHasher(t, st.hasher)
 	_, _ = st.svc.Login(reqCtx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7"}) // busy: refunded
-	for _, release := range releases {
-		release()
-	}
+	release()
 	if spy.resetCancellable || spy.refundCancellable {
 		t.Errorf("cancellable: reset %v, refund %v; want neither", spy.resetCancellable, spy.refundCancellable)
 	}
@@ -497,6 +516,30 @@ func TestSuccessfulLoginResetsTheLockout(t *testing.T) {
 	}
 }
 
+// Busy answers refund both counts on the real limits Redis too: the
+// refunds to 0 delete the keys, so none is left (skipped without
+// RATE_LIMIT_REDIS_URL).
+func TestLoginWhenHashingIsBusyLeavesNoRedisKey(t *testing.T) {
+	st := newServiceTest(t)
+	store := testRedisLockout(t)
+	svc, err := NewService(st.repo, st.sessions, st.hasher, store, store, testPolicy,
+		[]byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	email := uniqueEmail("busy-redis")
+	st.signup(t, email)
+	release := fillHasher(t, st.hasher)
+	for range 3 {
+		if _, err := svc.Login(ctx, LoginInput{Email: email, Password: "a wrong password", Client: "203.0.113.7"}); errCode(err) != "server_busy" {
+			t.Fatalf("err = %v, want server_busy", err)
+		}
+	}
+	release()
+	assertNoRedisKey(t, "ratelimit:"+lockoutRuleName+":v1:"+svc.lockoutKey(email, "203.0.113.7"))
+	assertNoRedisKey(t, "ratelimit:"+challengeRuleName+":v1:"+svc.emailKey(email))
+}
+
 // With every hashing slot busy, login answers server_busy at once, and the
 // attempt is refunded: no password was checked, so it doesn't count.
 func TestLoginWhenHashingIsBusy(t *testing.T) {
@@ -504,11 +547,7 @@ func TestLoginWhenHashingIsBusy(t *testing.T) {
 	email := uniqueEmail("busy")
 	st.signup(t, email)
 
-	var releases []func()
-	for range 4 { // all of the test hasher's slots
-		release, _ := st.hasher.acquire()
-		releases = append(releases, release)
-	}
+	release := fillHasher(t, st.hasher)
 	for range 6 {
 		_, err := st.svc.Login(ctx, LoginInput{Email: email, Password: "a wrong password", Client: "203.0.113.7"})
 		if errCode(err) != "server_busy" {
@@ -520,9 +559,7 @@ func TestLoginWhenHashingIsBusy(t *testing.T) {
 	if _, err := st.svc.Login(ctx, LoginInput{Email: uniqueEmail("nobody"), Password: "a password", Client: "203.0.113.7"}); errCode(err) != "server_busy" {
 		t.Errorf("unknown email while busy: %v, want server_busy (it must do the same work)", err)
 	}
-	for _, release := range releases {
-		release()
-	}
+	release()
 	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
 		t.Errorf("%d attempts left counted after 6 busy answers, want 0 (refunded)", n)
 	}
@@ -612,6 +649,39 @@ func TestLoginRefundsWhenTheSessionFails(t *testing.T) {
 	}
 }
 
+// testChangeLimit is the password-change limit at its defaults
+// (RATE_LIMIT_PASSWORD_CHANGE 20/1h; the current-password lockout follows
+// testPolicy, 5/15m), with stores of its own.
+func testChangeLimit() PasswordChangeLimit {
+	return PasswordChangeLimit{Changes: ratelimit.NewMemoryCeiling(100), Checks: ratelimit.NewMemoryCeiling(100),
+		Rule: ratelimit.Rule{Limit: 20, Per: time.Hour}}
+}
+
+// fillHasher takes every free slot of h, so hashing answers busy, and
+// returns a release that frees them (safe to call twice). t.Cleanup frees
+// them too, so a test that stops early never leaves the hasher full.
+func fillHasher(t *testing.T, h *PasswordHasher) (release func()) {
+	t.Helper()
+	var releases []func()
+	for {
+		r, err := h.acquire()
+		if err != nil {
+			break // every slot taken
+		}
+		releases = append(releases, r)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			for _, r := range releases {
+				r()
+			}
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
 // failingAttempts is a Lockout whose Attempt always fails.
 type failingAttempts struct{ ratelimit.Lockout }
 
@@ -625,7 +695,7 @@ func (failingAttempts) Attempt(context.Context, ratelimit.LockoutRule, string) (
 func TestLoginRefundsTheLockoutWhenTheCeilingFails(t *testing.T) {
 	st := newServiceTest(t)
 	svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(100),
-		failingAttempts{ratelimit.NewMemoryCeiling(100)}, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+		failingAttempts{ratelimit.NewMemoryCeiling(100)}, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,15 +730,9 @@ func TestBusyRehashKeepsTheLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var releases []func()
-	for range 4 {
-		release, _ := st.hasher.acquire()
-		releases = append(releases, release)
-	}
+	release := fillHasher(t, st.hasher)
 	verified := st.svc.rehash(ctx, account, goodPassword)
-	for _, release := range releases {
-		release()
-	}
+	release()
 
 	if verified != oldHash {
 		t.Errorf("rehash returned another hash while busy, want the old one")
@@ -768,7 +832,7 @@ func TestLockoutKeyHidesTheEmail(t *testing.T) {
 	if key != st.svc.lockoutKey("fan@example.com", "203.0.113.7") {
 		t.Error("the key isn't stable")
 	}
-	other, _ := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(1), ratelimit.NewMemoryLockout(1), testPolicy, []byte(strings.Repeat("x", 32)), nil)
+	other, _ := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(1), ratelimit.NewMemoryLockout(1), testPolicy, []byte(strings.Repeat("x", 32)), nil, testChangeLimit())
 	if other.lockoutKey("fan@example.com", "203.0.113.7") == key {
 		t.Error("another secret gives the same key: it isn't keyed")
 	}
@@ -791,7 +855,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 }
 
 func TestNewServiceRefusesAShortSecret(t *testing.T) {
-	if _, err := NewService(nil, nil, nil, nil, nil, testPolicy, make([]byte, 31), nil); err == nil {
+	if _, err := NewService(nil, nil, nil, nil, nil, testPolicy, make([]byte, 31), nil, testChangeLimit()); err == nil {
 		t.Error("a 31-byte secret was accepted")
 	}
 }
@@ -819,7 +883,7 @@ func newCeilingTest(t *testing.T, challenges ChallengeVerifier) serviceTest {
 	st := newServiceTest(t)
 	policy := testPolicy
 	policy.ChallengeFailures = 3
-	svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100), policy, []byte(strings.Repeat("k", 32)), challenges)
+	svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100), policy, []byte(strings.Repeat("k", 32)), challenges, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -834,7 +898,7 @@ func newCeilingTest(t *testing.T, challenges ChallengeVerifier) serviceTest {
 func TestChallengeCeilingHasItsOwnStore(t *testing.T) {
 	st := newServiceTest(t)
 	lockout, ceiling := ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100)
-	svc, err := NewService(st.repo, st.sessions, st.hasher, lockout, ceiling, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+	svc, err := NewService(st.repo, st.sessions, st.hasher, lockout, ceiling, testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -875,7 +939,7 @@ func TestUnknownEmailLeavesNoCeilingCount(t *testing.T) {
 			st := newServiceTest(t)
 			ceiling := newStore(t)
 			svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(100), ceiling,
-				testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+				testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -945,7 +1009,7 @@ func TestMadeUpEmailFloodKeepsTheVictimsCeiling(t *testing.T) {
 	policy.ChallengeFailures = 3
 	ceiling := ratelimit.NewMemoryCeiling(5)
 	svc, err := NewService(st.repo, st.sessions, st.hasher, ratelimit.NewMemoryLockout(1000), ceiling,
-		policy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+		policy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -978,7 +1042,7 @@ func TestUnknownEmailLeavesNoLockoutKey(t *testing.T) {
 			st := newServiceTest(t)
 			lockout := newStore(t)
 			svc, err := NewService(st.repo, st.sessions, st.hasher, lockout, ratelimit.NewMemoryCeiling(100),
-				testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+				testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1005,7 +1069,7 @@ func TestMadeUpEmailFloodKeepsARealLockout(t *testing.T) {
 	st := newServiceTest(t)
 	lockout := ratelimit.NewMemoryLockout(5)
 	svc, err := NewService(st.repo, st.sessions, st.hasher, lockout, ratelimit.NewMemoryCeiling(100),
-		testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+		testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1060,7 +1124,7 @@ func TestLockedLoginReadsNoPostgres(t *testing.T) {
 	st := newServiceTest(t)
 	counter := &countingDB{Conn: st.tx}
 	svc, err := NewService(NewRepository(counter), st.sessions, st.hasher, ratelimit.NewMemoryLockout(100), ratelimit.NewMemoryCeiling(100),
-		testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{})
+		testPolicy, []byte(strings.Repeat("k", 32)), DevChallenges{}, testChangeLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,6 +1208,46 @@ func TestChallengeCeilingRefusalsAreRefunded(t *testing.T) {
 	if n := st.attemptsSoFar(t, email, "203.0.113.7"); n != 0 {
 		t.Errorf("%d attempts left on the email + IP after 10 refusals, want 0", n)
 	}
+	if n := st.ceilingSoFar(t, email); n != 3 {
+		t.Errorf("the ceiling holds %d attempts after 10 refusals, want 3 (the refusals refunded)", n)
+	}
+}
+
+// A verifier that hangs is refused once the check's own deadline passes:
+// login_challenge_required (fail closed), in about that deadline, not the
+// request's.
+func TestChallengeVerifierThatHangs(t *testing.T) {
+	st := newCeilingTest(t, hangingChallenges{})
+	st.svc.challengeTimeout = 50 * time.Millisecond
+	email := uniqueEmail("hangs")
+	st.signup(t, email)
+	st.failFromManyIPs(t, email, 3)
+	logs := captureLogs(t)
+
+	// The request has its own 3s deadline, like REQUEST_TIMEOUT: without
+	// the check's own one, the login would wait until then, and fail this
+	// test in seconds rather than hang it.
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := st.svc.Login(reqCtx, LoginInput{Email: email, Password: goodPassword, Client: "203.0.113.7", ChallengeToken: "t"})
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %s, want about the 50ms deadline", took)
+	}
+	if errCode(err) != "login_challenge_required" {
+		t.Errorf("err = %v, want login_challenge_required", err)
+	}
+	if !strings.Contains(logs.String(), "login challenge check failed") {
+		t.Errorf("log %q, want the failed check", logs.String())
+	}
+}
+
+// hangingChallenges never answers until its context ends.
+type hangingChallenges struct{}
+
+func (hangingChallenges) Verify(ctx context.Context, _ string, _ netip.Addr) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
 }
 
 // The ceiling counts the email after normalizing it, so case and spaces
@@ -1206,7 +1310,6 @@ func TestChallengeVerifierUse(t *testing.T) {
 	}
 }
 
-// NewService needs a usable challenge ceiling.
 // deadlineChallenges records the deadline its Verify was given.
 type deadlineChallenges struct {
 	deadline    time.Time
@@ -1236,6 +1339,7 @@ func TestChallengeVerifierHasItsOwnDeadline(t *testing.T) {
 	}
 }
 
+// NewService needs a usable challenge ceiling.
 func TestNewServiceNeedsAChallengeCeiling(t *testing.T) {
 	for name, policy := range map[string]LockoutPolicy{
 		"no failures": {Failures: 5, Duration: time.Minute, ChallengeWindow: time.Hour},
@@ -1245,7 +1349,7 @@ func TestNewServiceNeedsAChallengeCeiling(t *testing.T) {
 		"no lockout failures":         {Duration: time.Minute, ChallengeFailures: 100, ChallengeWindow: time.Hour},
 		"a sub-second lockout window": {Failures: 5, Duration: 500 * time.Millisecond, ChallengeFailures: 100, ChallengeWindow: time.Hour},
 	} {
-		if _, err := NewService(nil, nil, nil, nil, nil, policy, make([]byte, 32), nil); err == nil {
+		if _, err := NewService(nil, nil, nil, nil, nil, policy, make([]byte, 32), nil, testChangeLimit()); err == nil {
 			t.Errorf("%s: no error, want the policy refused", name)
 		}
 	}

@@ -2,11 +2,14 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-11-28 (step 3, build step 6, cleanup of the remaining findings).
+Last updated: 2026-11-30 (step 3, build step 7: the final password-change limits).
 
 ## Review findings, not fixed yet
 
-None.
+| Item | Where | Notes |
+|---|---|---|
+| Untested: `MarkDeleted` failing after a password change | `internal/auth/me.go` | Same accepted risk as logout-all: a cached entry can live up to 5 minutes. |
+| `PATCH /me` through the real router (`RequireUser`, `CheckOrigin`) is only covered by Postman | `internal/server` | A router-level test would cover it in `go test`. |
 
 ## Deferred work
 
@@ -14,11 +17,13 @@ None.
 |---|---|---|
 | Build the Cloudflare Turnstile verifier | Before the first deploy | Production refuses to start without it (`loginChallenges` in `cmd/api`). |
 | A per-IP limit in memory in front of `ClientLimit`; revisit the accepted cost of the global-limit order | Phase 2, with k6 | `docs/api-design.md` "Rate limits". |
+| Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Build step 7: `GET /me`, `PATCH /me` | Next build step | Step 3. |
+| Build step 8: the worker's hourly expired-session cleanup | Next build step | Step 3; then build step 9 (docs, the full Postman run). |
+| Email change, with email verification | With password reset | `PATCH /me` refuses `email` until then (`email_change_unavailable`, decided 2026-11-28). |
 | Narrow cache warming to high-demand events | Phase 3 | It warms every event opening soon until then. |
-| Postman: about 7 signups per run against `RATE_LIMIT_SIGNUP` 10/1h per IP | Accepted for now | A second full run within the hour gets 429. Run the API with a higher limit for that process, or wait. |
+| Postman: about 7 signups per run against `RATE_LIMIT_SIGNUP` 10/1h per IP | Accepted for now | A second full run within the hour gets 429; documented in the collection. Run the API with a higher limit for that process, or wait. |
 
 ## Open design decisions (argued in `docs/api-design.md`)
 
@@ -26,10 +31,53 @@ None.
 - Held tickets look sold out (decide in step 4, holds).
 - Artists and teams: created by organizers or a platform admin.
 - `/me` for orders and tickets, or `/me/orders` and `/me/tickets`.
-- Password reset.
+- Password reset (with email verification, then email change).
+- **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-11-28)
+## Closed in the last round (2026-11-30, the final password-change limits)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 10 mutations of `me.go` and `service.go`, each caught by a test (named below).
+
+- **Two counters, two jobs.** `password_check`: 5 wrong current passwords per 15 minutes. The change-attempt limit: **20 per hour** (`RATE_LIMIT_PASSWORD_CHANGE`, default `20/1h`), every attempt that ran argon2, right or wrong; message "Too many password change attempts." Tests: `TestPasswordChangeLimit` (20 succeed, the 21st is refused before any hashing; mutation "no limit" caught), `TestLoadRateLimits` and `TestLoadAuthDefaults` (the defaults 20/1h and 5/15m).
+- **Refunds only when no argon2 ran**: busy at the first hash, the check already locked, a database error before the check, the request cancelled before any work (refunded under `context.WithoutCancel`). Once the current password is compared, the attempt counts. Test: `TestPasswordChangeLimitRefundsOnlyWhenNothingWasHashed`, one subtest per case (5 refunded, 4 counted: wrong password, busy at the new hash, a database error after the check, a conflict); mutations "refund after the new hash", "after a write error", "after a conflict", "no refund before the check", "no refund when cancelled" each caught.
+- **Never reset**, not by a success, not by logout-all. **Logout-all resets nothing**: the `password_check` reset, `endedOwn` and `LogoutAll`'s token argument are gone. After a theft, logout-all ends the thief's cookie at once; the fan waits at most 15 minutes to change the password. Test: `TestLogoutAllResetsNothing`, at the default limits (the limit-10 workaround is gone); mutation "logout-all resets" caught.
+- **The retry's re-check is exempt from the lockout** (the same password, only after the first check succeeded, at most once). Test: `TestPasswordChangeAfterAReHash` asserts no attempt is left; mutation "re-check counted" caught.
+- **Each counter has its own memory table** (`NewMemoryCeiling`: never evicts a count at its limit). `docs/api-design.md` "Rate limits" lists every memory table.
+- **Store errors fail closed** for both counters, like login's lockout. Test: `TestPasswordChangeLimitFailsClosed`; mutation "fail open" caught.
+- **A commit whose result is unknown:** the sessions `deleteUser` listed are always marked deleted. Test: `TestPasswordChangeMarksSessionsWhenTheCommitIsUnknown` (a commit that succeeds but reports an error); mutation "mark only on success" caught.
+- **Accepted:** the new password is checked against the names validation read, not a name another tab changes in between (noted in `writePasswordChange` and 3.5).
+- **`PATCH /me` has no `Validate()`**: the exception and its reason are in `CLAUDE.md`'s architecture rules.
+- Tests use `fillHasher` (`t.Cleanup` frees the hashing slots even when a test stops early) instead of hand-made slot loops; `testChangeLimit` is the default 20/1h.
+- `TestCheckRedisServersDifferLogsOnlyTheRealError` (timed out once on 2026-11-29 under the full `-race` run: the cache client's 200 ms per call, dial included): it opens the connection first and retries a check whose cache call timed out. It passed every full run since; add it back here if it fails again.
+- Docs: D9's signature (`LogoutAll(ctx, userID)`) is true again; review labels replaced by dates; `.env.example` describes the final rule.
+
+## Closed earlier (2026-11-29, two review rounds of build step 7)
+
+- The password-change limit became a lockout count instead of a token bucket, in a memory table of its own; its refund rule was narrowed to "no argon2 ran". A logout-all reset was built, then dropped on 2026-11-30 (a stale cached cookie could trigger it again and again; resetting the change count let a fan loop change, logout-all, login).
+- Invalid requests never reach the limit (`TestPasswordChangeLimitIgnoresInvalidRequests`; counting before validation now fails it).
+- The password change returns the names read inside the transaction; the 409 claims only that the account changed again; an account gone on the retry is 401, not 500.
+- The refund log says "lockout refund failed" (the rule field names which); the `TestLoginWhenHashingIsBusy` comment back above its test; two stale comments in `me_test.go`; the stale Redis sizing (decision 8, `docker-compose.yml`) marked for Phase 2; three hashes with the retry.
+
+## Closed earlier (2026-11-28, the first review of build step 7)
+
+- No daily ceiling on wrong current passwords (decided 2026-11-28, option A): then about 120 guesses a day; with the final limits of 2026-11-30 (5 per 15 minutes, 20 attempts an hour), about 480. Accepted against the 15-character minimum and the blocklist; logout-all ends a cookie-only thief.
+- `CLAUDE.md` stays local, in `.gitignore` (the owner's choice, 2026-11-28): its updates are for the working sessions, not the repository.
+
+- Password changes limited per user (`RATE_LIMIT_PASSWORD_CHANGE`, then 5/1h): before any hashing, not reset by a success (a lockout count since 2026-11-29, 20/1h since 2026-11-30).
+- A re-hash during a password change no longer answers a false `wrong_current_password`: the hash is read and the current password checked again, once; a second change in between is 409 `password_change_conflict`.
+- `PATCH /me` validated in the service: every field problem at once, each under its own field.
+- `TestPasswordChangeOrderStopsARacingLogin` pins the statement order on the service (it fails with the delete moved first); the test-only `afterPasswordCheck` field is gone (a test `Conn` makes things happen inside the transaction instead).
+- Missing tests: the ceiling unchanged by challenge refusals; busy answers leave no key in Redis; 12 tries from one IP compare 5; a verifier that hangs. The `ChallengeVerifier` doc says errors must never contain the token.
+- `UpdateUserProfile` has no email parameter; stale comments and docs about the old password-change procedure; the misplaced test comments (`assertMarker` and three more); 3.5 notes the ~36 emails an hour per IP; stale text about counts per email, the lockout's INCR, 256mb, and changing `RATE_LIMIT_KEY_SECRET`; the session_reads pointer; per-server Redis sizing; the Postman notes.
+- `main` logs only the Redis error that happened (no `<nil>`); long comment lines rewrapped; `redisx_test.go` formatted.
+
+## Closed earlier (2026-11-28, build step 7)
+
+- `GET /me` and `PATCH /me`, with the decisions agreed before building: a per-user lockout on wrong current passwords (1A), no email change for now, every session ended on a password change with a new cookie (4B), 400 for an empty `PATCH` (5A) and for the same password (6A).
+- `ChangeUserPassword`: a password change writes only over the hash it checked, so a change racing another device's change can't overwrite it.
+
+## Closed earlier on 2026-11-28
 
 - Micro-cache: expired entries swept every minute (`EventMicroCache.RunCleanup`), with tests.
 - Flaky `TestRedisRefillsOverTime`: one token a second instead of every 100 ms (Redis keeps its own clock, so no fake clock); passed 20 runs in a row under `-race`.

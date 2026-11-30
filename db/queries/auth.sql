@@ -49,7 +49,7 @@ WHERE
 
 -- name: GetUserPasswordHash :one
 -- GetUserPasswordHash is for PATCH /me, which checks the current password
--- before changing the email or the password.
+-- before changing the password.
 SELECT
   password_hash
 FROM
@@ -58,12 +58,12 @@ WHERE
   user_id = sqlc.arg (user_id);
 
 -- name: UpdateUserProfile :one
--- UpdateUserProfile changes the fields that are given (not NULL) and keeps
--- the others. A new email that another account has fails with a unique
--- violation on users_email_key, like signup.
+-- UpdateUserProfile changes the names that are given (not NULL) and keeps
+-- the others. It never changes the email: changing it waits for email
+-- verification (decided 2026-11-28), so the query has no email parameter
+-- to misuse until then.
 UPDATE users
 SET
-  email = coalesce(sqlc.narg (email), email),
   first_name = coalesce(sqlc.narg (first_name), first_name),
   last_name = coalesce(sqlc.narg (last_name), last_name),
   updated_at = now()
@@ -77,22 +77,42 @@ RETURNING
   created_at;
 
 -- name: UpdateUserPasswordHash :execrows
--- UpdateUserPasswordHash stores the hash of a new password (a password
--- change). A login re-hashing the same password uses RehashUserPassword.
---
--- A password change must run, in ONE transaction at READ COMMITTED (what
--- database.WithTx uses): first this update, then DeleteOtherUserSessions.
--- Only then can no login with the old password keep a session (see
--- CreateSession): the update's row lock makes a racing CreateSession wait
--- and find the new hash, and the delete, running after it, sees any
--- session committed before. Deleting first, or REPEATABLE READ (whose
--- delete would use a snapshot from before such a session), lets one survive.
+-- UpdateUserPasswordHash stores a hash unconditionally. The API doesn't
+-- use it: a password change uses ChangeUserPassword (only over the hash it
+-- checked), a login's re-hash RehashUserPassword. Tests use it to change a
+-- password behind the service's back (docs/open-items.md: keep or remove).
 UPDATE users
 SET
   password_hash = sqlc.arg (password_hash),
   updated_at = now()
 WHERE
   user_id = sqlc.arg (user_id);
+
+-- name: ChangeUserPassword :execrows
+-- ChangeUserPassword stores the hash of a new password (PATCH /me), only
+-- while old_hash, the one the current password was just checked against,
+-- is still the stored one. If another password change landed in between,
+-- 0 rows change, and the caller must not go on: it would overwrite that
+-- change with a password checked against a hash that is gone.
+--
+-- The password change must run, in ONE transaction at READ COMMITTED
+-- (what database.WithTx uses): first this update, then DeleteUserSessions,
+-- then the new session's CreateSession. Only then can no login with the old
+-- password keep a session (see CreateSession): the update's row lock makes
+-- a racing CreateSession wait and find the new hash, and the delete,
+-- running after it, sees any session committed before. Deleting first, or
+-- REPEATABLE READ (whose delete would use a snapshot from before such a
+-- session), lets one survive. Its row lock is taken first, so the new
+-- session's FOR SHARE read in the same transaction can't deadlock with it.
+-- TestPasswordChangeOrderStopsARacingLogin checks the service keeps this
+-- order.
+UPDATE users
+SET
+  password_hash = sqlc.arg (new_hash),
+  updated_at = now()
+WHERE
+  user_id = sqlc.arg (user_id)
+  AND password_hash = sqlc.arg (old_hash);
 
 -- name: RehashUserPassword :execrows
 -- RehashUserPassword replaces old_hash, which a login has just verified,
@@ -207,12 +227,11 @@ RETURNING
   token_hash;
 
 -- name: DeleteOtherUserSessions :many
--- DeleteOtherUserSessions ends every session of the user except keep (the
--- one changing the password). It returns the deleted hashes, like
--- DeleteUserSessions.
---
--- In a password change it runs after UpdateUserPasswordHash, in the same
--- transaction: see the order there.
+-- DeleteOtherUserSessions ends every session of the user except keep. It
+-- returns the deleted hashes, like DeleteUserSessions. The API doesn't use
+-- it since the password change ends every session (decided 2026-11-28);
+-- kept for a later "log out my other devices" (docs/open-items.md: keep or
+-- remove).
 --
 -- IS DISTINCT FROM, not <>: with a nil keep (a bug in the caller), <> would
 -- compare with NULL, match nothing, and silently end no session at all.

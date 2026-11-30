@@ -1,0 +1,21 @@
+$kind: http-request
+description: "Changing the email waits for email verification (decided 2026-11-28): with no email sent, a typo would lock the fan out."
+url: "{{base_url}}/api/v1/me"
+method: PATCH
+headers:
+  Content-Type: application/json
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{session_token}}"
+body:
+  type: json
+  content: |-
+    {"email": "new-{{$timestamp}}@example.com"}
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 email_change_unavailable', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('email_change_unavailable');
+      });
+    language: text/javascript
+order: 9300

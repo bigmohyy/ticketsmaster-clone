@@ -1,0 +1,17 @@
+$kind: http-request
+description: "The logged-in fan's own account. Identity comes from the session, never the URL."
+url: "{{base_url}}/api/v1/me"
+method: GET
+headers:
+  Cookie: "__Host-session={{session_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 and the fan, without any password field', () => {
+          pm.response.to.have.status(200);
+          const user = pm.response.json().user;
+          pm.expect(user.email).to.eql(pm.collectionVariables.get('fan_email'));
+          pm.expect(user).to.have.all.keys('user_id', 'email', 'first_name', 'last_name', 'created_at');
+      });
+    language: text/javascript
+order: 9000

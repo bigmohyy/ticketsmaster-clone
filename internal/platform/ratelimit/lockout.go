@@ -139,11 +139,12 @@ func NewMemoryLockout(maxKeys int) *MemoryLockout {
 }
 
 // NewMemoryCeiling returns an empty lockout holding at most maxKeys keys,
-// for long windows whose counts matter more than their ends: the login
-// challenge ceiling (24 hours). When it is full, it drops the window with
-// the fewest attempts among a few sampled, and never one at or over its
-// rule's Failures (decided 2026-11-27, after review): a count that reached
-// the ceiling is the one protecting an account under attack. If every
+// for counts that must not be evicted at their limit: the login challenge
+// ceiling (24 hours), the password-change limit (1 hour) and the
+// current-password lockout (15 minutes). When it is full, it drops the
+// window with the fewest attempts among a few sampled, and never one at or
+// over its rule's Failures (decided 2026-11-27, after review): a count that
+// reached the ceiling is the one protecting an account under attack. If every
 // window sampled is at the ceiling, the new key isn't stored: its attempt
 // is reported as a first one, so that key isn't counted while the table is
 // full of accounts under attack. Start RunCleanup alongside it.

@@ -76,8 +76,8 @@ func TestGoRedisDialFailuresAreDebugOnly(t *testing.T) {
 	tests := map[string]slog.Level{
 		// The exact line go-redis v9.23 logs (internal/pool/pool.go).
 		"redis: connection pool: failed to dial after 1 attempts: dial tcp [::1]:6380: connectex: refused": slog.LevelDebug,
-		"redis: failed to close connection: use of closed network connection":                                 slog.LevelWarn,
-		"redis: re-authentication failed: WRONGPASS":                                                          slog.LevelWarn,
+		"redis: failed to close connection: use of closed network connection":                              slog.LevelWarn,
+		"redis: re-authentication failed: WRONGPASS":                                                       slog.LevelWarn,
 	}
 	for msg, want := range tests {
 		if got := logLevel(msg); got != want {

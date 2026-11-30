@@ -186,15 +186,9 @@ func TestLoginEndpointRefusals(t *testing.T) {
 		t.Errorf("an over-long password: status %d, body %s; want 400 on the password", long.Code, long.Body)
 	}
 
-	var releases []func()
-	for range 4 { // all of the test hasher's slots
-		release, _ := st.hasher.acquire()
-		releases = append(releases, release)
-	}
+	release := fillHasher(t, st.hasher)
 	busy := call(h.Login, login, "")
-	for _, release := range releases {
-		release()
-	}
+	release()
 	if busy.Code != http.StatusTooManyRequests || !strings.Contains(busy.Body.String(), `"server_busy"`) {
 		t.Errorf("hashing busy: status %d, body %s; want 429 server_busy", busy.Code, busy.Body)
 	}

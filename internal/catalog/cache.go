@@ -114,9 +114,10 @@ const layoutRefreshBelow = 12 * time.Hour
 // fan's GET /layouts caches the layout without its sections, so a fresh
 // layout key doesn't mean the sections are cached. Only RefreshLayout
 // writes the marker, right after the layout and every section were all
-// written, so a fresh marker does. If Redis evicted one section later (LFU), the first
-// request needing it reloads it; if it evicted the marker, everything is
-// reloaded, the safe direction. If the TTL can't be read, it reloads too.
+// written, so a fresh marker does. If Redis evicted one section later
+// (LFU), the first request needing it reloads it; if it evicted the
+// marker, everything is reloaded, the safe direction. If the TTL can't be
+// read, it reloads too.
 func (c *CachedStore) WarmLayout(ctx context.Context, layoutID int64) (reloaded bool, err error) {
 	left, found, err := c.cache.TTL(ctx, layoutWarmMarkerKey(layoutID))
 	if err == nil && found && left >= layoutRefreshBelow {

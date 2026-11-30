@@ -10,6 +10,47 @@ import (
 	"time"
 )
 
+const changeUserPassword = `-- name: ChangeUserPassword :execrows
+UPDATE users
+SET
+  password_hash = $1,
+  updated_at = now()
+WHERE
+  user_id = $2
+  AND password_hash = $3
+`
+
+type ChangeUserPasswordParams struct {
+	NewHash string
+	UserID  int64
+	OldHash string
+}
+
+// ChangeUserPassword stores the hash of a new password (PATCH /me), only
+// while old_hash, the one the current password was just checked against,
+// is still the stored one. If another password change landed in between,
+// 0 rows change, and the caller must not go on: it would overwrite that
+// change with a password checked against a hash that is gone.
+//
+// The password change must run, in ONE transaction at READ COMMITTED
+// (what database.WithTx uses): first this update, then DeleteUserSessions,
+// then the new session's CreateSession. Only then can no login with the old
+// password keep a session (see CreateSession): the update's row lock makes
+// a racing CreateSession wait and find the new hash, and the delete,
+// running after it, sees any session committed before. Deleting first, or
+// REPEATABLE READ (whose delete would use a snapshot from before such a
+// session), lets one survive. Its row lock is taken first, so the new
+// session's FOR SHARE read in the same transaction can't deadlock with it.
+// TestPasswordChangeOrderStopsARacingLogin checks the service keeps this
+// order.
+func (q *Queries) ChangeUserPassword(ctx context.Context, arg ChangeUserPasswordParams) (int64, error) {
+	result, err := q.db.Exec(ctx, changeUserPassword, arg.NewHash, arg.UserID, arg.OldHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const createSession = `-- name: CreateSession :execrows
 INSERT INTO
   sessions (
@@ -200,12 +241,11 @@ type DeleteOtherUserSessionsParams struct {
 	Keep   []byte
 }
 
-// DeleteOtherUserSessions ends every session of the user except keep (the
-// one changing the password). It returns the deleted hashes, like
-// DeleteUserSessions.
-//
-// In a password change it runs after UpdateUserPasswordHash, in the same
-// transaction: see the order there.
+// DeleteOtherUserSessions ends every session of the user except keep. It
+// returns the deleted hashes, like DeleteUserSessions. The API doesn't use
+// it since the password change ends every session (decided 2026-11-28);
+// kept for a later "log out my other devices" (docs/open-items.md: keep or
+// remove).
 //
 // IS DISTINCT FROM, not <>: with a nil keep (a bug in the caller), <> would
 // compare with NULL, match nothing, and silently end no session at all.
@@ -396,7 +436,7 @@ WHERE
 `
 
 // GetUserPasswordHash is for PATCH /me, which checks the current password
-// before changing the email or the password.
+// before changing the password.
 func (q *Queries) GetUserPasswordHash(ctx context.Context, userID int64) (string, error) {
 	row := q.db.QueryRow(ctx, getUserPasswordHash, userID)
 	var password_hash string
@@ -481,16 +521,10 @@ type UpdateUserPasswordHashParams struct {
 	UserID       int64
 }
 
-// UpdateUserPasswordHash stores the hash of a new password (a password
-// change). A login re-hashing the same password uses RehashUserPassword.
-//
-// A password change must run, in ONE transaction at READ COMMITTED (what
-// database.WithTx uses): first this update, then DeleteOtherUserSessions.
-// Only then can no login with the old password keep a session (see
-// CreateSession): the update's row lock makes a racing CreateSession wait
-// and find the new hash, and the delete, running after it, sees any
-// session committed before. Deleting first, or REPEATABLE READ (whose
-// delete would use a snapshot from before such a session), lets one survive.
+// UpdateUserPasswordHash stores a hash unconditionally. The API doesn't
+// use it: a password change uses ChangeUserPassword (only over the hash it
+// checked), a login's re-hash RehashUserPassword. Tests use it to change a
+// password behind the service's back (docs/open-items.md: keep or remove).
 func (q *Queries) UpdateUserPasswordHash(ctx context.Context, arg UpdateUserPasswordHashParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateUserPasswordHash, arg.PasswordHash, arg.UserID)
 	if err != nil {
@@ -502,12 +536,11 @@ func (q *Queries) UpdateUserPasswordHash(ctx context.Context, arg UpdateUserPass
 const updateUserProfile = `-- name: UpdateUserProfile :one
 UPDATE users
 SET
-  email = coalesce($1, email),
-  first_name = coalesce($2, first_name),
-  last_name = coalesce($3, last_name),
+  first_name = coalesce($1, first_name),
+  last_name = coalesce($2, last_name),
   updated_at = now()
 WHERE
-  user_id = $4
+  user_id = $3
 RETURNING
   user_id,
   email,
@@ -517,7 +550,6 @@ RETURNING
 `
 
 type UpdateUserProfileParams struct {
-	Email     *string
 	FirstName *string
 	LastName  *string
 	UserID    int64
@@ -531,16 +563,12 @@ type UpdateUserProfileRow struct {
 	CreatedAt time.Time
 }
 
-// UpdateUserProfile changes the fields that are given (not NULL) and keeps
-// the others. A new email that another account has fails with a unique
-// violation on users_email_key, like signup.
+// UpdateUserProfile changes the names that are given (not NULL) and keeps
+// the others. It never changes the email: changing it waits for email
+// verification (decided 2026-11-28), so the query has no email parameter
+// to misuse until then.
 func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfileParams) (UpdateUserProfileRow, error) {
-	row := q.db.QueryRow(ctx, updateUserProfile,
-		arg.Email,
-		arg.FirstName,
-		arg.LastName,
-		arg.UserID,
-	)
+	row := q.db.QueryRow(ctx, updateUserProfile, arg.FirstName, arg.LastName, arg.UserID)
 	var i UpdateUserProfileRow
 	err := row.Scan(
 		&i.UserID,

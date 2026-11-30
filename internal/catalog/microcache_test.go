@@ -330,8 +330,6 @@ func TestEventMicroCacheSurvivesAPanic(t *testing.T) {
 	}
 }
 
-// When the cache is full of fresh entries, a new event is still served,
-// only not kept; once entries expire, they are swept to make room.
 // The sweep removes expired entries, and keeps fresh ones and a load still
 // running (found in review, 2026-11-27: before it, expired entries stayed
 // until the cache was full).
@@ -390,6 +388,8 @@ func TestEventMicroCacheRunCleanup(t *testing.T) {
 	}
 }
 
+// When the cache is full of fresh entries, a new event is still served,
+// only not kept; once entries expire, they are swept to make room.
 func TestEventMicroCacheStaysBounded(t *testing.T) {
 	events := &countingEvents{}
 	c, clock := newMicroTest(events)

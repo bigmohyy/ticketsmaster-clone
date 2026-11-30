@@ -113,3 +113,59 @@ func (r *Repository) rehashPassword(ctx context.Context, userID int64, oldHash, 
 	}
 	return n == 1, nil
 }
+
+// errNoAccount: no account has this user ID (GET /me for a session whose
+// user is gone; the foreign key makes that a bug).
+var errNoAccount = errors.New("auth: no account with this user ID")
+
+// userByID returns the account with userID, never its password hash, or
+// errNoAccount.
+func (r *Repository) userByID(ctx context.Context, userID int64) (User, error) {
+	row, err := r.q.GetUser(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, errNoAccount
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("get user: %w", err)
+	}
+	return User{ID: row.UserID, Email: row.Email, FirstName: row.FirstName, LastName: row.LastName,
+		CreatedAt: row.CreatedAt.UTC()}, nil
+}
+
+// passwordHash returns userID's stored password hash, or errNoAccount.
+func (r *Repository) passwordHash(ctx context.Context, userID int64) (string, error) {
+	hash, err := r.q.GetUserPasswordHash(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errNoAccount
+	}
+	if err != nil {
+		return "", fmt.Errorf("get password hash: %w", err)
+	}
+	return hash, nil
+}
+
+// updateNames changes the names that are given (not nil) and keeps the
+// others. The email is never changed here: changing it waits for email
+// verification (decided 2026-11-28).
+func (r *Repository) updateNames(ctx context.Context, userID int64, firstName, lastName *string) (User, error) {
+	row, err := r.q.UpdateUserProfile(ctx, db.UpdateUserProfileParams{UserID: userID, FirstName: firstName, LastName: lastName})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, errNoAccount
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("update profile: %w", err)
+	}
+	return User{ID: row.UserID, Email: row.Email, FirstName: row.FirstName, LastName: row.LastName,
+		CreatedAt: row.CreatedAt.UTC()}, nil
+}
+
+// changePassword replaces oldHash with newHash, only while oldHash is still
+// stored (ChangeUserPassword), and reports whether it did. It must run
+// first in the password change's transaction (see the query).
+func (r *Repository) changePassword(ctx context.Context, userID int64, oldHash, newHash string) (bool, error) {
+	n, err := r.q.ChangeUserPassword(ctx, db.ChangeUserPasswordParams{UserID: userID, OldHash: oldHash, NewHash: newHash})
+	if err != nil {
+		return false, fmt.Errorf("change password: %w", err)
+	}
+	return n == 1, nil
+}

@@ -42,5 +42,13 @@ func registerRoutes(r chi.Router, deps Deps) {
 				r.Post("/logout-all", deps.Auth.LogoutAll)
 			})
 		})
+
+		// The logged-in fan's own account (docs/api-design.md 3.1): 401
+		// without a session. Identity comes from the session, never the URL.
+		r.Group(func(r chi.Router) {
+			r.Use(deps.Sessions.RequireUser)
+			r.Get("/me", deps.Auth.Me)
+			r.Patch("/me", deps.Auth.UpdateMe)
+		})
 	})
 }

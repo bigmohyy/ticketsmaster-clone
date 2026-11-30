@@ -160,8 +160,9 @@ func TestSessionsWithTheRealRedisCache(t *testing.T) {
 	}
 	expectLoggedOut(t, s, redisCache, phone, laptop)
 
-	// The password change: DeleteOtherSessions in its transaction, then
-	// MarkDeleted with the hashes it returned.
+	// DeleteOtherSessions, then MarkDeleted with the hashes it returned.
+	// (The password change ends every session now, decided 2026-11-28;
+	// DeleteOtherSessions is kept for a later "log out my other devices".)
 	keep, _, _ := s.Create(ctx, userID, "stored-hash")
 	other, _, _ := s.Create(ctx, userID, "stored-hash")
 	cacheEntries(t, s, redisCache, keep, other)

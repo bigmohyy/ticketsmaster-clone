@@ -196,7 +196,6 @@ func replayDead(t *testing.T, s *Sessions, store *fakeStore, token string, n int
 	return store.count("get") - before
 }
 
-// assertMarker checks that key holds the deleted marker, for 5 minutes.
 // A cache entry naming another user than the token is refused, never
 // served (found in review, 2026-11-27): the cache is read by the token's
 // hash alone, so Postgres's user_id filter doesn't cover it. It is logged
@@ -228,6 +227,7 @@ func TestLookupRefusesACachedSessionOfAnotherUser(t *testing.T) {
 	}
 }
 
+// assertMarker checks that key holds the deleted marker, for 5 minutes.
 func assertMarker(t *testing.T, cache *fakeSessionCache, key string) {
 	t.Helper()
 	if v := cache.data[key]; string(v) != deletedMarker || cache.ttls[key] != sessionCacheTTL {

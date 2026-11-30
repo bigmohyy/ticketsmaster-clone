@@ -140,9 +140,6 @@ func TestMemoryLockoutStaysBounded(t *testing.T) {
 	}
 }
 
-// A refund that brings a count to zero deletes the key (decided
-// 2026-11-27, after review): an empty count must not occupy the table for
-// its whole window.
 // Peek reports the current window without counting, and never stores a
 // key: not for an unknown key, and not for one whose window ended.
 func TestMemoryLockoutPeek(t *testing.T) {
@@ -167,6 +164,9 @@ func TestMemoryLockoutPeek(t *testing.T) {
 	}
 }
 
+// A refund that brings a count to zero deletes the key (decided
+// 2026-11-27, after review): an empty count must not occupy the table for
+// its whole window.
 func TestMemoryLockoutRefundToZeroDeletesTheKey(t *testing.T) {
 	l, _ := newTestMemoryLockout()
 	_, _ = l.Attempt(ctx, loginRule, "k")

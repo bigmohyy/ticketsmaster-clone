@@ -60,7 +60,8 @@ const challengeRuleName = "login_email"
 // minKeySecret is the shortest HMAC key accepted for lockout keys.
 const minKeySecret = 32
 
-// Service is fan signup, login and logout: the rules, with no HTTP.
+// Service is fan signup, login, logout and the fan's own account (me.go):
+// the rules, with no HTTP.
 type Service struct {
 	repo          *Repository
 	sessions      *Sessions
@@ -69,8 +70,20 @@ type Service struct {
 	ceiling       ratelimit.Lockout // the per-email challenge ceiling
 	lockoutRule   ratelimit.LockoutRule
 	challengeRule ratelimit.LockoutRule
-	challenges    ChallengeVerifier // nil: no challenge can be passed
-	keySecret     []byte
+	// passwordCheckRule limits wrong current passwords on PATCH /me, per
+	// user, in the lockout's store, with the login lockout's numbers.
+	passwordCheckRule ratelimit.LockoutRule
+	// changes counts password changes per user (PATCH /me), under
+	// changeRule; checks counts wrong current passwords, under
+	// passwordCheckRule (PasswordChangeLimit).
+	changes    ratelimit.Lockout
+	changeRule ratelimit.LockoutRule
+	checks     ratelimit.Lockout
+	// challengeTimeout bounds one challenge check: challengeVerifyTimeout
+	// (tests make it shorter).
+	challengeTimeout time.Duration
+	challenges       ChallengeVerifier // nil: no challenge can be passed
+	keySecret        []byte
 }
 
 // LockoutPolicy is how many wrong passwords lock an email + IP out, and
@@ -89,7 +102,8 @@ type LockoutPolicy struct {
 // login carries once its email is over the challenge ceiling. remoteIP is
 // the client's address (invalid if unknown), which providers use as a
 // signal. An error means the check couldn't be made (the provider is
-// unreachable), not that the token is wrong.
+// unreachable), not that the token is wrong. An error must never contain
+// the token: the login logs it (challengePassed).
 type ChallengeVerifier interface {
 	Verify(ctx context.Context, token string, remoteIP netip.Addr) (bool, error)
 }
@@ -104,14 +118,23 @@ type ChallengeVerifier interface {
 // lockout holds the email + IP lockout, ceiling the per-email challenge
 // ceiling. In memory they must be separate tables (decided 2026-11-27,
 // after review): a full table evicts the window that ends soonest, so in
-// a shared one, the ceiling's 24-hour counts (one per email tried, random
-// emails included) would push out the 15-minute lockouts, active ones too,
+// a shared one, the ceiling's 24-hour counts (one per account that failed
+// a login) would push out the 15-minute lockouts, active ones too,
 // and unlock guessers early. In Redis they may share the server (it never
-// evicts).
+// evicts). changes.Changes and changes.Checks need tables of their own
+// too (see PasswordChangeLimit).
 func NewService(repo *Repository, sessions *Sessions, hasher *PasswordHasher,
-	lockout, ceiling ratelimit.Lockout, policy LockoutPolicy, keySecret []byte, challenges ChallengeVerifier) (*Service, error) {
+	lockout, ceiling ratelimit.Lockout, policy LockoutPolicy, keySecret []byte, challenges ChallengeVerifier,
+	changes PasswordChangeLimit) (*Service, error) {
 	if len(keySecret) < minKeySecret {
 		return nil, fmt.Errorf("auth: the lockout key secret must be at least %d bytes", minKeySecret)
+	}
+	changeRule := ratelimit.LockoutRule{Name: passwordChangeRuleName, Failures: changes.Rule.Limit, Window: changes.Rule.Per}
+	if changes.Changes == nil || changes.Checks == nil {
+		return nil, errors.New("auth: the password change limit needs both stores")
+	}
+	if err := changeRule.Validate(); err != nil {
+		return nil, fmt.Errorf("auth: the password change limit: %w", err)
 	}
 	lockoutRule := ratelimit.LockoutRule{Name: lockoutRuleName, Failures: policy.Failures, Window: policy.Duration}
 	challengeRule := ratelimit.LockoutRule{Name: challengeRuleName, Failures: policy.ChallengeFailures, Window: policy.ChallengeWindow}
@@ -126,10 +149,15 @@ func NewService(repo *Repository, sessions *Sessions, hasher *PasswordHasher,
 	}
 	return &Service{
 		repo: repo, sessions: sessions, hasher: hasher, lockout: lockout, ceiling: ceiling,
-		lockoutRule:   lockoutRule,
-		challengeRule: challengeRule,
-		challenges:    challenges,
-		keySecret:     keySecret,
+		lockoutRule:       lockoutRule,
+		challengeRule:     challengeRule,
+		passwordCheckRule: ratelimit.LockoutRule{Name: passwordCheckRuleName, Failures: policy.Failures, Window: policy.Duration},
+		challenges:        challenges,
+		changes:           changes.Changes,
+		changeRule:        changeRule,
+		checks:            changes.Checks,
+		challengeTimeout:  challengeVerifyTimeout,
+		keySecret:         keySecret,
 	}, nil
 }
 
@@ -243,8 +271,9 @@ func (s *Service) Signup(ctx context.Context, in SignupInput, oldToken string) (
 //     password check (a late refund can move one of a window's unused 5
 //     into the next: accepted, see ratelimit.Lockout's Refund).
 //
-//  4. The attempt is also counted for the email alone, from any IP: the challenge ceiling (decided 2026-11-27, after
-//     review). The email + IP lockout lets an attacker with many IPs try 5
+//  4. The attempt is also counted for the email alone, from any IP: the
+//     challenge ceiling (decided 2026-11-27, after review). The email + IP
+//     lockout lets an attacker with many IPs try 5
 //     passwords per IP per 15 minutes against one account (credential
 //     stuffing). Past LOGIN_CHALLENGE_FAILURES (100) in
 //     LOGIN_CHALLENGE_WINDOW (24h), the login needs a valid challenge
@@ -389,7 +418,7 @@ func (s *Service) challengePassed(ctx context.Context, in LoginInput) bool {
 	if in.ChallengeToken == "" || s.challenges == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, challengeVerifyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.challengeTimeout)
 	defer cancel()
 	ok, err := s.challenges.Verify(ctx, in.ChallengeToken, in.RemoteIP)
 	if err != nil {
@@ -409,13 +438,15 @@ func (s *Service) loginFailed(ctx context.Context, attempt ratelimit.Attempt) er
 	return errInvalidCredentials
 }
 
-// refund takes back an attempt of a login that checked no password. It
-// runs even if the request was cancelled (the fan left): the attempt was
-// counted all the same. It never fails the login: a refund that is lost
-// makes a lockout one attempt early at worst.
+// refund takes back an attempt that checked no password: a login's, a
+// current-password check's, or a password change's (which also gives back
+// one that failed on our side). It runs even if the request was cancelled
+// (the fan left): the attempt was counted all the same. It never fails the
+// request: a refund that is lost makes a lockout one attempt early at
+// worst. The log names the rule, so it says which lockout it was.
 func (s *Service) refund(ctx context.Context, store ratelimit.Lockout, rule ratelimit.LockoutRule, key string) {
 	if err := store.Refund(context.WithoutCancel(ctx), rule, key); err != nil {
-		slog.WarnContext(ctx, "login lockout refund failed", "rule", rule.Name, "error", err)
+		slog.WarnContext(ctx, "lockout refund failed", "rule", rule.Name, "error", err)
 	}
 }
 
@@ -453,6 +484,14 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 
 // LogoutAll ends every session of userID (log out everywhere). The route
 // sits behind RequireUser, so userID is the logged-in fan's.
+//
+// It resets nothing (decided 2026-11-30): not the change-attempt limit,
+// which nothing resets (see PasswordChangeLimit), and not the
+// current-password lockout. After a theft, logout-all ends the thief's
+// cookie at once; if the thief locked the current-password check, the fan
+// waits at most its 15 minutes to change the password. A reset here was
+// tried and dropped: a stale cookie still served from the cache could
+// trigger it again and again.
 func (s *Service) LogoutAll(ctx context.Context, userID int64) error {
 	return s.sessions.DeleteAll(ctx, userID)
 }

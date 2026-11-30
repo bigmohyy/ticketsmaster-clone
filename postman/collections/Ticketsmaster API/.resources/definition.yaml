@@ -8,7 +8,11 @@ description: |-
      `Get-Content db\seed\dev.sql -Raw | docker exec -i ticketsmaster-db-1 psql -U mohy -d ticketing -v ON_ERROR_STOP=1`
      then empty the cache: `docker exec ticketsmaster-redis-1 redis-cli FLUSHDB`
      and the rate limits and lockouts, which persist across restarts (signup allows
-     10 per hour per IP; dev only!): `docker exec ticketsmaster-redis-limits-1 redis-cli FLUSHDB`
+     10 per hour per IP; dev only!): `docker exec ticketsmaster-redis-limits-1 redis-cli FLUSHDB`.
+     A run makes about 7 signups, so a second full run within the hour gets 429 at
+     signup unless the limits are emptied, or the API runs with a higher
+     `RATE_LIMIT_SIGNUP` for that process. Each run also leaves accounts behind (the
+     new fan, and one `lock-…@example.com` for the lockout check), until the reset.
   3. Start the API with `CORS_ALLOWED_ORIGINS=http://localhost:5173` in `.env`
      (the Auth requests send that Origin): `go run ./cmd/api` (port 8081)
   4. Choose the **Local** environment (`base_url`).

@@ -211,9 +211,18 @@ type DeleteExpiredSessionsParams struct {
 //
 // ORDER BY expires_at makes Postgres walk sessions_expires_at_idx from the
 // oldest expiry and stop after batch_size rows (found in review,
-// 2026-11-30): without an order it read the table from the start until it
-// had batch_size expired rows, past every live session, in every batch
-// (measured on 1M rows: 31 ms for the first batch, 100 ms by the fifth).
+// 2026-11-30). Without an order, picking a batch wasn't bounded by its
+// size: the review measured 1M rows, 31 ms for the first batch and 100 ms
+// by the fifth (before the fix); docs/api-design.md build step 8 has the
+// measurements before and after.
+//
+// A huge backlog gets slower batch by batch while a long transaction is
+// open anywhere in the database: deleted rows stay in the index until
+// vacuum removes them, vacuum can't while that transaction is open, and
+// each batch walks past the earlier batches' leftovers (the review measured
+// 600k expired rows: 23 ms for the first batch, about 1.1 s by the 500th,
+// 520 s in all). Accepted and documented (2026-12-01): a backlog that size
+// needs a long outage of the worker, and the run's deadline bounds it.
 //
 // SKIP LOCKED skips rows another transaction is changing (a session
 // SlideSession is extending right now): they wait for the next batch or

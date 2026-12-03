@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-01 (step 3 complete: build step 9).
+Last updated: 2026-12-03 (step 4 design agreed).
 
 ## Review findings, not fixed yet
 
@@ -19,7 +19,10 @@ Last updated: 2026-12-01 (step 3 complete: build step 9).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | Next step | Its design decisions come first (hold length, tickets per hold, what other fans see of held seats). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓; next: build step 2 (`POST`, `GET`, `DELETE /holds`). |
+| Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
+| A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
+| Early "seat taken" reject from the seat-status cache (it may only say "held"; Postgres decides every claim) | Phase 2, with the load tests | Step 4 design 4.1. |
 | Email change, with email verification | With password reset | `PATCH /me` refuses `email` until then (`email_change_unavailable`, decided 2026-11-28). |
 | Narrow cache warming to high-demand events | Phase 3 | It warms every event opening soon until then. |
 | Postman: about 7 signups per run against `RATE_LIMIT_SIGNUP` 10/1h per IP | Accepted for now | A second full run within the hour gets 429; documented in the collection. Run the API with a higher limit for that process, or wait. |
@@ -27,7 +30,6 @@ Last updated: 2026-12-01 (step 3 complete: build step 9).
 ## Open design decisions (argued in `docs/api-design.md`)
 
 - Ticket list speed for large events (measure in Phase 2).
-- Held tickets look sold out (decide in step 4, holds).
 - Artists and teams: created by organizers or a platform admin.
 - `/me` for orders and tickets, or `/me/orders` and `/me/tickets`.
 - Password reset (with email verification, then email change).

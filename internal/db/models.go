@@ -80,6 +80,7 @@ type Hold struct {
 	ExpiresAt  time.Time
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	EndedAt    *time.Time
 }
 
 type Layout struct {

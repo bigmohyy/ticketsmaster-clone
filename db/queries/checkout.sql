@@ -1,0 +1,289 @@
+-- name: LockActiveHold :one
+-- LockActiveHold locks the fan's active hold for an event, if any, and says
+-- whether it is already past its expiry: POST /holds expires such a stale
+-- hold, in its own transaction, before claiming. Holds (step 4,
+-- docs/api-design.md "Step 4 design"): the lock order everywhere is the
+-- hold row first, then tickets sorted by ticket_id (4.4), and every time is
+-- Postgres's now(), never the API's clock, so the API and the worker can't
+-- disagree about what has expired.
+SELECT
+  hold_id,
+  expires_at,
+  (expires_at <= now())::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  user_id = sqlc.arg (user_id)
+  AND event_id = sqlc.arg (event_id)
+  AND hold_status = 'active'
+FOR UPDATE;
+
+-- name: LockHold :one
+-- LockHold locks one of the fan's holds by ID (another fan's is not found,
+-- so it is never locked): PATCH, DELETE and the worker take this lock
+-- before touching a hold's tickets. past_expiry is by Postgres's clock.
+SELECT
+  hold_id,
+  event_id,
+  hold_status,
+  expires_at,
+  ended_at,
+  (
+    hold_status = 'active'
+    AND expires_at <= now()
+  )::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND user_id = sqlc.arg (user_id)
+FOR UPDATE;
+
+-- name: LockHoldForExpiry :one
+-- LockHoldForExpiry is LockHold for the expiry worker, which acts for no
+-- fan. It finds the hold only while it is still active and past its
+-- expiry, re-checked after the lock: a PATCH or DELETE that ended it
+-- meanwhile leaves nothing to do.
+SELECT
+  hold_id,
+  event_id
+FROM
+  holds
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND hold_status = 'active'
+  AND expires_at <= now()
+FOR UPDATE;
+
+-- name: CreateHold :one
+-- CreateHold starts an active hold lasting duration_ms from now. The
+-- unique index holds_one_active_per_user_event_idx refuses a second active
+-- hold for the same fan and event: a racing POST gets a unique violation,
+-- answered 409 hold_exists. Its length is fixed here, in Postgres.
+INSERT INTO
+  holds (user_id, event_id, expires_at)
+VALUES
+  (
+    sqlc.arg (user_id),
+    sqlc.arg (event_id),
+    now() + sqlc.arg (duration_ms)::bigint * interval '1 millisecond'
+  )
+RETURNING
+  hold_id,
+  expires_at,
+  created_at;
+
+-- name: EndHold :execrows
+-- EndHold ends an active hold: expired, released or converted (paid), with
+-- ended_at now. It changes nothing once the hold has ended, so ended_at is
+-- set once and never moves. Call it with the hold locked.
+UPDATE holds
+SET
+  hold_status = sqlc.arg (status),
+  ended_at = now(),
+  updated_at = now()
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND hold_status = 'active';
+
+-- name: ClaimTickets :many
+-- ClaimTickets holds the requested tickets for hold_id, all of an event,
+-- copying each release's price into held_price, and returns the tickets it
+-- claimed with their sections (for the cache). Only tickets still
+-- available are claimed: fewer rows than requested means another fan got
+-- some, and the caller rolls back (all-or-nothing).
+--
+-- The tickets are locked first, sorted by ticket_id (the MATERIALIZED CTE
+-- runs on its own, before the UPDATE), so two claims of overlapping seats
+-- take their locks in the same order and can't deadlock. A ticket another
+-- transaction is claiming is waited for, then re-checked: once that
+-- commits, it is held, and this claim leaves it out.
+WITH
+  locked AS MATERIALIZED (
+    SELECT
+      t.ticket_id
+    FROM
+      tickets t
+    WHERE
+      t.event_id = sqlc.arg (event_id)
+      AND t.ticket_id = ANY (sqlc.arg (ticket_ids)::bigint[])
+      AND t.ticket_status = 'available'
+    ORDER BY
+      t.ticket_id
+    FOR UPDATE
+  )
+UPDATE tickets t
+SET
+  ticket_status = 'held',
+  hold_id = sqlc.arg (hold_id)::bigint,
+  held_price = r.price,
+  updated_at = now()
+FROM
+  locked l,
+  releases r,
+  seats s
+WHERE
+  t.ticket_id = l.ticket_id
+  AND r.release_id = t.release_id
+  AND s.seat_id = t.seat_id
+  AND t.ticket_status = 'available'
+RETURNING
+  t.ticket_id,
+  s.section_id;
+
+-- name: FreeHoldTickets :many
+-- FreeHoldTickets makes a hold's tickets available again, all of them when
+-- ticket_ids is NULL, else only those, and returns them with their sections
+-- (for the cache). Locked sorted by ticket_id, like ClaimTickets. Call it
+-- with the hold locked: the hold's row lock is what keeps its tickets from
+-- changing meanwhile.
+WITH
+  locked AS MATERIALIZED (
+    SELECT
+      t.ticket_id
+    FROM
+      tickets t
+    WHERE
+      t.hold_id = sqlc.arg (hold_id)::bigint
+      AND t.ticket_status = 'held'
+      AND (
+        sqlc.narg (ticket_ids)::bigint[] IS NULL
+        OR t.ticket_id = ANY (sqlc.narg (ticket_ids)::bigint[])
+      )
+    ORDER BY
+      t.ticket_id
+    FOR UPDATE
+  )
+UPDATE tickets t
+SET
+  ticket_status = 'available',
+  hold_id = NULL,
+  held_price = NULL,
+  updated_at = now()
+FROM
+  locked l,
+  seats s
+WHERE
+  t.ticket_id = l.ticket_id
+  AND s.seat_id = t.seat_id
+RETURNING
+  t.ticket_id,
+  s.section_id;
+
+-- name: GetTicketsForHold :many
+-- GetTicketsForHold returns the requested tickets with what POST and PATCH
+-- check: their event, release and section, their status and hold. Missing
+-- IDs are simply not returned.
+SELECT
+  t.ticket_id,
+  t.event_id,
+  t.release_id,
+  s.section_id,
+  t.ticket_status,
+  t.hold_id
+FROM
+  tickets t
+  JOIN seats s ON s.seat_id = t.seat_id
+WHERE
+  t.ticket_id = ANY (sqlc.arg (ticket_ids)::bigint[])
+ORDER BY
+  t.ticket_id;
+
+-- name: OpenWindowsForReleases :many
+-- OpenWindowsForReleases returns the sale windows open now (starts_at <=
+-- now() < ends_at, the catalog's rule) for the given releases, with their
+-- presale codes (NULL for a public window). The codes never leave the
+-- service: it compares them in constant time.
+SELECT
+  w.release_id,
+  w.starts_at,
+  w.presale_code
+FROM
+  release_windows w
+WHERE
+  w.release_id = ANY (sqlc.arg (release_ids)::bigint[])
+  AND w.starts_at <= now()
+  AND w.ends_at > now();
+
+-- name: CountTicketsTowardLimit :one
+-- CountTicketsTowardLimit counts what a fan's ticket_limit for an event
+-- covers (decided 2026-12-03, 2A): the tickets they own for it plus those in
+-- their active hold for it.
+SELECT
+  count(*)::bigint AS tickets
+FROM
+  tickets t
+WHERE
+  t.event_id = sqlc.arg (event_id)
+  AND (
+    (
+      t.ticket_status = 'sold'
+      AND t.owner_id = sqlc.arg (user_id)::bigint
+    )
+    OR t.hold_id IN (
+      SELECT
+        h.hold_id
+      FROM
+        holds h
+      WHERE
+        h.user_id = sqlc.arg (user_id)
+        AND h.event_id = sqlc.arg (event_id)
+        AND h.hold_status = 'active'
+    )
+  );
+
+-- name: CountEndedUnpaidHolds :one
+-- CountEndedUnpaidHolds counts a fan's holds for an event that ended
+-- without a purchase (expired or released) within the last window_ms, by
+-- ended_at, and returns the oldest one's end, for Retry-After (the
+-- anti-spinning limit, 4.5). Paid (converted) holds never count.
+SELECT
+  count(*)::bigint AS holds,
+  -- now() when none counted (min of nothing is NULL); unused then.
+  coalesce(min(ended_at), now())::timestamptz AS oldest_ended_at
+FROM
+  holds
+WHERE
+  user_id = sqlc.arg (user_id)
+  AND event_id = sqlc.arg (event_id)
+  AND hold_status IN ('expired', 'released')
+  AND ended_at > now() - sqlc.arg (window_ms)::bigint * interval '1 millisecond';
+
+-- name: ListExpiredHolds :many
+-- ListExpiredHolds returns up to batch_size active holds past their expiry
+-- (by Postgres's clock), oldest first, for the expiry worker
+-- (holds_active_expires_at_idx). It locks nothing: the worker locks and
+-- re-checks each one (LockHoldForExpiry).
+SELECT
+  hold_id
+FROM
+  holds
+WHERE
+  hold_status = 'active'
+  AND expires_at <= now()
+ORDER BY
+  expires_at
+LIMIT
+  sqlc.arg (batch_size);
+
+-- name: NextHoldExpiry :one
+-- NextHoldExpiry returns whether any hold is active and, if so, how long
+-- until the next one expires, in milliseconds by Postgres's clock (negative
+-- if one is already due): the expiry worker sleeps that long. wait_ms is 0
+-- when none is active (min of nothing is NULL).
+SELECT
+  count(*) > 0 AS any_active,
+  coalesce(
+    (
+      extract(
+        epoch
+        FROM
+          min(expires_at) - now()
+      ) * 1000
+    )::bigint,
+    0
+  )::bigint AS wait_ms
+FROM
+  holds
+WHERE
+  hold_status = 'active';

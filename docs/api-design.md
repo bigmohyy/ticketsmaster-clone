@@ -276,7 +276,7 @@ Every organizer request checks that the resource belongs to the signed-in organi
 
 - **A per-IP limit in memory in front of `ClientLimit` (Phase 2, with k6; found in review 2026-11-27):** since the global rate moved after the per-client limit, a flood from one IP costs a Redis call per request before it is refused. The limit's number must come from load tests, or it refuses a venue's NAT full of fans ("Rate limits").
 
-- **Held tickets look sold out (decide in step 4, holds; found in review 2026-11-26):** the event page's `sale_status` is `sold_out` when no release has an `available` ticket left. Once holds exist, an event whose remaining tickets are all held shows "sold out", though holds expire and free them again, so fans give up on an event that will come back. Decide the UX: a separate state ("all tickets are held right now, check back"), separate from sold out. It is a new state for the frontend.
+- ~~Held tickets look sold out~~: **decided 2026-12-03**, `sale_status: "all_held"` (Step 4 design, 4.1).
 
 - **Artists and teams:** created by organizers, or by a platform admin (`/admin/...`)?
 - **`/me` for orders and tickets:** keep as is, or move to `/me/orders` and `/me/tickets`?
@@ -536,6 +536,113 @@ Each step is small, tested, and walked through before the next:
 9. **Docs and CLAUDE.md**, the full Postman run. ✓ (2026-12-01) The full Postman run on a fresh seed: 51 requests, 270 assertions, 0 failures, no ERROR in the API's log. 3.8 lists the files as built. The two review findings left from build step 7 are closed: `TestPasswordChangeWhenMarkingDeletedFails` (the cache refusing the markers: the change is made, the failure logged at WARN, and a cached copy of an old session still answers until its entry expires, the accepted risk) and `TestMeThroughTheRouter` (GET and PATCH /me through the whole router: 401, CheckOrigin's 403, a name change without a cookie, a password change with a new one ending the old); `TestProtectedRouteDuringASessionOutage` now also proves `/me` is behind `RequireUser` (503: the handler alone would answer 401). **Step 3 is complete.**
 
 Estimate: about 3 to 3½ days.
+
+# Step 4 design: holds (agreed 2026-12-03)
+
+Decisions agreed with the owner on 2026-12-03 (numbered as they were asked: 1 hold length, 2 `ticket_limit`, 3 one hold per event, 4 conflicts, 5 `PATCH`, 6 `all_held`, 7 presale codes, 8 expiry, 9 limits), then the full plan, agreed before building. Items marked *(Claude's call)* were proposed by Claude and accepted.
+
+## 4.1 Rules
+
+- **One active hold per fan per event** (3A). A second `POST /holds` for that event returns **409 `hold_exists`** with the existing `hold_id`, whatever seats it asks for (the same seats are a double click or a retry; different ones mean the app offers "change seats", `PATCH`). Nothing is released automatically. One hold can contain several seats, not necessarily adjacent, up to `ticket_limit`; holds for different events are independent.
+- **`ticket_limit` counts the tickets the fan owns for the event plus the hold** (2A): otherwise a fan buys 4, then holds and buys 4 more.
+- **409 lists the `ticket_ids` that are no longer available** (4A).
+- **`PATCH /holds/{hold_id}` is built in step 4** (5): add and/or remove tickets on the same hold, **all-or-nothing** (claim the new tickets first, release the old ones only if that worked; if any new ticket is taken, the fan keeps the original seats). The timer is never reset. It respects `ticket_limit`, and it is the "change seats" path after 409 `hold_exists`.
+- **Wrong presale codes** (7A): a lockout per user and event, 5 wrong codes per 15 minutes (the login lockout's numbers, like `password_check`), compared in constant time.
+- **`all_held`** (6): while an event has held tickets but no available ones, `sale_status: "all_held"` instead of `sold_out`.
+- **The seat-status cache is for showing seats only.** It may only ever say "held" (a fast early "seat taken"); it never decides that a seat is free. **Every claim is decided in Postgres.** The early reject from the cache is deferred to Phase 2, with the load tests.
+
+## 4.2 Hold length and rush (1)
+
+- Normal holds: **`HOLD_DURATION`** = 10m. Rush holds: **`HOLD_DURATION_RUSH`** = 5m (must be shorter).
+- **Rush = `rush:<event>` exists in the cache Redis, OR a sale window of the held tickets opened less than `HOLD_RUSH_PERIOD` (1h) ago**, so an evicted flag, or no Redis at all, never costs the first hour of a sale.
+- **Demand sets the flag:** every `POST /holds` does `INCR holds_rate:<event>:<minute>` (expiring after 2 minutes) in the cache Redis; at ≥ **`HOLD_RUSH_RATE`** (100/min), it sets `rush:<event>` for 30 minutes, refreshed while still busy, so it doesn't flip back and forth. A Redis failure is logged and the time rule still applies. The cache Redis evicts keys (`allkeys-lfu`); an evicted counter or flag only means normal-length holds after the first hour. Accepted.
+- **A hold's length is fixed in Postgres at creation** (`expires_at`); Redis is asked only when a new hold is created, and switching modes never shortens an existing hold.
+- **The event response exposes `rush` and `hold_duration_seconds`** (same rule), for the frontend's timer and the Phase 4 waiting room. `catalog` gets the rule through a small interface wired in `main`; it never imports `checkout`.
+- `HOLD_RUSH_RATE` and the rush length are tuned with k6 in Phase 2. Step 6 adds an organizer "high demand" flag that forces rush from the first minute.
+
+## 4.3 Database
+
+- **Migration `holds_ended_at`:** `ended_at timestamptz`, set **once** when a hold ends (`expired`, `released`, or `converted` when paid in step 5) and never changed afterwards (every query that ends a hold does so only while it is still `active`); **`CHECK ((hold_status = 'active') = (ended_at IS NULL))`**, so Postgres enforces it *(Claude's call)*; existing ended holds get `ended_at = updated_at` *(Claude's call)*; **index `(user_id, event_id, ended_at)`** for the anti-spinning count. The owner runs `goose up`.
+- **Queries** in `db/queries/checkout.sql`: lock the fan's active hold for an event (`FOR UPDATE`); lock a hold by ID; create a hold; end a hold (only while `active`; status + `ended_at`); lock the tickets to claim (`... AND ticket_status = 'available' ORDER BY ticket_id FOR UPDATE`); claim (`UPDATE ... SET held, hold_id, held_price = the release's price ... AND ticket_status = 'available' RETURNING ticket_id`); free a hold's tickets, or some of them, locked in ID order; the requested tickets with event, release and section; the windows open now with their presale codes; the `ticket_limit` count (owned + in the active hold); the anti-spinning count (ended `expired`/`released` in the last hour, and the oldest `ended_at`); the worker's expired holds and `min(expires_at)`.
+- **Every hold time uses Postgres's clock** *(Claude's call, extended by the owner)*: `expires_at = now() + duration` in SQL, and **every expiry check** (the worker, `GET`'s 410, `PATCH`'s past-`expires_at` check, payment in step 5) compares with Postgres's `now()`, never Go's clock.
+
+## 4.4 Concurrency (all in Postgres transactions)
+
+1. **Two fans, one seat:** the claim is one conditional update; fewer rows than requested → roll back (all-or-nothing).
+2. **Changes to one hold run one at a time:** `PATCH`, `DELETE`, the worker and payments lock the hold row first (`SELECT ... FOR UPDATE`). Two `POST`s for the same fan and event: the unique active-hold index lets one succeed; the other gets 409 `hold_exists`.
+3. **`PATCH` vs expiry:** after locking the hold, `PATCH` checks its status and `expires_at` (Postgres's clock); if expired, it expires it there (frees its tickets) and answers 410. The worker likewise locks and re-checks.
+4. **Swap:** one transaction, claim the new tickets first, free the old ones second; the hold's row lock protects the old ones meanwhile.
+5. **Deadlocks:** one lock order everywhere (`POST`, `PATCH`, `DELETE`, the worker, payments in step 5): **the hold row first, then tickets sorted by ID** (locked `ORDER BY ticket_id` before updating). If Postgres still reports a deadlock (`40P01`), the transaction is retried once.
+6. **The fan's stale hold is expired in its own short transaction** (lock the hold, end it, free its tickets in ID order, commit) **before the claim transaction** (decided 2026-12-03, option A): freeing tickets inside the claim transaction would make them claimable mid-transaction and break the lock order (a fan claiming seats 3 and 5 could hold 3 and wait for 5 while this transaction, freeing 5, waits for 3). Between the two, another fan may take the freed seats: fair, the hold had expired.
+
+## 4.5 Endpoints (`internal/checkout`: handler, service, repository)
+
+All require login and an allowed Origin; JSON. Lock order as in 4.4.
+
+**`POST /api/v1/holds`**, body `event_id`, `ticket_ids` (1 to `ticket_limit`, no duplicates), optional `presale_code`:
+
+1. Rate limit: `RATE_LIMIT_HOLDS` (20/1m per user), the `holds` bucket shared with `PATCH` *(Claude's call)* → 429 `rate_limited`.
+2. The event is published and every ticket belongs to it → else 404 / 400.
+3. **The fan's stale hold** (active but past `expires_at` by Postgres's clock) **is expired first**, in its own transaction (4.4.6), **before the anti-spinning check, so the count includes it**.
+4. **Anti-spinning:** 5 or more holds for this event ended `expired` or `released` within the last hour (`HOLD_SPIN_LIMIT` 5/1h *(Claude's call: a setting)*, counted by `ended_at`; paid holds never count) → **429 `hold_limit`**, `Retry-After` = the oldest counted `ended_at` + 1h.
+5. Each ticket's release has a window open now → else 409 `not_on_sale`. If only presale windows are open, the code must match one (constant time): locked → 429 `presale_code_locked`; missing → 403 `presale_code_required`; wrong → 403 `wrong_presale_code`, counted. A code sent while a public window is open is ignored, not counted *(Claude's call)*.
+6. Tickets owned + requested ≤ `ticket_limit` → else 409 `ticket_limit_exceeded`.
+7. The hold length (4.2), then the rush counter.
+8. **The claim transaction:** insert the hold (a racing second hold → 409 `hold_exists`, with the existing `hold_id`), lock the tickets in ID order, claim them; any taken → **409 `tickets_unavailable`** with `unavailable_ticket_ids`. A deadlock retries once.
+9. After the commit: clear the touched sections' cached seat statuses.
+10. **201**: `hold_id`, `event_id`, `status`, `expires_at`, `rush`, the tickets with `held_price` (cents), `currency`, the total.
+
+**`GET /api/v1/holds/{hold_id}`:** 200 while active and not past `expires_at` (Postgres's clock); not the fan's, or missing → 404; ended, or past `expires_at` before the worker caught it → **410** `hold_expired` / `hold_released` / `hold_converted` *(Claude's call)*.
+
+**`PATCH /api/v1/holds/{hold_id}`**, body `add_ticket_ids`, `remove_ticket_ids`, optional `presale_code` (at least one list non-empty; no ticket in both): rate limit (shared bucket); lock the hold (not the fan's → 404; ended → 410; past `expires_at` → expire it there, 410); added tickets checked like `POST` (window, presale code with the same lockout, `ticket_limit` counting owned + the hold after the change); removed tickets must be in the hold → else 400; a change leaving the hold empty → **400 `hold_would_be_empty`** (release is `DELETE`) *(Claude's call)*; claim the added first (409 with the list on failure, hold unchanged), then free the removed; the timer is not reset; a deadlock retries once; clear the cache; 200 with the hold.
+
+**`DELETE /api/v1/holds/{hold_id}`:** lock the hold (not the fan's → 404); if active: `released` + `ended_at`, free its tickets in ID order (counts toward anti-spinning); clear the cache; **204**. An already-ended hold also answers 204, so repeating is safe *(Claude's call)*.
+
+## 4.6 `all_held` in the catalog
+
+The stock query also counts **held** tickets per release. Where `saleStatus` says "nothing available", it answers `all_held` if a release that is for sale still has held tickets, else `sold_out`. A DB test checks SQL and Go agree, like the existing ones.
+
+## 4.7 Cache
+
+After every hold, change, release and expiry (the worker's too), after the commit, the `catalog:section-tickets:...` entry of each touched section is deleted *(Claude's call)*. The cache is never asked whether a seat is free (4.1).
+
+## 4.8 The expiry worker: wake at the next expiry
+
+Built now (decided 2026-12-03), Postgres only (no Redis in expiry; the cache Redis is only used to clear seat statuses, when set):
+
+- **Loop:** expire every active hold past `expires_at` (each in its own transaction: lock, re-check active and past `expires_at` by Postgres's clock, mark `expired` + `ended_at`, free its tickets in ID order, commit, clear its sections' cache); then read **`min(expires_at)` of active holds** (Postgres's clock: the wait is `min(expires_at) - now()` computed in SQL) and **sleep until then, at least ~1 s and at most 30 s**. The 30 s cap covers holds created during the sleep that expire sooner.
+- A small runner in `platform/jobs` for a job that decides its own next wait, with `RunEvery`'s guarantees (no overlap, a deadline per run, panics recovered, the run cancelled on shutdown).
+- Logging as the session cleanup: one Info line when it expired something, errors always at ERROR.
+- **Tests:** a hold created during the sleep with an earlier expiry is still expired within 30 s; a normal expiry is handled within ~1-2 s.
+
+## 4.9 Config (new keys)
+
+| Key | Default | For |
+|---|---|---|
+| `HOLD_DURATION` | `10m` | normal holds |
+| `HOLD_DURATION_RUSH` | `5m` | rush holds; must be shorter than `HOLD_DURATION` |
+| `HOLD_RUSH_RATE` | `100` | holds a minute for one event that turn rush on |
+| `HOLD_RUSH_PERIOD` | `1h` | the time rule: a sale window opened this recently |
+| `RATE_LIMIT_HOLDS` | `20/1m` | `POST` + `PATCH` per user |
+| `HOLD_SPIN_LIMIT` | `5/1h` | holds per fan and event ended without a purchase |
+
+The presale lockout uses the login lockout's numbers. API settings only: the worker reads none.
+
+## 4.10 Tests
+
+- **Races (real Postgres):** two fans, one seat → exactly one wins; two `POST`s from one fan → one 201, one 409; concurrent `PATCH`es can't exceed `ticket_limit`; `PATCH` vs expiry → no ticket attached to an expired hold; a failed swap → the old seats were never free; concurrent overlapping multi-seat claims all finish (no deadlock, the retry included).
+- **Rules:** every check and error code; the presale lockout; anti-spinning by `ended_at` (the stale hold counted, paid holds not); rush (flag, time fallback, Redis down) and the length fixed at creation; `all_held` vs `sold_out`; cache clearing; the worker (expires, re-checks, its wake-up timing). Config defaults and bounds. Postman: a Holds folder. Mutation checks on the races and limits.
+
+## 4.11 Build order (paused after each for review)
+
+1. **Migration and queries**, with the DB race tests (two fans, one seat; the lock order). ✓ (2026-12-03) Migration `20261203120000_holds_ended_at` (applied by the owner); `db/queries/checkout.sql`, every query on Postgres's clock, claims and frees as one statement each (a `MATERIALIZED` CTE locks the tickets `ORDER BY ticket_id` before the update). Tests in `internal/db/checkout_queries_test.go`: each query's rules, and the races: two fans one seat (the second waits for the lock, then gets nothing), ten fans at once (exactly one wins), two holds from one fan (unique violation on `holds_one_active_per_user_event_idx`), overlapping multi-seat claims in mixed orders over 15 rounds (no deadlock). Mutations caught: no availability check, `EndHold` ending twice, paid holds counted, another fan's hold locked, tickets locked in random order ("deadlock detected"), and the `ORDER BY` removed (after review: the deadlock test forces two plans, half the claims scanning the index in ID order and half the table, whose tickets it first stores out of ID order, because without the sort each claim locks in its plan's order; "deadlock detected" in round 2). Not caught, and why: removing only the CTE's `FOR UPDATE`, since the UPDATE then walks the sorted CTE and locks in that order anyway; the CTE's lock stays so the order doesn't depend on the UPDATE's join plan.
+2. `POST`, `GET`, `DELETE /holds`, with the checks and the stale-hold transaction.
+3. `PATCH /holds`.
+4. Rush detection, the hold length, rush on the event response.
+5. The expiry worker (wake at the next expiry) and cache clearing.
+6. `all_held`.
+7. The rate limit, anti-spinning, the presale lockout.
+8. Postman, docs, the full run.
 
 # Decided: seat map and availability (2026-11-19)
 

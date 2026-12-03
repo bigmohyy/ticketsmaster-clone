@@ -19,6 +19,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
@@ -55,6 +56,13 @@ func testDeps(db Pinger) Deps {
 		}, time.Now)),
 	}
 	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
+	// No database: no request in these tests reaches a holds handler
+	// except behind a failed session lookup (RequireUser answers first).
+	holds, err := checkout.NewService(checkout.NewRepository(nil), checkout.HoldPolicy{Duration: 10 * time.Minute})
+	if err != nil {
+		panic(err)
+	}
+	deps.Holds = checkout.NewHandler(holds)
 	return deps
 }
 
@@ -419,16 +427,23 @@ func TestProtectedRouteDuringASessionOutage(t *testing.T) {
 		t.Errorf("Set-Cookie %q: a cookie that couldn't be checked must be kept", got)
 	}
 
-	// /me is behind RequireUser too: the handler alone would answer 401
-	// (build step 9; a 401 can't tell the two apart, a 503 can).
-	for _, method := range []string{http.MethodGet, http.MethodPatch} {
-		req := withCookie(httptest.NewRequest(method, "/api/v1/me", strings.NewReader(`{"first_name":"Ada"}`)), token)
+	// /me and the holds are behind RequireUser too: the handlers alone
+	// would answer 401 (build step 9; a 401 can't tell the two apart, a 503
+	// can).
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/me"},
+		{http.MethodPatch, "/api/v1/me"},
+		{http.MethodPost, "/api/v1/holds"},
+		{http.MethodGet, "/api/v1/holds/1"},
+		{http.MethodDelete, "/api/v1/holds/1"},
+	} {
+		req := withCookie(httptest.NewRequest(route.method, route.path, strings.NewReader(`{"first_name":"Ada"}`)), token)
 		req.Header.Set("Origin", "http://localhost:5173")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusServiceUnavailable {
-			t.Errorf("%s /me: status %d, want 503 (RequireUser)", method, rec.Code)
+			t.Errorf("%s %s: status %d, want 503 (RequireUser)", route.method, route.path, rec.Code)
 		}
 	}
 

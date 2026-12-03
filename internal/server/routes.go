@@ -50,5 +50,14 @@ func registerRoutes(r chi.Router, deps Deps) {
 			r.Get("/me", deps.Auth.Me)
 			r.Patch("/me", deps.Auth.UpdateMe)
 		})
+
+		// Holds (docs/api-design.md, Step 4 design 4.5): the logged-in
+		// fan's own; another fan's hold answers 404.
+		r.Group(func(r chi.Router) {
+			r.Use(deps.Sessions.RequireUser)
+			r.Post("/holds", deps.Holds.CreateHold)
+			r.Get("/holds/{hold_id}", deps.Holds.GetHold)
+			r.Delete("/holds/{hold_id}", deps.Holds.ReleaseHold)
+		})
 	})
 }

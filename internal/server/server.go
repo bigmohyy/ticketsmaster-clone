@@ -9,6 +9,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
@@ -52,6 +53,7 @@ type Deps struct {
 	// Feature handlers. Required.
 	Catalog *catalog.Handler
 	Auth    *auth.Handler
+	Holds   *checkout.Handler
 	// Sessions finds each request's logged-in fan (LoadSession) and guards
 	// the routes that need one (RequireUser). Required.
 	Sessions *auth.Middleware
@@ -65,8 +67,8 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.Catalog == nil || deps.Auth == nil || deps.Sessions == nil {
-		panic("server.New: Deps.Catalog, Deps.Auth and Deps.Sessions are required") // a wiring bug in main
+	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Sessions == nil {
+		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds and Deps.Sessions are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()

@@ -84,6 +84,29 @@ func TestWriteErrorSendsCodeMessageAndFields(t *testing.T) {
 	}
 }
 
+func TestWriteErrorSendsDetails(t *testing.T) {
+	rec := httptest.NewRecorder()
+	err := apperr.Conflict("tickets_unavailable", "Some tickets were just taken").
+		WithDetails(map[string]any{"unavailable_ticket_ids": []int64{3, 5}})
+
+	WriteError(rec, httptest.NewRequest(http.MethodPost, "/", nil), err)
+
+	if rec.Code != http.StatusConflict {
+		t.Errorf("status = %d; want 409", rec.Code)
+	}
+	want := `"details":{"unavailable_ticket_ids":[3,5]}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("body = %s; want it to contain %s", rec.Body.String(), want)
+	}
+
+	// Without details, the key is left out.
+	rec = httptest.NewRecorder()
+	WriteError(rec, httptest.NewRequest(http.MethodGet, "/", nil), apperr.NotFound("hold_not_found", "Hold not found"))
+	if strings.Contains(rec.Body.String(), "details") {
+		t.Errorf("body = %s; want no details", rec.Body.String())
+	}
+}
+
 func TestWriteErrorHidesInternalDetails(t *testing.T) {
 	for _, err := range []error{
 		errors.New("pq: password authentication failed for user mohy"),

@@ -87,6 +87,12 @@ type Error struct {
 
 	Fields map[string]string
 
+	// Details carries facts the client acts on, beyond the code: the
+	// existing hold's ID (hold_exists), the tickets someone else got
+	// (tickets_unavailable). Sent as the error body's "details"; nil sends
+	// none. Its values must encode as JSON.
+	Details map[string]any
+
 	// RetryAfter is set on KindTooManyRequests and KindUnavailable errors:
 	// how long the caller should wait. The HTTP layer sends it as the
 	// Retry-After header.
@@ -110,7 +116,17 @@ func (e *Error) Unwrap() error {
 func (e *Error) WithCause(cause error) *Error {
 	c := *e
 	c.Fields = maps.Clone(e.Fields)
+	c.Details = maps.Clone(e.Details)
 	c.Cause = cause
+	return &c
+}
+
+// WithDetails returns a copy of e carrying details (see Error.Details), so
+// a shared error value like a package's errHoldExists is never changed.
+func (e *Error) WithDetails(details map[string]any) *Error {
+	c := *e
+	c.Fields = maps.Clone(e.Fields)
+	c.Details = maps.Clone(details)
 	return &c
 }
 

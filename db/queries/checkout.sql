@@ -287,3 +287,71 @@ FROM
   holds
 WHERE
   hold_status = 'active';
+
+-- name: GetEventForHold :one
+-- GetEventForHold returns what POST /holds checks about an event: its
+-- status (a draft is hidden like a missing event, a cancelled one is not on
+-- sale) and its ticket_limit.
+SELECT
+  event_status,
+  ticket_limit
+FROM
+  events
+WHERE
+  event_id = sqlc.arg (event_id);
+
+-- name: GetHold :one
+-- GetHold reads one of the fan's holds by ID, without a lock (GET
+-- /holds/{hold_id}; another fan's is not found). past_expiry is by
+-- Postgres's clock: an active hold past it is answered 410 before the
+-- worker gets to it.
+SELECT
+  hold_id,
+  event_id,
+  hold_status,
+  expires_at,
+  (
+    hold_status = 'active'
+    AND expires_at <= now()
+  )::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND user_id = sqlc.arg (user_id);
+
+-- name: GetActiveHoldID :one
+-- GetActiveHoldID returns the fan's active hold for an event: the hold_id
+-- that 409 hold_exists names when a racing POST lost on the unique index.
+SELECT
+  hold_id
+FROM
+  holds
+WHERE
+  user_id = sqlc.arg (user_id)
+  AND event_id = sqlc.arg (event_id)
+  AND hold_status = 'active';
+
+-- name: ListHoldTickets :many
+-- ListHoldTickets returns a hold's tickets as the API shows them: seat,
+-- section, release, and the price copied when they were held, in cents.
+SELECT
+  t.ticket_id,
+  sec.section_id,
+  sec.section_name,
+  s.row_label,
+  s.seat_number,
+  r.release_id,
+  r.release_name,
+  r.release_type,
+  (t.held_price * 100)::bigint AS price_cents
+FROM
+  tickets t
+  JOIN seats s ON s.seat_id = t.seat_id
+  JOIN sections sec ON sec.section_id = s.section_id
+  JOIN releases r ON r.release_id = t.release_id
+WHERE
+  t.hold_id = sqlc.arg (hold_id)::bigint
+  AND t.ticket_status = 'held'
+ORDER BY
+  t.ticket_id;

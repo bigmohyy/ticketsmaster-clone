@@ -41,13 +41,16 @@ type ErrorBody struct {
 }
 
 // ErrorDetail describes one error. Fields is present only for validation
-// errors, and maps each invalid field to what is wrong with it. RequestID
+// errors, and maps each invalid field to what is wrong with it. Details is
+// present only on errors that carry facts the client acts on, like the
+// existing hold's ID on hold_exists (apperr.Error.Details). RequestID
 // lets a user quote the failed request in a bug report; it is filled in by
 // the Write* functions from the request context.
 type ErrorDetail struct {
 	Code      string            `json:"code"`
 	Message   string            `json:"message"`
 	Fields    map[string]string `json:"fields,omitempty"`
+	Details   map[string]any    `json:"details,omitempty"`
 	RequestID string            `json:"request_id,omitempty"`
 }
 
@@ -132,6 +135,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		Code:    e.Code,
 		Message: e.Message,
 		Fields:  e.Fields,
+		Details: e.Details,
 	})
 }
 

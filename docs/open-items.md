@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-03 (step 4 design agreed).
+Last updated: 2026-12-03 (step 4, build step 2 done).
 
 ## Review findings, not fixed yet
 
@@ -19,7 +19,7 @@ Last updated: 2026-12-03 (step 4 design agreed).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓; next: build step 2 (`POST`, `GET`, `DELETE /holds`). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (its calls for review are listed in 4.11); next: build step 3 (`PATCH /holds`). |
 | Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
 | A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
 | Early "seat taken" reject from the seat-status cache (it may only say "held"; Postgres decides every claim) | Phase 2, with the load tests | Step 4 design 4.1. |

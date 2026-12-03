@@ -298,6 +298,103 @@ func (q *Queries) FreeHoldTickets(ctx context.Context, arg FreeHoldTicketsParams
 	return items, nil
 }
 
+const getActiveHoldID = `-- name: GetActiveHoldID :one
+SELECT
+  hold_id
+FROM
+  holds
+WHERE
+  user_id = $1
+  AND event_id = $2
+  AND hold_status = 'active'
+`
+
+type GetActiveHoldIDParams struct {
+	UserID  int64
+	EventID int64
+}
+
+// GetActiveHoldID returns the fan's active hold for an event: the hold_id
+// that 409 hold_exists names when a racing POST lost on the unique index.
+func (q *Queries) GetActiveHoldID(ctx context.Context, arg GetActiveHoldIDParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getActiveHoldID, arg.UserID, arg.EventID)
+	var hold_id int64
+	err := row.Scan(&hold_id)
+	return hold_id, err
+}
+
+const getEventForHold = `-- name: GetEventForHold :one
+SELECT
+  event_status,
+  ticket_limit
+FROM
+  events
+WHERE
+  event_id = $1
+`
+
+type GetEventForHoldRow struct {
+	EventStatus string
+	TicketLimit int32
+}
+
+// GetEventForHold returns what POST /holds checks about an event: its
+// status (a draft is hidden like a missing event, a cancelled one is not on
+// sale) and its ticket_limit.
+func (q *Queries) GetEventForHold(ctx context.Context, eventID int64) (GetEventForHoldRow, error) {
+	row := q.db.QueryRow(ctx, getEventForHold, eventID)
+	var i GetEventForHoldRow
+	err := row.Scan(&i.EventStatus, &i.TicketLimit)
+	return i, err
+}
+
+const getHold = `-- name: GetHold :one
+SELECT
+  hold_id,
+  event_id,
+  hold_status,
+  expires_at,
+  (
+    hold_status = 'active'
+    AND expires_at <= now()
+  )::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  hold_id = $1
+  AND user_id = $2
+`
+
+type GetHoldParams struct {
+	HoldID int64
+	UserID int64
+}
+
+type GetHoldRow struct {
+	HoldID     int64
+	EventID    int64
+	HoldStatus string
+	ExpiresAt  time.Time
+	PastExpiry bool
+}
+
+// GetHold reads one of the fan's holds by ID, without a lock (GET
+// /holds/{hold_id}; another fan's is not found). past_expiry is by
+// Postgres's clock: an active hold past it is answered 410 before the
+// worker gets to it.
+func (q *Queries) GetHold(ctx context.Context, arg GetHoldParams) (GetHoldRow, error) {
+	row := q.db.QueryRow(ctx, getHold, arg.HoldID, arg.UserID)
+	var i GetHoldRow
+	err := row.Scan(
+		&i.HoldID,
+		&i.EventID,
+		&i.HoldStatus,
+		&i.ExpiresAt,
+		&i.PastExpiry,
+	)
+	return i, err
+}
+
 const getTicketsForHold = `-- name: GetTicketsForHold :many
 SELECT
   t.ticket_id,
@@ -385,6 +482,73 @@ func (q *Queries) ListExpiredHolds(ctx context.Context, batchSize int32) ([]int6
 			return nil, err
 		}
 		items = append(items, hold_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHoldTickets = `-- name: ListHoldTickets :many
+SELECT
+  t.ticket_id,
+  sec.section_id,
+  sec.section_name,
+  s.row_label,
+  s.seat_number,
+  r.release_id,
+  r.release_name,
+  r.release_type,
+  (t.held_price * 100)::bigint AS price_cents
+FROM
+  tickets t
+  JOIN seats s ON s.seat_id = t.seat_id
+  JOIN sections sec ON sec.section_id = s.section_id
+  JOIN releases r ON r.release_id = t.release_id
+WHERE
+  t.hold_id = $1::bigint
+  AND t.ticket_status = 'held'
+ORDER BY
+  t.ticket_id
+`
+
+type ListHoldTicketsRow struct {
+	TicketID    int64
+	SectionID   int64
+	SectionName string
+	RowLabel    string
+	SeatNumber  string
+	ReleaseID   int64
+	ReleaseName string
+	ReleaseType string
+	PriceCents  int64
+}
+
+// ListHoldTickets returns a hold's tickets as the API shows them: seat,
+// section, release, and the price copied when they were held, in cents.
+func (q *Queries) ListHoldTickets(ctx context.Context, holdID int64) ([]ListHoldTicketsRow, error) {
+	rows, err := q.db.Query(ctx, listHoldTickets, holdID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHoldTicketsRow
+	for rows.Next() {
+		var i ListHoldTicketsRow
+		if err := rows.Scan(
+			&i.TicketID,
+			&i.SectionID,
+			&i.SectionName,
+			&i.RowLabel,
+			&i.SeatNumber,
+			&i.ReleaseID,
+			&i.ReleaseName,
+			&i.ReleaseType,
+			&i.PriceCents,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

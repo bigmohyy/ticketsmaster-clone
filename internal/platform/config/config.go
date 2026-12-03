@@ -45,11 +45,29 @@ type Config struct {
 
 	CORS CORSConfig
 
+	Holds HoldsConfig
+
 	// RequestTimeout is how long one request may take before its context is
 	// cancelled, stopping its database work. Always less than WriteTimeout,
 	// so the timeout response can still be sent. (REQUEST_TIMEOUT)
 	RequestTimeout time.Duration
 }
+
+// HoldsConfig configures ticket holds (docs/api-design.md, Step 4 design
+// 4.9). API settings only: the worker reads none.
+type HoldsConfig struct {
+	// Duration is how long a hold lasts: its expires_at is set this far
+	// from Postgres's now() when it is created, and never moves. Between
+	// minHoldDuration and maxHoldDuration. (HOLD_DURATION, default 10m)
+	Duration time.Duration
+}
+
+// The bounds of HOLD_DURATION: under a minute, a fan can't finish paying;
+// over an hour, a fan who walked away keeps seats from everyone else.
+const (
+	minHoldDuration = time.Minute
+	maxHoldDuration = time.Hour
+)
 
 // WriteTimeout is the HTTP server's limit for writing a response. main sets
 // it on the server; it lives here so REQUEST_TIMEOUT can be checked against
@@ -333,6 +351,12 @@ func Load() (Config, error) {
 
 	// CORS_MAX_AGE: optional, a duration like "10m".
 	cfg.CORS.MaxAge = getCORSMaxAge(&errs, getEnv("CORS_MAX_AGE", "10m"))
+
+	// Holds.
+	cfg.Holds.Duration = getDuration(&errs, "HOLD_DURATION", "10m")
+	if d := cfg.Holds.Duration; d != 0 && (d < minHoldDuration || d > maxHoldDuration) {
+		errs = append(errs, fmt.Errorf("HOLD_DURATION must be between %s and %s, got %s", minHoldDuration, maxHoldDuration, d))
+	}
 
 	// REQUEST_TIMEOUT: optional, a duration like "10s".
 	cfg.RequestTimeout = getRequestTimeout(&errs, getEnv("REQUEST_TIMEOUT", "10s"))

@@ -83,6 +83,27 @@ func TestInvalidFieldsCopiesTheMap(t *testing.T) {
 	}
 }
 
+func TestWithDetailsCopies(t *testing.T) {
+	base := Conflict("hold_exists", "You already hold tickets for this event")
+	details := map[string]any{"hold_id": int64(7)}
+
+	err := base.WithDetails(details)
+	details["hold_id"] = int64(8)
+
+	if base.Details != nil {
+		t.Error("WithDetails must not modify the original error")
+	}
+	if err.Details["hold_id"] != int64(7) {
+		t.Errorf("Details = %v; want the map as it was passed (copied)", err.Details)
+	}
+	if !errors.Is(err, base) {
+		t.Error("an error with details still matches its base error")
+	}
+	if c := err.WithCause(errors.New("x")); c.Details["hold_id"] != int64(7) {
+		t.Errorf("WithCause dropped the details: %v", c.Details)
+	}
+}
+
 func TestKindString(t *testing.T) {
 	if got := KindGone.String(); got != "gone" {
 		t.Errorf("String = %q, want %q", got, "gone")

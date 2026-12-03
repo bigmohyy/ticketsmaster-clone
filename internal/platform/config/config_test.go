@@ -26,6 +26,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
+		"HOLD_DURATION",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -315,6 +316,26 @@ func TestLoadRequestTimeout(t *testing.T) {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
 			t.Errorf("REQUEST_TIMEOUT=%s: err = %v, want a REQUEST_TIMEOUT error", raw, err)
+		}
+	}
+}
+
+func TestLoadHoldDuration(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 10 * time.Minute, "1m": time.Minute, "1h": time.Hour, "15m": 15 * time.Minute} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("HOLD_DURATION=%q: %v", raw, err)
+		}
+		if cfg.Holds.Duration != want {
+			t.Errorf("HOLD_DURATION=%q: Duration = %s, want %s", raw, cfg.Holds.Duration, want)
+		}
+	}
+
+	for _, raw := range []string{"0s", "-1m", "59s", "61m", "10", "soon"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION") {
+			t.Errorf("HOLD_DURATION=%s: err = %v, want a HOLD_DURATION error", raw, err)
 		}
 	}
 }

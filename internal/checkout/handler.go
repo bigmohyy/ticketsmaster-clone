@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -59,15 +60,66 @@ func (r createHoldRequest) Validate() error {
 	if p := ticketIDsProblem(r.TicketIDs); p != "" {
 		problems["ticket_ids"] = p
 	}
-	if r.PresaleCode != nil {
-		if n := utf8.RuneCountInString(*r.PresaleCode); n == 0 || n > maxPresaleCodeLength {
-			problems["presale_code"] = "must be 1 to " + strconv.Itoa(maxPresaleCodeLength) + " characters (leave it out when there is none)"
-		}
+	if p := presaleCodeProblem(r.PresaleCode); p != "" {
+		problems["presale_code"] = p
 	}
 	if len(problems) > 0 {
 		return apperr.InvalidFields(problems)
 	}
 	return nil
+}
+
+// updateHoldRequest is the body of PATCH /holds/{hold_id}.
+type updateHoldRequest struct {
+	AddTicketIDs    []int64 `json:"add_ticket_ids"`
+	RemoveTicketIDs []int64 `json:"remove_ticket_ids"`
+	PresaleCode     *string `json:"presale_code"`
+}
+
+// Validate checks the request's shape: at least one ticket to add or
+// remove, each list at most maxTicketsPerRequest positive IDs without
+// duplicates, no ticket in both, and the presale code as in POST. Every
+// problem is reported together.
+func (r updateHoldRequest) Validate() error {
+	problems := map[string]string{}
+	if len(r.AddTicketIDs) == 0 && len(r.RemoveTicketIDs) == 0 {
+		problems["add_ticket_ids"] = "list tickets to add, to remove, or both"
+	}
+	for field, ids := range map[string][]int64{"add_ticket_ids": r.AddTicketIDs, "remove_ticket_ids": r.RemoveTicketIDs} {
+		if len(ids) == 0 {
+			continue
+		}
+		if p := ticketIDsProblem(ids); p != "" {
+			problems[field] = p
+		}
+	}
+	if problems["remove_ticket_ids"] == "" {
+		for _, id := range r.AddTicketIDs {
+			if slices.Contains(r.RemoveTicketIDs, id) {
+				problems["remove_ticket_ids"] = "must not list a ticket that add_ticket_ids lists"
+				break
+			}
+		}
+	}
+	if p := presaleCodeProblem(r.PresaleCode); p != "" {
+		problems["presale_code"] = p
+	}
+	if len(problems) > 0 {
+		return apperr.InvalidFields(problems)
+	}
+	return nil
+}
+
+// presaleCodeProblem says what is wrong with a presale code, or "" (none
+// sent is fine).
+func presaleCodeProblem(code *string) string {
+	if code == nil {
+		return ""
+	}
+	if n := utf8.RuneCountInString(*code); n == 0 || n > maxPresaleCodeLength {
+		return "must be 1 to " + strconv.Itoa(maxPresaleCodeLength) + " characters (leave it out when there is none)"
+	}
+	return ""
 }
 
 // ticketIDsProblem says what is wrong with a list of ticket IDs, or "".
@@ -131,6 +183,36 @@ func (h *Handler) GetHold(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hold, err := h.service.GetHold(r.Context(), userID, holdID)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, newHoldResponse(hold))
+}
+
+// UpdateHold handles PATCH /api/v1/holds/{hold_id}: 200 with the changed
+// hold. The expiry doesn't move.
+func (h *Handler) UpdateHold(w http.ResponseWriter, r *http.Request) {
+	userID, ok := reqctx.UserID(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, errUnauthenticated)
+		return
+	}
+	holdID, ok := pathID(r, "hold_id")
+	if !ok {
+		httpx.WriteError(w, r, errInvalidHoldID)
+		return
+	}
+	req, err := httpx.DecodeJSON[updateHoldRequest](w, r)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	in := UpdateHoldInput{UserID: userID, HoldID: holdID, Add: req.AddTicketIDs, Remove: req.RemoveTicketIDs}
+	if req.PresaleCode != nil {
+		in.PresaleCode = *req.PresaleCode
+	}
+	hold, err := h.service.UpdateHold(r.Context(), in)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

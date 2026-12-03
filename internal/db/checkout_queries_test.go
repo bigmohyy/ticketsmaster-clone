@@ -175,10 +175,35 @@ func TestClaimTickets(t *testing.T) {
 	if err != nil || len(rows) != 0 {
 		t.Errorf("another event's ticket: %v, %v; want none", claimedIDs(rows), err)
 	}
+
+	// Nothing is claimed for a hold that has ended, or for another event's
+	// hold, though the tickets are available: the last claim, for an
+	// active hold of the event, gets them.
+	free := createHoldFixture(t, tx, 2)
+	carl := createTestUser(t, q, "carl").UserID
+	ended := createHold(t, q, carl, free.eventID, 10*time.Minute)
+	if _, err := q.EndHold(ctx, db.EndHoldParams{HoldID: ended, Status: "released"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: ended})
+	if err != nil || len(rows) != 0 {
+		t.Errorf("a claim for an ended hold: %v, %v; want none", claimedIDs(rows), err)
+	}
+	otherEvents := createHold(t, q, carl, other.eventID, 10*time.Minute)
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: otherEvents})
+	if err != nil || len(rows) != 0 {
+		t.Errorf("a claim for another event's hold: %v, %v; want none", claimedIDs(rows), err)
+	}
+	active := createHold(t, q, carl, free.eventID, 10*time.Minute)
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: active})
+	if err != nil || !slices.Equal(claimedIDs(rows), free.tickets) {
+		t.Errorf("a claim for an active hold of the event: %v, %v; want both tickets (they were available)", claimedIDs(rows), err)
+	}
 }
 
-// Freeing makes a hold's tickets available again, all of them or some,
-// and touches no other hold's.
+// Freeing makes a hold's tickets available again, some of them
+// (FreeHoldTickets) or all (FreeAllHoldTickets), and touches no other
+// hold's.
 func TestFreeHoldTickets(t *testing.T) {
 	tx := testTx(t)
 	q := db.New(tx)
@@ -197,9 +222,13 @@ func TestFreeHoldTickets(t *testing.T) {
 	if err != nil || len(freed) != 1 || freed[0].TicketID != f.tickets[1] || freed[0].SectionID != f.sectionID {
 		t.Errorf("freeing ticket 2 (and Bob's 4) from Ann's hold = %+v, %v; want ticket 2 only", freed, err)
 	}
-	freed, err = q.FreeHoldTickets(ctx, db.FreeHoldTicketsParams{HoldID: annHold})
-	if err != nil || len(freed) != 2 {
-		t.Errorf("freeing the rest of Ann's hold = %+v, %v; want tickets 1 and 3", freed, err)
+	freed, err = q.FreeHoldTickets(ctx, db.FreeHoldTicketsParams{HoldID: annHold, TicketIds: []int64{}})
+	if err != nil || len(freed) != 0 {
+		t.Errorf("freeing an empty list = %+v, %v; want nothing freed", freed, err)
+	}
+	all, err := q.FreeAllHoldTickets(ctx, annHold)
+	if err != nil || len(all) != 2 {
+		t.Errorf("freeing the rest of Ann's hold = %+v, %v; want tickets 1 and 3", all, err)
 	}
 	var available int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tickets WHERE event_id = $1 AND ticket_status = 'available'
@@ -322,6 +351,20 @@ func TestCountTicketsTowardLimit(t *testing.T) {
 	if n, err := q.CountTicketsTowardLimit(ctx, db.CountTicketsTowardLimitParams{EventID: f.eventID, UserID: bob}); n != 1 || err != nil {
 		t.Errorf("Bob's count = %d, %v; want 1", n, err)
 	}
+
+	// A ticket sold out of Ann's still-active hold to Bob, keeping its
+	// hold_id (the schema allows it): it counts as Bob's, not as Ann's
+	// held ticket too.
+	if _, err := tx.Exec(ctx, `UPDATE tickets SET ticket_status = 'sold', owner_id = $2, barcode = $3 WHERE ticket_id = $1`,
+		f.tickets[2], bob, f.tag+"-barcode2"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := q.CountTicketsTowardLimit(ctx, db.CountTicketsTowardLimitParams{EventID: f.eventID, UserID: ann}); n != 2 || err != nil {
+		t.Errorf("Ann's count after the sale = %d, %v; want 2 (1 owned + 1 held)", n, err)
+	}
+	if n, err := q.CountTicketsTowardLimit(ctx, db.CountTicketsTowardLimitParams{EventID: f.eventID, UserID: bob}); n != 2 || err != nil {
+		t.Errorf("Bob's count after the sale = %d, %v; want 2 (1 owned + 1 held)", n, err)
+	}
 }
 
 // Anti-spinning counts holds that ended expired or released within the
@@ -416,8 +459,8 @@ func TestExpiryQueries(t *testing.T) {
 
 	createHold(t, q, ann, f.eventID, 90*time.Second)
 	next, err := q.NextHoldExpiry(ctx)
-	if err != nil || !next.AnyActive || next.WaitMs > 90_000 {
-		t.Errorf("NextHoldExpiry = %+v, %v; want a hold due within 90 s", next, err)
+	if err != nil || next > 90_000 {
+		t.Errorf("NextHoldExpiry = %d ms, %v; want a hold due within 90 s", next, err)
 	}
 
 	older := createHold(t, q, bob, f.eventID, -2*time.Minute)
@@ -438,8 +481,8 @@ func TestExpiryQueries(t *testing.T) {
 	if one, err := q.ListExpiredHolds(ctx, 1); err != nil || len(one) != 1 {
 		t.Errorf("ListExpiredHolds(1) = %v, %v; want one hold", one, err)
 	}
-	if next, err := q.NextHoldExpiry(ctx); err != nil || next.WaitMs > -115_000 {
-		t.Errorf("NextHoldExpiry with a hold 2 minutes due = %+v, %v; want -115 s or less", next, err)
+	if next, err := q.NextHoldExpiry(ctx); err != nil || next > -115_000 {
+		t.Errorf("NextHoldExpiry with a hold 2 minutes due = %d ms, %v; want -115 s or less", next, err)
 	}
 }
 
@@ -587,6 +630,63 @@ func TestTwoHoldsFromOneFan(t *testing.T) {
 	}
 	if code, constraint := pgCode(<-done); code != "23505" || constraint != "holds_one_active_per_user_event_idx" {
 		t.Errorf("the second hold: code %q on %q; want a unique violation on holds_one_active_per_user_event_idx", code, constraint)
+	}
+}
+
+// RACE: LockTickets in overlapping transactions, each asking for its
+// tickets in a different order, half of them forced onto the index (ID
+// order) and half onto a table scan (storage order, the first three
+// tickets stored last): every one finishes, because the query sorts
+// before it locks. LockTickets locks tickets whatever their status, so
+// it alone decides the order. Without its ORDER BY, the two plans lock
+// in different orders and deadlock.
+func TestLockTicketsDoesNotDeadlock(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedHoldFixture(t, pool, 6)
+	tk := f.tickets
+	if _, err := pool.Exec(ctx, "UPDATE tickets SET updated_at = now() WHERE ticket_id = ANY ($1)", tk[:3]); err != nil {
+		t.Fatal(err)
+	}
+	orders := [][]int64{
+		{tk[5], tk[0], tk[3]},
+		{tk[3], tk[5], tk[1]},
+		{tk[1], tk[2], tk[4], tk[5]},
+		{tk[4], tk[3], tk[0]},
+		{tk[2], tk[0], tk[5], tk[3]},
+		{tk[0], tk[1]},
+	}
+	for round := range 15 {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i, ids := range orders {
+			wg.Go(func() {
+				<-start
+				err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					plan := "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off" // the index, in ID order
+					if i%2 == 1 {
+						plan = "SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off" // the table
+					}
+					if _, err := tx.Exec(ctx, plan); err != nil {
+						return err
+					}
+					locked, err := db.New(tx).LockTickets(ctx, db.LockTicketsParams{EventID: f.eventID, TicketIds: ids})
+					if err != nil {
+						return err
+					}
+					if len(locked) != len(ids) || !slices.IsSorted(locked) {
+						t.Errorf("round %d, lock %d: locked %v; want all of %v, sorted", round, i, locked, ids)
+					}
+					time.Sleep(time.Millisecond) // keep the locks a moment, so they overlap
+					return errLost
+				})
+				if !errors.Is(err, errLost) {
+					t.Errorf("round %d, lock %d: %v; want it to finish (no deadlock)", round, i, err)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
 	}
 }
 

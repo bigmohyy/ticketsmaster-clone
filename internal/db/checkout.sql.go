@@ -21,6 +21,16 @@ WITH
       t.event_id = $2
       AND t.ticket_id = ANY ($3::bigint[])
       AND t.ticket_status = 'available'
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          holds h
+        WHERE
+          h.hold_id = $1::bigint
+          AND h.event_id = $2
+          AND h.hold_status = 'active'
+      )
     ORDER BY
       t.ticket_id
     FOR UPDATE
@@ -60,7 +70,13 @@ type ClaimTicketsRow struct {
 // copying each release's price into held_price, and returns the tickets it
 // claimed with their sections (for the cache). Only tickets still
 // available are claimed: fewer rows than requested means another fan got
-// some, and the caller rolls back (all-or-nothing).
+// some, and the caller rolls back (all-or-nothing). Nothing is claimed
+// for a hold that isn't active, or is for another event. That check reads
+// the hold without locking it, so it is only sound for a caller holding
+// the hold's row lock (every caller does: POST creates the hold in the
+// same transaction, PATCH locks it first); without that lock, a release
+// committing right after the check could still leave tickets in an ended
+// hold.
 //
 // The tickets are locked first, sorted by ticket_id (the MATERIALIZED CTE
 // runs on its own, before the UPDATE), so two claims of overlapping seats
@@ -125,39 +141,44 @@ func (q *Queries) CountEndedUnpaidHolds(ctx context.Context, arg CountEndedUnpai
 
 const countTicketsTowardLimit = `-- name: CountTicketsTowardLimit :one
 SELECT
-  count(*)::bigint AS tickets
-FROM
-  tickets t
-WHERE
-  t.event_id = $1
-  AND (
+  (
     (
-      t.ticket_status = 'sold'
-      AND t.owner_id = $2::bigint
-    )
-    OR t.hold_id IN (
       SELECT
-        h.hold_id
+        count(*)
+      FROM
+        tickets t
+      WHERE
+        t.owner_id = $1::bigint
+        AND t.event_id = $2
+        AND t.ticket_status = 'sold'
+    ) + (
+      SELECT
+        count(*)
       FROM
         holds h
+        JOIN tickets t ON t.hold_id = h.hold_id
       WHERE
-        h.user_id = $2
-        AND h.event_id = $1
+        h.user_id = $1
+        AND h.event_id = $2
         AND h.hold_status = 'active'
+        AND t.ticket_status = 'held'
     )
-  )
+  )::bigint AS tickets
 `
 
 type CountTicketsTowardLimitParams struct {
-	EventID int64
 	UserID  int64
+	EventID int64
 }
 
 // CountTicketsTowardLimit counts what a fan's ticket_limit for an event
 // covers (decided 2026-12-03, 2A): the tickets they own for it plus those in
-// their active hold for it.
+// their active hold for it. Two separate counts, each on its own index
+// (tickets_owner_id_idx; holds_one_active_per_user_event_idx, then
+// tickets_hold_id_idx), summed: one WHERE with an OR would scan the
+// event's tickets.
 func (q *Queries) CountTicketsTowardLimit(ctx context.Context, arg CountTicketsTowardLimitParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countTicketsTowardLimit, arg.EventID, arg.UserID)
+	row := q.db.QueryRow(ctx, countTicketsTowardLimit, arg.UserID, arg.EventID)
 	var tickets int64
 	err := row.Scan(&tickets)
 	return tickets, err
@@ -228,6 +249,67 @@ func (q *Queries) EndHold(ctx context.Context, arg EndHoldParams) (int64, error)
 	return result.RowsAffected(), nil
 }
 
+const freeAllHoldTickets = `-- name: FreeAllHoldTickets :many
+WITH
+  locked AS MATERIALIZED (
+    SELECT
+      t.ticket_id
+    FROM
+      tickets t
+    WHERE
+      t.hold_id = $1::bigint
+      AND t.ticket_status = 'held'
+    ORDER BY
+      t.ticket_id
+    FOR UPDATE
+  )
+UPDATE tickets t
+SET
+  ticket_status = 'available',
+  hold_id = NULL,
+  held_price = NULL,
+  updated_at = now()
+FROM
+  locked l,
+  seats s
+WHERE
+  t.ticket_id = l.ticket_id
+  AND s.seat_id = t.seat_id
+RETURNING
+  t.ticket_id,
+  s.section_id
+`
+
+type FreeAllHoldTicketsRow struct {
+	TicketID  int64
+	SectionID int64
+}
+
+// FreeAllHoldTickets makes every ticket of a hold available again (the
+// hold is ending), and returns them with their sections (for the cache).
+// Locked sorted by ticket_id, like ClaimTickets. Call it with the hold
+// locked: the hold's row lock is what keeps its tickets from changing
+// meanwhile. Only held tickets are touched: a sold ticket keeps its owner.
+func (q *Queries) FreeAllHoldTickets(ctx context.Context, holdID int64) ([]FreeAllHoldTicketsRow, error) {
+	rows, err := q.db.Query(ctx, freeAllHoldTickets, holdID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FreeAllHoldTicketsRow
+	for rows.Next() {
+		var i FreeAllHoldTicketsRow
+		if err := rows.Scan(&i.TicketID, &i.SectionID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const freeHoldTickets = `-- name: FreeHoldTickets :many
 WITH
   locked AS MATERIALIZED (
@@ -238,10 +320,7 @@ WITH
     WHERE
       t.hold_id = $1::bigint
       AND t.ticket_status = 'held'
-      AND (
-        $2::bigint[] IS NULL
-        OR t.ticket_id = ANY ($2::bigint[])
-      )
+      AND t.ticket_id = ANY ($2::bigint[])
     ORDER BY
       t.ticket_id
     FOR UPDATE
@@ -273,11 +352,10 @@ type FreeHoldTicketsRow struct {
 	SectionID int64
 }
 
-// FreeHoldTickets makes a hold's tickets available again, all of them when
-// ticket_ids is NULL, else only those, and returns them with their sections
-// (for the cache). Locked sorted by ticket_id, like ClaimTickets. Call it
-// with the hold locked: the hold's row lock is what keeps its tickets from
-// changing meanwhile.
+// FreeHoldTickets makes some of a hold's tickets available again (PATCH
+// removing them): only those among ticket_ids that this hold has. Returns
+// them with their sections, locks and touches tickets like
+// FreeAllHoldTickets. Call it with the hold locked.
 func (q *Queries) FreeHoldTickets(ctx context.Context, arg FreeHoldTicketsParams) ([]FreeHoldTicketsRow, error) {
 	rows, err := q.db.Query(ctx, freeHoldTickets, arg.HoldID, arg.TicketIds)
 	if err != nil {
@@ -402,10 +480,13 @@ SELECT
   t.release_id,
   s.section_id,
   t.ticket_status,
-  t.hold_id
+  t.hold_id,
+  (sec.layout_id = e.layout_id)::boolean AS seat_in_layout
 FROM
   tickets t
   JOIN seats s ON s.seat_id = t.seat_id
+  JOIN sections sec ON sec.section_id = s.section_id
+  JOIN events e ON e.event_id = t.event_id
 WHERE
   t.ticket_id = ANY ($1::bigint[])
 ORDER BY
@@ -419,11 +500,14 @@ type GetTicketsForHoldRow struct {
 	SectionID    int64
 	TicketStatus string
 	HoldID       *int64
+	SeatInLayout bool
 }
 
 // GetTicketsForHold returns the requested tickets with what POST and PATCH
-// check: their event, release and section, their status and hold. Missing
-// IDs are simply not returned.
+// check: their event, release and section, their status and hold, and
+// whether the seat is in the event's layout (the database can't enforce
+// it; a ticket whose seat isn't is answered like one of another event,
+// decided 2026-12-03). Missing IDs are simply not returned.
 func (q *Queries) GetTicketsForHold(ctx context.Context, ticketIds []int64) ([]GetTicketsForHoldRow, error) {
 	rows, err := q.db.Query(ctx, getTicketsForHold, ticketIds)
 	if err != nil {
@@ -440,6 +524,7 @@ func (q *Queries) GetTicketsForHold(ctx context.Context, ticketIds []int64) ([]G
 			&i.SectionID,
 			&i.TicketStatus,
 			&i.HoldID,
+			&i.SeatInLayout,
 		); err != nil {
 			return nil, err
 		}
@@ -674,39 +759,79 @@ func (q *Queries) LockHoldForExpiry(ctx context.Context, holdID int64) (LockHold
 	return i, err
 }
 
+const lockTickets = `-- name: LockTickets :many
+SELECT
+  ticket_id
+FROM
+  tickets
+WHERE
+  event_id = $1
+  AND ticket_id = ANY ($2::bigint[])
+ORDER BY
+  ticket_id
+FOR UPDATE
+`
+
+type LockTicketsParams struct {
+	EventID   int64
+	TicketIds []int64
+}
+
+// LockTickets locks the given tickets of an event, sorted by ticket_id,
+// and returns the IDs it locked. PATCH /holds takes it right after the
+// hold's lock, for the added and removed tickets together, before changing
+// anything: its claim and its freeing then only re-take locks it already
+// has, so the change as a whole keeps the lock order (the hold, then
+// tickets by ID).
+func (q *Queries) LockTickets(ctx context.Context, arg LockTicketsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockTickets, arg.EventID, arg.TicketIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var ticket_id int64
+		if err := rows.Scan(&ticket_id); err != nil {
+			return nil, err
+		}
+		items = append(items, ticket_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const nextHoldExpiry = `-- name: NextHoldExpiry :one
 SELECT
-  count(*) > 0 AS any_active,
-  coalesce(
-    (
-      extract(
-        epoch
-        FROM
-          min(expires_at) - now()
-      ) * 1000
-    )::bigint,
-    0
+  (
+    extract(
+      epoch
+      FROM
+        expires_at - now()
+    ) * 1000
   )::bigint AS wait_ms
 FROM
   holds
 WHERE
   hold_status = 'active'
+ORDER BY
+  expires_at
+LIMIT
+  1
 `
 
-type NextHoldExpiryRow struct {
-	AnyActive bool
-	WaitMs    int64
-}
-
-// NextHoldExpiry returns whether any hold is active and, if so, how long
-// until the next one expires, in milliseconds by Postgres's clock (negative
-// if one is already due): the expiry worker sleeps that long. wait_ms is 0
-// when none is active (min of nothing is NULL).
-func (q *Queries) NextHoldExpiry(ctx context.Context) (NextHoldExpiryRow, error) {
+// NextHoldExpiry returns how long until the next active hold expires, in
+// milliseconds by Postgres's clock (negative if one is already due): the
+// expiry worker sleeps that long. The earliest expires_at only, read from
+// the start of holds_active_expires_at_idx (the min, without counting the
+// active holds); no row when none is active.
+func (q *Queries) NextHoldExpiry(ctx context.Context) (int64, error) {
 	row := q.db.QueryRow(ctx, nextHoldExpiry)
-	var i NextHoldExpiryRow
-	err := row.Scan(&i.AnyActive, &i.WaitMs)
-	return i, err
+	var wait_ms int64
+	err := row.Scan(&wait_ms)
+	return wait_ms, err
 }
 
 const openWindowsForReleases = `-- name: OpenWindowsForReleases :many

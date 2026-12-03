@@ -435,6 +435,7 @@ func TestProtectedRouteDuringASessionOutage(t *testing.T) {
 		{http.MethodPatch, "/api/v1/me"},
 		{http.MethodPost, "/api/v1/holds"},
 		{http.MethodGet, "/api/v1/holds/1"},
+		{http.MethodPatch, "/api/v1/holds/1"},
 		{http.MethodDelete, "/api/v1/holds/1"},
 	} {
 		req := withCookie(httptest.NewRequest(route.method, route.path, strings.NewReader(`{"first_name":"Ada"}`)), token)

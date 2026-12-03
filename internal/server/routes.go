@@ -57,6 +57,7 @@ func registerRoutes(r chi.Router, deps Deps) {
 			r.Use(deps.Sessions.RequireUser)
 			r.Post("/holds", deps.Holds.CreateHold)
 			r.Get("/holds/{hold_id}", deps.Holds.GetHold)
+			r.Patch("/holds/{hold_id}", deps.Holds.UpdateHold)
 			r.Delete("/holds/{hold_id}", deps.Holds.ReleaseHold)
 		})
 	})

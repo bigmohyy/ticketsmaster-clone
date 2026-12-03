@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-03 (step 4, build step 2 done).
+Last updated: 2026-12-03 (step 4, build step 3: second review fixes done, committed).
 
 ## Review findings, not fixed yet
 
@@ -19,7 +19,10 @@ Last updated: 2026-12-03 (step 4, build step 2 done).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (its calls for review are listed in 4.11); next: build step 3 (`PATCH /holds`). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ with the review fixes of 2026-12-03 (this round's calls for review are listed in 4.11); next: build step 4 (rush). |
+| A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
+| Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
+| When an event goes back to draft, decide whether its active holds are released | Step 6 (organizer side) | Until then a fan's hold of a draft event still answers `GET` 200, deliberately; `POST` and `PATCH` answer 404 `event_not_found` (decided 2026-12-03). |
 | Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
 | A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
 | Early "seat taken" reject from the seat-status cache (it may only say "held"; Postgres decides every claim) | Phase 2, with the load tests | Step 4 design 4.1. |
@@ -36,7 +39,37 @@ Last updated: 2026-12-03 (step 4, build step 2 done).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-12-01, build step 9: step 3 complete)
+## Closed in the last round (2026-12-03, step 4 build step 3, second review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; `TestUpdateAgainstRelease -count=60` (600 races) passes; 7 of 7 mutations caught.
+
+- Rulings: the four calls accepted; GET of a hold of a draft event stays 200, deliberately (documented in `GetHold`, 4.5, and `TestGetHoldOfADraftEvent`); the release of such holds is an open item for step 6.
+- PATCH's unlocked reads in one snapshot. Evidence: without it, 2 of 600 races answered `tickets_not_in_hold` instead of `hold_released`; with it, 0.
+- Lock flooding: `len(add) > ticket_limit` and added tickets taken elsewhere refused before any lock (`TestUpdateHoldRefusalsLockNothing`; order cases in `TestUpdateHoldChecks`).
+- The claim test claims really available tickets (`TestClaimTickets`; mutation "claim ignores the hold" now caught there).
+- The probe in the suite: `TestUpdateHoldThatExpiresWhileWaitingForTheLock`, asserting 200 (decided 2026-12-03: keep `now()`).
+- `TestLockTicketsDoesNotDeadlock` (two forced plans; removing `ORDER BY` caught).
+- The freed-count guard in `UpdateHold` (untestable without a fake: it guards what can't happen).
+- `CountTicketsTowardLimit`'s hold side counts only `held` (`TestCountTicketsTowardLimit`, a sold ticket keeping its `hold_id`).
+- `Repository.nextHoldExpiry` with `TestNextHoldExpiry` (none active, ended only, the earliest, one already due).
+- `openWindow.StartsAt` commented for build step 4; comments fixed (`TestSwapAgainstAnotherFansPatch`, `ClaimTickets`: its hold check relies on the caller holding the hold's lock; `api-design.md` 4.4 item 3).
+
+## Closed earlier (2026-12-03, step 4 build step 3 review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 15 of 16 mutations caught, the 16th (removing `LockTickets`) equivalent and explained in `docs/api-design.md` 4.11, build step 3.
+
+- Decision (a): a ticket whose seat isn't in the event's layout is 400 `tickets_not_in_event`, in POST and PATCH. Tests: `TestCreateHoldTicketsNotInEvent`, a `TestUpdateHoldChecks` case.
+- PATCH's order: ended or past expiry → 410 first (the expiring still done, in its own transaction); `tickets_already_in_hold` (and `tickets_not_in_hold`) before the sale-window and presale checks; a draft event → 404 as in POST. Tests: the order cases in `TestUpdateHoldChecks`.
+- `ticket_limit` refuses only a change that makes the hold bigger. Test: `TestUpdateHoldOverALoweredLimit`.
+- One sorted `LockTickets` of added ∪ removed before any change. Test: `TestSwapAgainstAnotherFansPatch` (deadlock retries counted: none; locking only the added tickets gives 14-15 in 30 rounds); `TestSwapAgainstOverlappingClaims`.
+- `FreeAllHoldTickets` / `FreeHoldTickets` (a no-op for an empty list); `ClaimTickets` requires an active hold of the event (DB test).
+- `CountTicketsTowardLimit`: two indexed counts summed; `NextHoldExpiry`: the earliest `expires_at` only.
+- Tests: Postgres's clock (`TestHoldsUsePostgresClock`); the re-check under the lock (`TestUpdateHoldRechecksUnderTheLock`); race tests use new fans each round (independent of the anti-spinning limit).
+- The repository keeps `section_id` and `starts_at`.
+- Docs: 4.5 and 4.11 item 3 ("ended or past expiry → 410", every error code listed).
+- The leftover fixture `holddnb6x10hedtk` (event 4615 and its 6 users) deleted; so was `chkdnb8u0ubng00`, left by a test run killed during the mutation checks.
+
+## Closed earlier (2026-12-01, build step 9: step 3 complete)
 
 - The full Postman run on a fresh seed (the owner reloaded it): 51 requests, 270 assertions, 0 failures; no ERROR in the API's log.
 - Untested `MarkDeleted` failing after a password change: `TestPasswordChangeWhenMarkingDeletedFails` (the change is made, the failure logged at WARN, a cached copy of an old session still answers until its entry expires: the accepted risk, now pinned).

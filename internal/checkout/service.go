@@ -29,16 +29,16 @@ var (
 	errTicketsNotInEvent = apperr.Invalid("tickets_not_in_event", "Some of these tickets are not part of this event.")
 	// errNotOnSale: the event is cancelled, or a ticket's release has no
 	// sale window open now.
-	errNotOnSale            = apperr.Conflict("not_on_sale", "Some of these tickets are not on sale right now.")
-	errPresaleCodeRequired  = apperr.Forbidden("presale_code_required", "These tickets are in a presale: a presale code is needed.")
-	errWrongPresaleCode     = apperr.Forbidden("wrong_presale_code", "The presale code is wrong.")
-	errTicketLimitExceeded  = apperr.Conflict("ticket_limit_exceeded", "That is more tickets than this event allows per fan.")
-	errHoldExists           = apperr.Conflict("hold_exists", "You already hold tickets for this event. Change or release that hold first.")
-	errTicketsUnavailable   = apperr.Conflict("tickets_unavailable", "Some of these tickets were just taken.")
-	errHoldNotFound         = apperr.NotFound("hold_not_found", "Hold not found.")
-	errHoldExpired          = apperr.Gone("hold_expired", "This hold has expired.")
-	errHoldReleased         = apperr.Gone("hold_released", "This hold was released.")
-	errHoldConverted        = apperr.Gone("hold_converted", "This hold was paid for.")
+	errNotOnSale           = apperr.Conflict("not_on_sale", "Some of these tickets are not on sale right now.")
+	errPresaleCodeRequired = apperr.Forbidden("presale_code_required", "These tickets are in a presale: a presale code is needed.")
+	errWrongPresaleCode    = apperr.Forbidden("wrong_presale_code", "The presale code is wrong.")
+	errTicketLimitExceeded = apperr.Conflict("ticket_limit_exceeded", "That is more tickets than this event allows per fan.")
+	errHoldExists          = apperr.Conflict("hold_exists", "You already hold tickets for this event. Change or release that hold first.")
+	errTicketsUnavailable  = apperr.Conflict("tickets_unavailable", "Some of these tickets were just taken.")
+	errHoldNotFound        = apperr.NotFound("hold_not_found", "Hold not found.")
+	errHoldExpired         = apperr.Gone("hold_expired", "This hold has expired.")
+	errHoldReleased        = apperr.Gone("hold_released", "This hold was released.")
+	errHoldConverted       = apperr.Gone("hold_converted", "This hold was paid for.")
 )
 
 // HoldPolicy holds the settings of holds (config.HoldsConfig).
@@ -112,7 +112,8 @@ type CreateHoldInput struct {
 //
 //  1. the event exists and isn't a draft (404), and isn't cancelled (409
 //     not_on_sale); no more tickets than ticket_limit at all (409);
-//  2. every ticket exists and belongs to the event (400, listed);
+//  2. every ticket exists, belongs to the event and has a seat in its
+//     layout (400 tickets_not_in_event, listed);
 //  3. the fan's stale hold for the event (active but past its expiry) is
 //     expired in its own short transaction; an active one left is 409
 //     hold_exists with its hold_id;
@@ -174,12 +175,13 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 	return s.claim(ctx, in.UserID, in.EventID, ids, s.policy.Duration)
 }
 
-// ticketsNotIn returns the requested IDs that are missing from found or
-// belong to another event, sorted.
+// ticketsNotIn returns the requested IDs that are missing from found,
+// belong to another event, or have a seat outside the event's layout,
+// sorted.
 func ticketsNotIn(ids []int64, found []requestedTicket, eventID int64) []int64 {
 	ok := make(map[int64]bool, len(found))
 	for _, t := range found {
-		ok[t.ID] = t.EventID == eventID
+		ok[t.ID] = t.EventID == eventID && t.SeatInLayout
 	}
 	var bad []int64
 	for _, id := range ids {
@@ -209,7 +211,8 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 		if err := tx.endHold(ctx, h.ID, statusExpired); err != nil {
 			return err
 		}
-		return tx.freeHoldTickets(ctx, h.ID)
+		_, err = tx.freeAllHoldTickets(ctx, h.ID)
+		return err
 	})
 	return activeID, err
 }
@@ -305,8 +308,7 @@ func (s *Service) claim(ctx context.Context, userID, eventID int64, ids []int64,
 		}
 		if len(claimed) < len(ids) {
 			// Roll back: the fan keeps nothing, and learns which were taken.
-			taken := slices.DeleteFunc(slices.Clone(ids), func(id int64) bool { return slices.Contains(claimed, id) })
-			return errTicketsUnavailable.WithDetails(map[string]any{"unavailable_ticket_ids": taken})
+			return errTicketsUnavailable.WithDetails(map[string]any{"unavailable_ticket_ids": notIn(ids, ticketIDs(claimed))})
 		}
 		tickets, err := tx.holdTickets(ctx, holdID)
 		if err != nil {
@@ -336,7 +338,10 @@ func (s *Service) claim(ctx context.Context, userID, eventID int64, ids []int64,
 
 // GetHold returns one of the fan's holds (GET /holds/{hold_id}): 404 when
 // it doesn't exist or is another fan's, 410 once it has ended or is past
-// its expiry by Postgres's clock (before the worker caught it).
+// its expiry by Postgres's clock (before the worker caught it). A hold of
+// an event that went back to draft is still answered 200, deliberately
+// (decided 2026-12-03): it is the fan's own; whether such holds are
+// released is decided with step 6. POST and PATCH answer 404 for a draft.
 func (s *Service) GetHold(ctx context.Context, userID, holdID int64) (Hold, error) {
 	var hold Hold
 	err := s.repo.inSnapshot(ctx, func(tx *Repository) error {
@@ -400,7 +405,8 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 		if err := tx.endHold(ctx, h.ID, status); err != nil {
 			return err
 		}
-		return tx.freeHoldTickets(ctx, h.ID)
+		_, err = tx.freeAllHoldTickets(ctx, h.ID)
+		return err
 	})
 }
 

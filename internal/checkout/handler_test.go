@@ -161,3 +161,95 @@ func TestHoldEndpoints(t *testing.T) {
 		t.Errorf("after DELETE the seat is %s", status)
 	}
 }
+
+func TestUpdateHoldRequestValidate(t *testing.T) {
+	code := func(s string) *string { return &s }
+	many := make([]int64, maxTicketsPerRequest+1)
+	for i := range many {
+		many[i] = int64(i + 1)
+	}
+	tests := []struct {
+		name string
+		req  updateHoldRequest
+		bad  []string
+	}{
+		{"add", updateHoldRequest{AddTicketIDs: []int64{1}}, nil},
+		{"remove", updateHoldRequest{RemoveTicketIDs: []int64{1}}, nil},
+		{"swap with a code", updateHoldRequest{AddTicketIDs: []int64{2}, RemoveTicketIDs: []int64{1}, PresaleCode: code("FANS")}, nil},
+		{"nothing", updateHoldRequest{}, []string{"add_ticket_ids"}},
+		{"empty lists", updateHoldRequest{AddTicketIDs: []int64{}, RemoveTicketIDs: []int64{}}, []string{"add_ticket_ids"}},
+		{"a ticket in both", updateHoldRequest{AddTicketIDs: []int64{1, 2}, RemoveTicketIDs: []int64{3, 2}}, []string{"remove_ticket_ids"}},
+		{"a duplicate to add", updateHoldRequest{AddTicketIDs: []int64{1, 1}}, []string{"add_ticket_ids"}},
+		{"a zero to remove", updateHoldRequest{RemoveTicketIDs: []int64{0}}, []string{"remove_ticket_ids"}},
+		{"too many to add", updateHoldRequest{AddTicketIDs: many}, []string{"add_ticket_ids"}},
+		{"an empty code", updateHoldRequest{AddTicketIDs: []int64{1}, PresaleCode: code("")}, []string{"presale_code"}},
+		{"all wrong together", updateHoldRequest{AddTicketIDs: []int64{-1}, RemoveTicketIDs: []int64{2, 2}, PresaleCode: code("")}, []string{"add_ticket_ids", "remove_ticket_ids", "presale_code"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.req.Validate()
+			if tc.bad == nil {
+				if err != nil {
+					t.Errorf("Validate() = %v; want nil", err)
+				}
+				return
+			}
+			e, ok := apperr.As(err)
+			if !ok || e.Code != "validation_failed" || len(e.Fields) != len(tc.bad) {
+				t.Fatalf("Validate() = %v; want validation_failed on %v", err, tc.bad)
+			}
+			for _, f := range tc.bad {
+				if e.Fields[f] == "" {
+					t.Errorf("fields %v; want %q among them", e.Fields, f)
+				}
+			}
+		})
+	}
+}
+
+// PATCH through a router: 200 with the changed hold, 400 for a bad ID or
+// body, 404 for another fan's hold, 409 with details.
+func TestUpdateHoldEndpoint(t *testing.T) {
+	tx := testTx(t)
+	f := newFixture(t, tx, 4)
+	fan, other := f.user(t, tx, "fan"), f.user(t, tx, "other")
+	id := rawHold(t, tx, fan, f.eventID, testDuration, f.tickets[0])
+	rawHold(t, tx, other, f.eventID, testDuration, f.tickets[3])
+	router := chi.NewRouter()
+	router.Patch("/api/v1/holds/{hold_id}", NewHandler(newTestService(t, tx)).UpdateHold)
+	path := "/api/v1/holds/" + strconv.FormatInt(id, 10)
+	send := func(userID int64, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(reqctx.WithUserID(req.Context(), userID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	ids := func(list ...int64) string {
+		parts := make([]string, len(list))
+		for i, id := range list {
+			parts[i] = strconv.FormatInt(id, 10)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+
+	rec := send(fan, path, `{"add_ticket_ids":`+ids(f.tickets[1], f.tickets[2])+`,"remove_ticket_ids":`+ids(f.tickets[0])+`}`)
+	var got holdResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK || got.HoldID != id || len(got.Tickets) != 2 || got.Total != 10000 {
+		t.Errorf("PATCH: %d %s; want 200 with tickets 1 and 2", rec.Code, rec.Body)
+	}
+	if rec := send(fan, path, `{}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "validation_failed") {
+		t.Errorf("an empty PATCH: %d %s; want 400 validation_failed", rec.Code, rec.Body)
+	}
+	if rec := send(fan, "/api/v1/holds/x", `{"add_ticket_ids":[1]}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_hold_id") {
+		t.Errorf("a bad hold ID: %d %s; want 400 invalid_hold_id", rec.Code, rec.Body)
+	}
+	if rec := send(other, path, `{"add_ticket_ids":`+ids(f.tickets[0])+`}`); rec.Code != http.StatusNotFound {
+		t.Errorf("another fan's hold: %d; want 404", rec.Code)
+	}
+	rec = send(fan, path, `{"add_ticket_ids":`+ids(f.tickets[3])+`}`)
+	if want := `"details":{"unavailable_ticket_ids":` + ids(f.tickets[3]) + `}`; rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("a taken ticket: %d %s; want 409 with %s", rec.Code, rec.Body, want)
+	}
+}

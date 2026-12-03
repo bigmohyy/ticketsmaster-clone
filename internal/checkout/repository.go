@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -85,11 +86,18 @@ func (r *Repository) eventForHold(ctx context.Context, eventID int64) (eventForH
 	return eventForHold{Status: row.EventStatus, TicketLimit: int(row.TicketLimit)}, true, nil
 }
 
-// requestedTicket is a ticket a fan asked to hold, as stored.
+// requestedTicket is a ticket a fan asked to hold or to remove, as
+// stored.
 type requestedTicket struct {
 	ID        int64
 	EventID   int64
 	ReleaseID int64
+	SectionID int64
+	Status    string // available, held or sold
+	HoldID    *int64 // the hold that has it, if any
+	// SeatInLayout: the seat is in the event's layout. One that isn't
+	// can't be sold (decided 2026-12-03).
+	SeatInLayout bool
 }
 
 // requestedTickets returns the tickets that exist among ids, sorted by ID.
@@ -100,7 +108,15 @@ func (r *Repository) requestedTickets(ctx context.Context, ids []int64) ([]reque
 	}
 	tickets := make([]requestedTicket, len(rows))
 	for i, row := range rows {
-		tickets[i] = requestedTicket{ID: row.TicketID, EventID: row.EventID, ReleaseID: row.ReleaseID}
+		tickets[i] = requestedTicket{
+			ID:           row.TicketID,
+			EventID:      row.EventID,
+			ReleaseID:    row.ReleaseID,
+			SectionID:    row.SectionID,
+			Status:       row.TicketStatus,
+			HoldID:       row.HoldID,
+			SeatInLayout: row.SeatInLayout,
+		}
 	}
 	return tickets, nil
 }
@@ -108,7 +124,11 @@ func (r *Repository) requestedTickets(ctx context.Context, ids []int64) ([]reque
 // openWindow is a sale window open now. PresaleCode is nil for a public
 // window. The code never leaves the service.
 type openWindow struct {
-	ReleaseID   int64
+	ReleaseID int64
+	// StartsAt is when the window opened. Unused until build step 4: the
+	// rush rule's time fallback turns rush on for a window opened within
+	// HOLD_RUSH_PERIOD.
+	StartsAt    time.Time
 	PresaleCode *string
 }
 
@@ -121,7 +141,7 @@ func (r *Repository) openWindows(ctx context.Context, releaseIDs []int64) ([]ope
 	}
 	windows := make([]openWindow, len(rows))
 	for i, row := range rows {
-		windows[i] = openWindow{ReleaseID: row.ReleaseID, PresaleCode: row.PresaleCode}
+		windows[i] = openWindow{ReleaseID: row.ReleaseID, StartsAt: row.StartsAt, PresaleCode: row.PresaleCode}
 	}
 	return windows, nil
 }
@@ -183,19 +203,46 @@ func (r *Repository) createHold(ctx context.Context, userID, eventID int64, d ti
 	return row.HoldID, row.ExpiresAt, nil
 }
 
+// ticketInSection is a ticket a hold claimed or freed, with its section:
+// what the cache will need to forget (build step 5).
+type ticketInSection struct {
+	TicketID  int64
+	SectionID int64
+}
+
+// ticketIDs returns the tickets' IDs, sorted.
+func ticketIDs(tickets []ticketInSection) []int64 {
+	ids := make([]int64, len(tickets))
+	for i, t := range tickets {
+		ids[i] = t.TicketID
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // claimTickets holds the tickets among ids that are still available for
-// holdID (locked in ID order) and returns the IDs it claimed. The caller
-// rolls back when that is fewer than asked for.
-func (r *Repository) claimTickets(ctx context.Context, eventID, holdID int64, ids []int64) ([]int64, error) {
+// holdID (locked in ID order), and returns those it claimed. The caller
+// rolls back when that is fewer than asked for. Nothing is claimed for a
+// hold that isn't active.
+func (r *Repository) claimTickets(ctx context.Context, eventID, holdID int64, ids []int64) ([]ticketInSection, error) {
 	rows, err := r.q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: eventID, TicketIds: ids, HoldID: holdID})
 	if err != nil {
 		return nil, fmt.Errorf("claim tickets: %w", err)
 	}
-	claimed := make([]int64, len(rows))
+	claimed := make([]ticketInSection, len(rows))
 	for i, row := range rows {
-		claimed[i] = row.TicketID
+		claimed[i] = ticketInSection{TicketID: row.TicketID, SectionID: row.SectionID}
 	}
 	return claimed, nil
+}
+
+// lockTickets locks the event's tickets among ids, in ID order. Call it
+// with the hold locked, before changing any of them.
+func (r *Repository) lockTickets(ctx context.Context, eventID int64, ids []int64) error {
+	if _, err := r.q.LockTickets(ctx, db.LockTicketsParams{EventID: eventID, TicketIds: ids}); err != nil {
+		return fmt.Errorf("lock tickets: %w", err)
+	}
+	return nil
 }
 
 // endHold ends an active hold with status (expired, released, converted).
@@ -208,13 +255,52 @@ func (r *Repository) endHold(ctx context.Context, holdID int64, status string) e
 	return nil
 }
 
-// freeHoldTickets makes every ticket of the hold available again (locked
-// in ID order). Call it with the hold locked.
-func (r *Repository) freeHoldTickets(ctx context.Context, holdID int64) error {
-	if _, err := r.q.FreeHoldTickets(ctx, db.FreeHoldTicketsParams{HoldID: holdID}); err != nil {
-		return fmt.Errorf("free hold tickets: %w", err)
+// freeAllHoldTickets makes every ticket of the hold available again
+// (locked in ID order), and returns them. Call it with the hold locked,
+// when ending it.
+func (r *Repository) freeAllHoldTickets(ctx context.Context, holdID int64) ([]ticketInSection, error) {
+	rows, err := r.q.FreeAllHoldTickets(ctx, holdID)
+	if err != nil {
+		return nil, fmt.Errorf("free all hold tickets: %w", err)
 	}
-	return nil
+	freed := make([]ticketInSection, len(rows))
+	for i, row := range rows {
+		freed[i] = ticketInSection{TicketID: row.TicketID, SectionID: row.SectionID}
+	}
+	return freed, nil
+}
+
+// freeHoldTickets makes the tickets among ids that the hold has available
+// again (locked in ID order), and returns them. An empty ids frees nothing
+// and runs no query. Call it with the hold locked.
+func (r *Repository) freeHoldTickets(ctx context.Context, holdID int64, ids []int64) ([]ticketInSection, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.q.FreeHoldTickets(ctx, db.FreeHoldTicketsParams{HoldID: holdID, TicketIds: ids})
+	if err != nil {
+		return nil, fmt.Errorf("free hold tickets: %w", err)
+	}
+	freed := make([]ticketInSection, len(rows))
+	for i, row := range rows {
+		freed[i] = ticketInSection{TicketID: row.TicketID, SectionID: row.SectionID}
+	}
+	return freed, nil
+}
+
+// nextHoldExpiry returns how long until the earliest active hold expires
+// (negative when one is already due), by Postgres's clock; ok is false
+// when no hold is active. The expiry worker (build step 5) sleeps that
+// long.
+func (r *Repository) nextHoldExpiry(ctx context.Context) (wait time.Duration, ok bool, err error) {
+	ms, err := r.q.NextHoldExpiry(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("next hold expiry: %w", err)
+	}
+	return time.Duration(ms) * time.Millisecond, true, nil
 }
 
 // holdState is one of the fan's holds, without its tickets.

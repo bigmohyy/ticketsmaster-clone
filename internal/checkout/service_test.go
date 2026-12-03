@@ -197,6 +197,27 @@ func (f fixture) moveToRelease(t *testing.T, conn db.DBTX, tickets []int64, wind
 	return releaseID
 }
 
+// ticketOutsideLayout adds a ticket for the event (its release) whose
+// seat is in another layout of the same venue: the database allows it,
+// the holds refuse it (decided 2026-12-03).
+func (f fixture) ticketOutsideLayout(t *testing.T, conn db.DBTX) int64 {
+	t.Helper()
+	var id int64
+	err := conn.QueryRow(context.Background(), `
+WITH l AS (
+  INSERT INTO layouts (venue_id, layout_name, image_path)
+  SELECT venue_id, layout_name || '-other', 'y.png' FROM layouts WHERE layout_name = $1
+  RETURNING layout_id),
+sec AS (INSERT INTO sections (layout_id, section_name) SELECT layout_id, 'Elsewhere' FROM l RETURNING section_id),
+st AS (INSERT INTO seats (section_id, row_label, seat_number) SELECT section_id, 'Z', '1' FROM sec RETURNING seat_id)
+INSERT INTO tickets (event_id, seat_id, release_id) SELECT $2, seat_id, $3 FROM st RETURNING ticket_id`,
+		f.tag, f.eventID, f.releaseID).Scan(&id)
+	if err != nil {
+		t.Fatalf("ticket outside the layout: %v", err)
+	}
+	return id
+}
+
 func exec(t *testing.T, conn db.DBTX, sql string, args ...any) {
 	t.Helper()
 	if _, err := conn.Exec(context.Background(), sql, args...); err != nil {
@@ -406,18 +427,20 @@ func TestCreateHoldChecks(t *testing.T) {
 	}
 }
 
-// Tickets missing or from another event: 400, listed.
+// Tickets missing, from another event, or with a seat outside the
+// event's layout: 400, listed.
 func TestCreateHoldTicketsNotInEvent(t *testing.T) {
 	tx := testTx(t)
 	f := newFixture(t, tx, 2)
 	other := newFixture(t, tx, 1)
+	outside := f.ticketOutsideLayout(t, tx)
 	fan := f.user(t, tx, "fan")
 
 	_, err := newTestService(t, tx).CreateHold(context.Background(), CreateHoldInput{
-		UserID: fan, EventID: f.eventID, TicketIDs: []int64{f.tickets[0], other.tickets[0], 1 << 60},
+		UserID: fan, EventID: f.eventID, TicketIDs: []int64{f.tickets[0], other.tickets[0], outside, 1 << 60},
 	})
 	e := wantCode(t, err, "tickets_not_in_event")
-	if got, want := e.Details["invalid_ticket_ids"], []int64{other.tickets[0], 1 << 60}; !slices.Equal(got.([]int64), want) {
+	if got, want := e.Details["invalid_ticket_ids"], []int64{other.tickets[0], outside, 1 << 60}; !slices.Equal(got.([]int64), want) {
 		t.Errorf("invalid_ticket_ids = %v; want %v", got, want)
 	}
 }
@@ -489,6 +512,21 @@ func TestCreateHoldExpiresTheStaleHold(t *testing.T) {
 	}
 	if status, h := ticketState(t, tx, f.tickets[1]); status != "held" || *h != hold.ID {
 		t.Errorf("the shared seat: %s, hold %v; want held by the new hold %d", status, h, hold.ID)
+	}
+}
+
+// GET of a hold whose event went back to draft still answers 200
+// (decided 2026-12-03, deliberately): the hold is the fan's own, and
+// whether such holds are released is decided with step 6. PATCH and POST
+// answer 404 event_not_found for a draft.
+func TestGetHoldOfADraftEvent(t *testing.T) {
+	tx := testTx(t)
+	f := newFixture(t, tx, 1)
+	fan := f.user(t, tx, "fan")
+	id := rawHold(t, tx, fan, f.eventID, testDuration, f.tickets[0])
+	exec(t, tx, `UPDATE events SET event_status = 'draft' WHERE event_id = $1`, f.eventID)
+	if hold, err := newTestService(t, tx).GetHold(context.Background(), fan, id); err != nil || len(hold.Tickets) != 1 {
+		t.Errorf("GET = %+v, %v; want the hold", hold, err)
 	}
 }
 
@@ -636,10 +674,12 @@ func TestInTxRetriesADeadlockOnce(t *testing.T) {
 func TestTwoHoldsFromOneFanAtOnce(t *testing.T) {
 	pool := testPool(t)
 	f := committedFixture(t, pool, 4)
-	fan := f.user(t, pool, "fan")
 	s := newTestService(t, pool)
 
 	for round := range 5 {
+		// A new fan each round: the anti-spinning limit (build step 7)
+		// counts one fan's ended holds per event.
+		fan := f.user(t, pool, "fan"+strconv.Itoa(round))
 		var wg sync.WaitGroup
 		var created atomic.Int64
 		errs := make([]error, 2)
@@ -690,12 +730,13 @@ func TestFansRacingForOverlappingSeats(t *testing.T) {
 		{f.tickets[3], f.tickets[0]},
 		{f.tickets[0], f.tickets[2]},
 	}
-	fans := make([]int64, len(asks))
-	for i := range asks {
-		fans[i] = f.user(t, pool, "fan"+strconv.Itoa(i))
-	}
-
 	for round := range 10 {
+		// New fans each round: the anti-spinning limit (build step 7)
+		// counts one fan's ended holds per event.
+		fans := make([]int64, len(asks))
+		for i := range asks {
+			fans[i] = f.user(t, pool, "r"+strconv.Itoa(round)+"fan"+strconv.Itoa(i))
+		}
 		var wg sync.WaitGroup
 		holds := make([]Hold, len(asks))
 		errs := make([]error, len(asks))

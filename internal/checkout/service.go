@@ -51,6 +51,30 @@ type HoldPolicy struct {
 type Service struct {
 	repo   *Repository
 	policy HoldPolicy
+	hooks  testHooks // its functions are unset in production
+}
+
+// testHooks are points in UpdateHold and CreateHold where a test can make
+// another session change something at an exact moment (decided
+// 2026-12-03). Its functions are unset in production, and set only from
+// test code (export_test.go).
+type testHooks struct {
+	// afterHoldRead runs inside PATCH's snapshot, between the hold's read
+	// and its tickets' (proves the reads are one snapshot).
+	afterHoldRead func()
+	// beforeLock runs inside PATCH's transaction, before the hold's lock
+	// (proves the checks under the lock).
+	beforeLock func()
+	// beforeCreate runs inside POST's transaction, before its re-checks
+	// (proves them).
+	beforeCreate func()
+}
+
+// run calls hook when a test set it.
+func (testHooks) run(hook func()) {
+	if hook != nil {
+		hook()
+	}
 }
 
 // NewService returns a holds service. Every hold lasts policy.Duration.
@@ -120,8 +144,14 @@ type CreateHoldInput struct {
 //  4. every ticket's release has a window open now (409 not_on_sale); where
 //     only presale windows are open, the code must match one (403);
 //  5. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded);
-//  6. one transaction creates the hold and claims the tickets, all or
-//     nothing: any ticket taken → 409 tickets_unavailable, listed.
+//  6. one transaction re-reads the event (1), the open windows and the
+//     code (4) and the count (5), so the checks before it may only refuse
+//     (a change another session committed before these reads is seen;
+//     only time passing is judged at the transaction's start, Postgres's
+//     now(), like every hold time); then it creates the hold and claims
+//     the tickets, each only while still in the release whose windows were
+//     checked, all or nothing: any ticket taken or moved → 409
+//     tickets_unavailable, listed.
 //
 // Anti-spinning, the presale lockout, rush and the cache come in later
 // build steps (4.11).
@@ -132,16 +162,8 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 	if err != nil {
 		return Hold{}, err
 	}
-	// A draft is private to its organizer: it looks missing, as in the
-	// catalog. A postponed event still sells (the catalog shows its seats).
-	if !ok || event.Status == "draft" {
-		return Hold{}, errEventNotFound
-	}
-	if event.Status == "cancelled" {
-		return Hold{}, errNotOnSale
-	}
-	if len(ids) > event.TicketLimit {
-		return Hold{}, errTicketLimitExceeded
+	if err := checkEventForNewHold(event, ok, len(ids)); err != nil {
+		return Hold{}, err
 	}
 
 	tickets, err := s.repo.requestedTickets(ctx, ids)
@@ -160,7 +182,7 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 		return Hold{}, errHoldExists.WithDetails(map[string]any{"hold_id": activeID})
 	}
 
-	if err := s.checkOnSale(ctx, tickets, in.PresaleCode); err != nil {
+	if err := s.checkOnSale(ctx, s.repo, tickets, in.PresaleCode); err != nil {
 		return Hold{}, err
 	}
 
@@ -172,7 +194,24 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 		return Hold{}, errTicketLimitExceeded
 	}
 
-	return s.claim(ctx, in.UserID, in.EventID, ids, s.policy.Duration)
+	return s.claim(ctx, in, ids, tickets)
+}
+
+// checkEventForNewHold checks the event of a new hold for n tickets: it
+// exists and isn't a draft (404: a draft is private to its organizer and
+// looks missing, as in the catalog), isn't cancelled (409 not_on_sale; a
+// postponed event still sells, the catalog shows its seats), and allows n
+// tickets at all (409 ticket_limit_exceeded).
+func checkEventForNewHold(event eventForHold, ok bool, n int) error {
+	switch {
+	case !ok || event.Status == "draft":
+		return errEventNotFound
+	case event.Status == "cancelled":
+		return errNotOnSale
+	case n > event.TicketLimit:
+		return errTicketLimitExceeded
+	}
+	return nil
 }
 
 // ticketsNotIn returns the requested IDs that are missing from found,
@@ -221,14 +260,17 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 // now. Where a release's open windows are all presales, the code must
 // match one of them; a code sent for a release with a public window open
 // is ignored (Step 4 design 4.5, step 5).
-func (s *Service) checkOnSale(ctx context.Context, tickets []requestedTicket, code string) error {
+//
+// repo is what it reads through: the pool before any lock, or the
+// transaction, where it is checked again as of the transaction's start.
+func (s *Service) checkOnSale(ctx context.Context, repo *Repository, tickets []requestedTicket, code string) error {
 	var releaseIDs []int64
 	for _, t := range tickets {
 		if !slices.Contains(releaseIDs, t.ReleaseID) {
 			releaseIDs = append(releaseIDs, t.ReleaseID)
 		}
 	}
-	windows, err := s.repo.openWindows(ctx, releaseIDs)
+	windows, err := repo.openWindows(ctx, releaseIDs)
 	if err != nil {
 		return err
 	}
@@ -293,16 +335,37 @@ func normalizePresaleCode(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
 }
 
-// claim creates the hold and claims the tickets (sorted by ID) in one
-// transaction: all or nothing.
-func (s *Service) claim(ctx context.Context, userID, eventID int64, ids []int64, d time.Duration) (Hold, error) {
+// claim re-checks the event, the windows and the ticket limit, then
+// creates the hold and claims the tickets (ids, sorted by ID; tickets as
+// requestedTickets read them), in one transaction: all or nothing.
+func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, tickets []requestedTicket) (Hold, error) {
+	userID, eventID := in.UserID, in.EventID
 	var hold Hold
 	err := s.inTx(ctx, func(tx *Repository) error {
-		holdID, expiresAt, err := tx.createHold(ctx, userID, eventID, d)
+		s.hooks.run(s.hooks.beforeCreate)
+		event, ok, err := tx.eventForHold(ctx, eventID)
 		if err != nil {
 			return err
 		}
-		claimed, err := tx.claimTickets(ctx, eventID, holdID, ids)
+		if err := checkEventForNewHold(event, ok, len(ids)); err != nil {
+			return err
+		}
+		if err := s.checkOnSale(ctx, tx, tickets, in.PresaleCode); err != nil {
+			return err
+		}
+		counted, err := tx.ticketsTowardLimit(ctx, userID, eventID)
+		if err != nil {
+			return err
+		}
+		if counted+len(ids) > event.TicketLimit {
+			return errTicketLimitExceeded
+		}
+
+		holdID, expiresAt, err := tx.createHold(ctx, userID, eventID, s.policy.Duration)
+		if err != nil {
+			return err
+		}
+		claimed, err := tx.claimTickets(ctx, eventID, holdID, tickets)
 		if err != nil {
 			return err
 		}

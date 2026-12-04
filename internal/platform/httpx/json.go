@@ -24,6 +24,8 @@ import (
 )
 
 // MaxBodyBytes is the largest request body DecodeJSON accepts (1 MB).
+// Endpoints whose bodies are always small set a lower limit with
+// DecodeJSONMax.
 const MaxBodyBytes = 1 << 20
 
 // StatusClientClosedRequest is the status recorded when the client went
@@ -245,7 +247,8 @@ type Validator interface {
 //     else 415: an HTML form can only send other types, so a page on
 //     another site can't post to us without a CORS preflight, which only
 //     allowed origins pass (decided 2026-11-22, docs/api-design.md 3.4);
-//   - the body may be at most MaxBodyBytes;
+//   - the body may be at most MaxBodyBytes (DecodeJSONMax sets another
+//     limit);
 //   - unknown fields are rejected, so a typo like "ticket_idss" is reported
 //     instead of being silently ignored;
 //   - the body must contain exactly one JSON value;
@@ -254,13 +257,21 @@ type Validator interface {
 // Every problem is returned as an apperr.Invalid error with a clear message,
 // ready to pass to WriteError.
 func DecodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+	return DecodeJSONMax[T](w, r, MaxBodyBytes)
+}
+
+// DecodeJSONMax is DecodeJSON with a body limit of maxBytes instead of
+// MaxBodyBytes: for endpoints whose bodies are always small, so an
+// oversized one is refused (400 body_too_large) after reading at most
+// maxBytes, before any of it is decoded or validated.
+func DecodeJSONMax[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (T, error) {
 	var dst T
 
 	if !isJSON(r.Header.Get("Content-Type")) {
 		return dst, apperr.UnsupportedMediaType("unsupported_media_type", "Request body must be JSON, sent with Content-Type: application/json")
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 

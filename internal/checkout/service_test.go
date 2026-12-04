@@ -268,7 +268,11 @@ func rawHold(t *testing.T, conn Conn, userID, eventID int64, d time.Duration, ti
 		t.Fatal(err)
 	}
 	if len(tickets) > 0 {
-		if claimed, err := repo.claimTickets(ctx, eventID, id, tickets); err != nil || len(claimed) != len(tickets) {
+		found, err := repo.requestedTickets(ctx, tickets) // with their current releases
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimed, err := repo.claimTickets(ctx, eventID, id, found); err != nil || len(claimed) != len(tickets) {
 			t.Fatalf("claim: %v, %v", claimed, err)
 		}
 	}
@@ -666,6 +670,62 @@ func TestInTxRetriesADeadlockOnce(t *testing.T) {
 	other := errors.New("other")
 	if err := s.inTx(context.Background(), func(*Repository) error { calls++; return other }); !errors.Is(err, other) || calls != 1 {
 		t.Errorf("another error: err %v after %d calls; want it after 1 (no retry)", err, calls)
+	}
+}
+
+// POST's transaction re-checks the event, the windows and ticket_limit
+// (decided 2026-12-03): whatever another session changes after the checks
+// before it (the beforeCreate hook) is caught there, and no hold is made.
+func TestCreateHoldChecksInTheTransaction(t *testing.T) {
+	tests := []struct {
+		name   string
+		change string // $1 the event, $2 the release, $3 the fan, $4 the tickets not asked for
+		code   string
+	}{
+		{"the event was cancelled", `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1 AND $2::bigint + $3::bigint + cardinality($4::bigint[]) > 0`, "not_on_sale"},
+		{"the event went back to draft", `UPDATE events SET event_status = 'draft' WHERE event_id = $1 AND $2::bigint + $3::bigint + cardinality($4::bigint[]) > 0`, "event_not_found"},
+		{"the window closed", `UPDATE release_windows SET ends_at = now() - interval '1 minute' WHERE release_id = $2 AND $1::bigint + $3::bigint + cardinality($4::bigint[]) > 0`, "not_on_sale"},
+		{"ticket_limit was lowered below the request", `UPDATE events SET ticket_limit = 1 WHERE event_id = $1 AND $2::bigint + $3::bigint + cardinality($4::bigint[]) > 0`, "ticket_limit_exceeded"},
+		// 3 owned + 2 asked for > 4: only the count in the transaction sees it.
+		{"the fan bought tickets meanwhile", `UPDATE tickets SET ticket_status = 'sold', owner_id = $3, barcode = 'b' || ticket_id
+			WHERE ticket_id = ANY ($4) AND event_id = $1 AND $2::bigint > 0`, "ticket_limit_exceeded"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool(t)
+			f := committedFixture(t, pool, 5)
+			fan := f.user(t, pool, "fan")
+			s := newTestService(t, pool)
+			s.setHooks(testHooks{beforeCreate: func() { exec(t, pool, tc.change, f.eventID, f.releaseID, fan, f.tickets[2:]) }})
+
+			_, err := s.CreateHold(context.Background(), CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:2]})
+			wantCode(t, err, tc.code)
+			var holds int
+			if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM holds WHERE user_id = $1`, fan).Scan(&holds); err != nil || holds != 0 {
+				t.Errorf("%d holds, %v; want none", holds, err)
+			}
+		})
+	}
+}
+
+// A ticket moved to another release after POST's checks (at
+// beforeCreate; here to a held-back release) is not claimed: 409
+// tickets_unavailable listing it, and no hold is made (decided 2026-12-04).
+func TestCreateHoldTicketMovedToAnotherRelease(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{beforeCreate: func() { f.moveToRelease(t, pool, f.tickets[1:]) }})
+
+	_, err := s.CreateHold(context.Background(), CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets})
+	e := wantCode(t, err, "tickets_unavailable")
+	if got := e.Details["unavailable_ticket_ids"]; !slices.Equal(got.([]int64), f.tickets[1:]) {
+		t.Errorf("unavailable_ticket_ids = %v; want %v", got, f.tickets[1:])
+	}
+	var holds int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM holds WHERE user_id = $1`, fan).Scan(&holds); err != nil || holds != 0 {
+		t.Errorf("%d holds, %v; want none", holds, err)
 	}
 }
 

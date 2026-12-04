@@ -220,12 +220,18 @@ func ticketIDs(tickets []ticketInSection) []int64 {
 	return ids
 }
 
-// claimTickets holds the tickets among ids that are still available for
+// claimTickets holds the tickets that are still available, and still in
+// the release they were read with (whose windows were checked), for
 // holdID (locked in ID order), and returns those it claimed. The caller
 // rolls back when that is fewer than asked for. Nothing is claimed for a
 // hold that isn't active.
-func (r *Repository) claimTickets(ctx context.Context, eventID, holdID int64, ids []int64) ([]ticketInSection, error) {
-	rows, err := r.q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: eventID, TicketIds: ids, HoldID: holdID})
+func (r *Repository) claimTickets(ctx context.Context, eventID, holdID int64, tickets []requestedTicket) ([]ticketInSection, error) {
+	ids := make([]int64, len(tickets))
+	releaseIDs := make([]int64, len(tickets))
+	for i, t := range tickets {
+		ids[i], releaseIDs[i] = t.ID, t.ReleaseID
+	}
+	rows, err := r.q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: eventID, TicketIds: ids, ReleaseIds: releaseIDs, HoldID: holdID})
 	if err != nil {
 		return nil, fmt.Errorf("claim tickets: %w", err)
 	}
@@ -336,6 +342,19 @@ func (r *Repository) hold(ctx context.Context, holdID, userID int64) (holdState,
 		return holdState{}, false, fmt.Errorf("get hold: %w", err)
 	}
 	return holdState{ID: row.HoldID, EventID: row.EventID, Status: row.HoldStatus, ExpiresAt: row.ExpiresAt, PastExpiry: row.PastExpiry}, true, nil
+}
+
+// holdTicketIDs returns the IDs of the hold's tickets, sorted.
+func (r *Repository) holdTicketIDs(ctx context.Context, holdID int64) ([]int64, error) {
+	tickets, err := r.holdTickets(ctx, holdID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(tickets))
+	for i, t := range tickets {
+		ids[i] = t.TicketID
+	}
+	return ids, nil
 }
 
 // holdTickets returns the hold's tickets, sorted by ID.

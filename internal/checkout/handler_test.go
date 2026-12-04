@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
@@ -204,6 +206,99 @@ func TestUpdateHoldRequestValidate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The add/remove overlap is reported with remove_ticket_ids' other
+// problem, in one message, so one round shows both.
+func TestUpdateHoldRequestOverlapWithAnotherProblem(t *testing.T) {
+	err := updateHoldRequest{AddTicketIDs: []int64{2}, RemoveTicketIDs: []int64{2, 2}}.Validate()
+	e, ok := apperr.As(err)
+	if !ok || len(e.Fields) != 1 {
+		t.Fatalf("Validate() = %v; want one field", err)
+	}
+	if msg := e.Fields["remove_ticket_ids"]; !strings.Contains(msg, "twice") || !strings.Contains(msg, "add_ticket_ids lists") {
+		t.Errorf("remove_ticket_ids = %q; want the duplicate and the overlap both", msg)
+	}
+}
+
+// Lists over maxTicketsPerRequest are refused for their length, and not
+// compared with each other: the overlap check's work stays bounded.
+func TestUpdateHoldRequestOverlapOfOversizedLists(t *testing.T) {
+	many := make([]int64, maxTicketsPerRequest+1)
+	for i := range many {
+		many[i] = int64(i + 1)
+	}
+	e, ok := apperr.As(updateHoldRequest{AddTicketIDs: many, RemoveTicketIDs: many}.Validate())
+	if !ok || len(e.Fields) != 2 {
+		t.Fatalf("Validate() = %v; want both lists reported", e)
+	}
+	for _, f := range []string{"add_ticket_ids", "remove_ticket_ids"} {
+		if msg := e.Fields[f]; !strings.Contains(msg, "at most") || strings.Contains(msg, "add_ticket_ids lists") {
+			t.Errorf("%s = %q; want the length only", f, msg)
+		}
+	}
+	if !overlap(many[:maxTicketsPerRequest], many[maxTicketsPerRequest-1:maxTicketsPerRequest]) {
+		t.Error("lists at the most: overlap not found")
+	}
+}
+
+// countingReader counts the bytes read from it.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// POST and PATCH refuse a body over maxBodyBytes (400 body_too_large)
+// after reading little more than that, before decoding any of it; the
+// largest valid body fits.
+func TestHoldBodyLimit(t *testing.T) {
+	router := chi.NewRouter()
+	h := NewHandler(nil) // never reached: the body is refused first
+	router.Post("/api/v1/holds", h.CreateHold)
+	router.Patch("/api/v1/holds/{hold_id}", h.UpdateHold)
+	huge := `{"add_ticket_ids":[` + strings.Repeat("1,", 1<<20) + `1]}` // 2 MB
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/holds"},
+		{http.MethodPatch, "/api/v1/holds/1"},
+	} {
+		body := &countingReader{r: strings.NewReader(huge)}
+		req := httptest.NewRequest(tc.method, tc.path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(reqctx.WithUserID(req.Context(), 1))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "body_too_large") {
+			t.Errorf("%s: %d %s; want 400 body_too_large", tc.method, rec.Code, rec.Body)
+		}
+		if body.n > maxBodyBytes+64<<10 { // the decoder reads ahead in small chunks
+			t.Errorf("%s read %d bytes of the body; want about maxBodyBytes (%d)", tc.method, body.n, maxBodyBytes)
+		}
+	}
+
+	// The largest valid PATCH: both lists full of 19-digit IDs, and the
+	// longest presale code with every character escaped.
+	ids := func(start int64) string {
+		parts := make([]string, maxTicketsPerRequest)
+		for i := range parts {
+			parts[i] = strconv.FormatInt(start+int64(i), 10)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	// U+1F39F (a ticket) escaped as a UTF-16 pair: 12 bytes for 1 character.
+	escapedTicket := strings.Join([]string{"", "ud83c", "udf9f"}, string(rune(0x5c)))
+	largest := `{"add_ticket_ids": ` + ids(1e18) + `, "remove_ticket_ids": ` + ids(2e18) +
+		`, "presale_code": "` + strings.Repeat(escapedTicket, maxPresaleCodeLength) + `"}`
+	req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(largest))
+	req.Header.Set("Content-Type", "application/json")
+	if _, err := httpx.DecodeJSONMax[updateHoldRequest](httptest.NewRecorder(), req, maxBodyBytes); err != nil {
+		t.Errorf("the largest valid body (%d bytes): %v; want accepted", len(largest), err)
 	}
 }
 

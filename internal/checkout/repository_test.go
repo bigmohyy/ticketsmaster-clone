@@ -15,6 +15,11 @@ import (
 func TestNextHoldExpiry(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
+	// INCLUDING ALL copies hold_id's default, nextval of the real
+	// holds_hold_id_seq: the rows below take real IDs from that sequence,
+	// and a rollback doesn't give them back (sequences aren't
+	// transactional). Harmless: hold IDs only need to be unique, not
+	// gapless.
 	exec(t, tx, `CREATE TEMPORARY TABLE holds (LIKE public.holds INCLUDING ALL)`)
 	repo := NewRepository(tx)
 

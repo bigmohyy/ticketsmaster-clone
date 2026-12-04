@@ -31,6 +31,14 @@ const maxTicketsPerRequest = 50
 // maxPresaleCodeLength bounds presale_code: longer can't match any code.
 const maxPresaleCodeLength = 100
 
+// maxBodyBytes bounds the body of POST and PATCH /holds (8 KiB), so an
+// oversized one is refused after reading that much, before any of it is
+// decoded. The largest valid body is about 3.3 KB without spaces: two lists
+// of maxTicketsPerRequest IDs of up to 19 digits (about 2,000 bytes), and a
+// presale code of maxPresaleCodeLength characters each escaped as
+// \uXXXX\uXXXX (1,200 bytes); 8 KiB leaves room for formatting.
+const maxBodyBytes = 8 << 10
+
 // Handler serves the holds endpoints. Every route needs a logged-in fan.
 type Handler struct {
 	service *Service
@@ -93,12 +101,13 @@ func (r updateHoldRequest) Validate() error {
 			problems[field] = p
 		}
 	}
-	if problems["remove_ticket_ids"] == "" {
-		for _, id := range r.AddTicketIDs {
-			if slices.Contains(r.RemoveTicketIDs, id) {
-				problems["remove_ticket_ids"] = "must not list a ticket that add_ticket_ids lists"
-				break
-			}
+	if overlap(r.AddTicketIDs, r.RemoveTicketIDs) {
+		// Reported with any other problem of the list, in one message.
+		const overlap = "must not list a ticket that add_ticket_ids lists"
+		if p := problems["remove_ticket_ids"]; p != "" {
+			problems["remove_ticket_ids"] = p + "; " + overlap
+		} else {
+			problems["remove_ticket_ids"] = overlap
 		}
 	}
 	if p := presaleCodeProblem(r.PresaleCode); p != "" {
@@ -108,6 +117,20 @@ func (r updateHoldRequest) Validate() error {
 		return apperr.InvalidFields(problems)
 	}
 	return nil
+}
+
+// overlap reports whether a ticket is in both lists, in one pass over
+// each (a set of one list). Lists over maxTicketsPerRequest are already
+// refused and not compared: the work stays bounded.
+func overlap(add, remove []int64) bool {
+	if len(add) == 0 || len(remove) == 0 || len(add) > maxTicketsPerRequest || len(remove) > maxTicketsPerRequest {
+		return false
+	}
+	removed := make(map[int64]bool, len(remove))
+	for _, id := range remove {
+		removed[id] = true
+	}
+	return slices.ContainsFunc(add, func(id int64) bool { return removed[id] })
 }
 
 // presaleCodeProblem says what is wrong with a presale code, or "" (none
@@ -151,7 +174,7 @@ func (h *Handler) CreateHold(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, errUnauthenticated)
 		return
 	}
-	req, err := httpx.DecodeJSON[createHoldRequest](w, r)
+	req, err := httpx.DecodeJSONMax[createHoldRequest](w, r, maxBodyBytes)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -203,7 +226,7 @@ func (h *Handler) UpdateHold(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, errInvalidHoldID)
 		return
 	}
-	req, err := httpx.DecodeJSON[updateHoldRequest](w, r)
+	req, err := httpx.DecodeJSONMax[updateHoldRequest](w, r, maxBodyBytes)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

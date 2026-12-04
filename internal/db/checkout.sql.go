@@ -20,6 +20,10 @@ WITH
     WHERE
       t.event_id = $2
       AND t.ticket_id = ANY ($3::bigint[])
+      -- the ticket's entry in release_ids (ticket_ids has no duplicates)
+      AND t.release_id = ($4::bigint[]) [
+        array_position($3::bigint[], t.ticket_id)
+      ]
       AND t.ticket_status = 'available'
       AND EXISTS (
         SELECT
@@ -56,9 +60,10 @@ RETURNING
 `
 
 type ClaimTicketsParams struct {
-	HoldID    int64
-	EventID   int64
-	TicketIds []int64
+	HoldID     int64
+	EventID    int64
+	TicketIds  []int64
+	ReleaseIds []int64
 }
 
 type ClaimTicketsRow struct {
@@ -78,13 +83,25 @@ type ClaimTicketsRow struct {
 // committing right after the check could still leave tickets in an ended
 // hold.
 //
+// release_ids gives, for each ticket_ids entry (same position), the release
+// whose sale windows the caller checked: a ticket moved to another release
+// since (an organizer moving seats, possibly to one not on sale) is not
+// claimed, so fewer rows come back, and the caller answers 409
+// tickets_unavailable (decided 2026-12-04). The price copied is then always
+// that release's.
+//
 // The tickets are locked first, sorted by ticket_id (the MATERIALIZED CTE
 // runs on its own, before the UPDATE), so two claims of overlapping seats
 // take their locks in the same order and can't deadlock. A ticket another
 // transaction is claiming is waited for, then re-checked: once that
 // commits, it is held, and this claim leaves it out.
 func (q *Queries) ClaimTickets(ctx context.Context, arg ClaimTicketsParams) ([]ClaimTicketsRow, error) {
-	rows, err := q.db.Query(ctx, claimTickets, arg.HoldID, arg.EventID, arg.TicketIds)
+	rows, err := q.db.Query(ctx, claimTickets,
+		arg.HoldID,
+		arg.EventID,
+		arg.TicketIds,
+		arg.ReleaseIds,
+	)
 	if err != nil {
 		return nil, err
 	}

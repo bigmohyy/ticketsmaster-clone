@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-03 (step 4, build step 3: second review fixes done, committed).
+Last updated: 2026-12-04 (step 4, build step 3: fourth review fixes done).
 
 ## Review findings, not fixed yet
 
@@ -22,6 +22,8 @@ Last updated: 2026-12-03 (step 4, build step 3: second review fixes done, commit
 | Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ with the review fixes of 2026-12-03 (this round's calls for review are listed in 4.11); next: build step 4 (rush). |
 | A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
 | Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
+| Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). |
+| Cancelling an event ends its active holds: a sweep, no event lock | Step 6 | Decided 2026-12-04 (gap C, option b): no lock on the event. POST and PATCH re-read the event in their transaction, but a cancel committing after that read isn't seen, so a hold can still be made or grown just after the cancel; and PATCH refuses only *adding* to a cancelled event (removing is allowed). So after the cancel commits, a sweep ends the event's active holds (each hold locked, ended, its tickets freed: hold row first, then tickets by ID), runs again later for stragglers, and the expiry worker ends anything left; payment refuses a cancelled event (step 5). |
 | When an event goes back to draft, decide whether its active holds are released | Step 6 (organizer side) | Until then a fan's hold of a draft event still answers `GET` 200, deliberately; `POST` and `PATCH` answer 404 `event_not_found` (decided 2026-12-03). |
 | Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
 | A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
@@ -39,7 +41,33 @@ Last updated: 2026-12-03 (step 4, build step 3: second review fixes done, commit
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-12-03, step 4 build step 3, second review)
+## Closed in the last round (2026-12-04, step 4 build step 3, fourth review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 6 of 6 mutations caught.
+
+- Gap C (an event cancelled mid-request): decided for step 6 (the sweep, no event lock) and step 5 (payment re-checks the event); both rows above.
+- Gaps A/B (a ticket moved to another release mid-request): `ClaimTickets` claims a ticket only while it is still in the release that was checked (`release_ids`), else 409 `tickets_unavailable` (`TestCreateHoldTicketMovedToAnotherRelease`, `TestUpdateHoldTicketMovedToAnotherRelease`, a case in `TestClaimTickets`).
+- The order under the lock matches the order before it (the event, the hold checks, the sale).
+- `Validate`'s overlap check linear and only for lists within `maxTicketsPerRequest` (`TestUpdateHoldRequestOverlapOfOversizedLists`); hold bodies at most 8 KiB through `httpx.DecodeJSONMax` (`TestHoldBodyLimit`, `TestDecodeJSONMaxUsesItsLimit`). The auth endpoints turned out to have no smaller limit of their own (they use `DecodeJSON`'s 1 MB, and cap the password at 4 KiB after decoding); not changed.
+- Tests: the empty check under the lock (`TestUpdateHoldEmptyCheckUnderTheLock`), removing from a cancelled event (`TestUpdateHoldRemoveFromACancelledEvent`).
+- Docs: 4.11's PATCH order, "never refused for `ticket_limit`" (4.5, 4.11), 4.4 (committed changes are seen; only time passing is judged at the transaction's start), 4.5 POST step 8 and PATCH (re-reads, the code compared again); build step 7: count wrong presale codes only before the lock.
+- Nits: the hooks comments ("its functions are unset in production"), the long comment line wrapped.
+
+## Closed earlier (2026-12-03, step 4 build step 3, third review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 12 of 12 mutations caught.
+
+- Test hooks (`testHooks`, `export_test.go`): `afterHoldRead`, `beforeLock` in PATCH, `beforeCreate` in POST (Claude's call, for review).
+- PATCH in POST's order: cancelled before the early `ticket_limit_exceeded` (a case in `TestUpdateHoldChecks`).
+- The early limit refusal only when the hold grows; a 3-for-3 swap over a lowered limit passes (`TestUpdateHoldOverALoweredLimit`).
+- The past-expiry check under the lock, proven with the hook (`TestUpdateHoldChecksUnderTheLock`).
+- The event and the windows re-read in the transaction, PATCH and POST (`TestUpdateHoldChecksUnderTheLock`, `TestCreateHoldChecksInTheTransaction`); a window closing during the wait judged at the transaction's start, accepted and documented (4.4 item 3).
+- `hold_would_be_empty` refused early too (`TestUpdateHoldRefusalsLockNothing`).
+- The add/remove overlap reported with the list's other problem (`TestUpdateHoldRequestOverlapWithAnotherProblem`).
+- The snapshot proven on every run (`TestUpdateHoldReadsOneSnapshot`).
+- Docs: the early refusals (4.5, 4.11), the `now()` consequences (4.4), the snapshot mutation note; the hold-ID sequence comment in `TestNextHoldExpiry`.
+
+## Closed earlier (2026-12-03, step 4 build step 3, second review)
 
 Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; `TestUpdateAgainstRelease -count=60` (600 races) passes; 7 of 7 mutations caught.
 

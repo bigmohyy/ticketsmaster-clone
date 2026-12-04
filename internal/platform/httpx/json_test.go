@@ -190,6 +190,24 @@ func TestDecodeJSONRejectsLargeBodies(t *testing.T) {
 	}
 }
 
+// DecodeJSONMax refuses a body over its own limit, even one DecodeJSON
+// would accept, and accepts one at the limit.
+func TestDecodeJSONMaxUsesItsLimit(t *testing.T) {
+	body := `{"event_id": 1, "ticket_ids": [10, 11]}`
+	decodeMax := func(limit int64) error {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		_, err := DecodeJSONMax[holdRequest](httptest.NewRecorder(), req, limit)
+		return err
+	}
+	if err := decodeMax(int64(len(body))); err != nil {
+		t.Errorf("a body at the limit: %v; want accepted", err)
+	}
+	if e, ok := apperr.As(decodeMax(int64(len(body) - 1))); !ok || e.Code != "body_too_large" {
+		t.Errorf("a body one byte over the limit: want body_too_large, got %v", e)
+	}
+}
+
 // ---- helpers ----
 
 func assertErrorCode(t *testing.T, rec *httptest.ResponseRecorder, want string) {

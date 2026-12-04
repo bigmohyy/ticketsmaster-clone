@@ -122,6 +122,14 @@ func TestUpdateHoldChecks(t *testing.T) {
 			f.moveToRelease(t, tx, f.tickets[2:4], "presale:FANS")
 			return UpdateHoldInput{Add: f.tickets[2:4]}
 		}, "presale_code_required"},
+		{"cancelled, said before ticket_limit (POST's order)", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) UpdateHoldInput {
+			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
+			return UpdateHoldInput{Add: append(slices.Clone(f.tickets[2:6]), newFixture(t, tx, 1).tickets[0])} // 5 > ticket_limit 4
+		}, "not_on_sale"},
+		{"removing from a cancelled event is allowed, emptying still isn't", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) UpdateHoldInput {
+			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
+			return UpdateHoldInput{Remove: f.tickets[:2]}
+		}, "hold_would_be_empty"},
 		{"more added than ticket_limit, said before the tickets are checked", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) UpdateHoldInput {
 			return UpdateHoldInput{Add: append(slices.Clone(f.tickets[2:6]), newFixture(t, tx, 1).tickets[0])}
 		}, "ticket_limit_exceeded"},
@@ -236,13 +244,15 @@ func TestUpdateHoldOverALoweredLimit(t *testing.T) {
 		{"remove only", nil, []int{0}, ""},
 		{"one-for-one swap", []int{4}, []int{0}, ""},
 		{"two-for-two swap", []int{4, 5}, []int{0, 1}, ""},
+		{"three-for-three swap (more added than the limit, the size kept)", []int{4, 5, 6}, []int{0, 1, 2}, ""},
+		{"three for two", []int{4, 5, 6}, []int{0, 1}, "ticket_limit_exceeded"},
 		{"two for one", []int{4, 5}, []int{0}, "ticket_limit_exceeded"},
 		{"add only", []int{4}, nil, "ticket_limit_exceeded"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := testTx(t)
-			f := newFixture(t, tx, 6)
+			f := newFixture(t, tx, 7)
 			fan := f.user(t, tx, "fan")
 			id := rawHold(t, tx, fan, f.eventID, testDuration, f.tickets[:4]...)
 			exec(t, tx, `UPDATE events SET ticket_limit = 2 WHERE event_id = $1`, f.eventID)
@@ -646,16 +656,18 @@ func TestUpdateHoldRefusalsLockNothing(t *testing.T) {
 	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = ANY ($1) FOR UPDATE`, tk[1:3])
 
 	for _, tc := range []struct {
-		name string
-		add  []int64
-		code string
+		name   string
+		add    []int64
+		remove []int64
+		code   string
 	}{
-		{"held by another hold, and sold", tk[1:3], "tickets_unavailable"},
-		{"more than ticket_limit", tk[1:6], "ticket_limit_exceeded"},
+		{"held by another hold, and sold", tk[1:3], nil, "tickets_unavailable"},
+		{"more than ticket_limit", tk[1:6], nil, "ticket_limit_exceeded"},
+		{"the hold left empty", nil, tk[:1], "hold_would_be_empty"},
 	} {
 		start := time.Now()
 		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := s.UpdateHold(callCtx, UpdateHoldInput{UserID: ann, HoldID: id, Add: tc.add})
+		_, err := s.UpdateHold(callCtx, UpdateHoldInput{UserID: ann, HoldID: id, Add: tc.add, Remove: tc.remove})
 		cancel()
 		e := wantCode(t, err, tc.code)
 		if took := time.Since(start); took > time.Second {
@@ -665,6 +677,142 @@ func TestUpdateHoldRefusalsLockNothing(t *testing.T) {
 			t.Errorf("%s: unavailable_ticket_ids = %v; want %v", tc.name, e.Details["unavailable_ticket_ids"], tk[1:3])
 		}
 	}
+}
+
+// The checks under the hold's lock decide (decided 2026-12-03): whatever
+// another session changes after the unlocked checks passed, and before
+// the lock (the beforeLock hook, run inside the transaction), is caught
+// there, and the hold is left as it was, or expired when past its expiry.
+func TestUpdateHoldChecksUnderTheLock(t *testing.T) {
+	tests := []struct {
+		name   string
+		change string // run by another session at the hook; $1 the hold, $2 the event, $3 the release
+		code   string
+	}{
+		{"the hold passed its expiry", `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1 AND $2::bigint > 0 AND $3::bigint > 0`, "hold_expired"},
+		{"the event was cancelled", `UPDATE events SET event_status = 'cancelled' WHERE event_id = $2 AND $1::bigint > 0 AND $3::bigint > 0`, "not_on_sale"},
+		{"the event went back to draft", `UPDATE events SET event_status = 'draft' WHERE event_id = $2 AND $1::bigint > 0 AND $3::bigint > 0`, "event_not_found"},
+		{"the window closed", `UPDATE release_windows SET ends_at = now() - interval '1 minute' WHERE release_id = $3 AND $1::bigint > 0 AND $2::bigint > 0`, "not_on_sale"},
+		{"ticket_limit was lowered", `UPDATE events SET ticket_limit = 1 WHERE event_id = $2 AND $1::bigint > 0 AND $3::bigint > 0`, "ticket_limit_exceeded"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool(t)
+			f := committedFixture(t, pool, 3)
+			fan := f.user(t, pool, "fan")
+			id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+			s := newTestService(t, pool)
+			s.setHooks(testHooks{beforeLock: func() { exec(t, pool, tc.change, id, f.eventID, f.releaseID) }})
+
+			_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:2]})
+			wantCode(t, err, tc.code)
+			if status, _ := ticketState(t, pool, f.tickets[1]); status != "available" {
+				t.Errorf("the added ticket is %s; want available", status)
+			}
+			if tc.code == "hold_expired" {
+				if status, ended := holdStatus(t, pool, id); status != "expired" || !ended {
+					t.Errorf("hold: %s, ended_at set %v; want expired (committed)", status, ended)
+				}
+				if status, _ := ticketState(t, pool, f.tickets[0]); status != "available" {
+					t.Errorf("the expired hold's ticket is %s; want freed", status)
+				}
+			} else if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[:1]) {
+				t.Errorf("the hold has %v; want %v, unchanged", got, f.tickets[:1])
+			}
+		})
+	}
+}
+
+// The empty-hold check under the lock decides: the hold has a and b, the
+// PATCH removes a, and another session removes b after the unlocked checks
+// passed (at beforeLock). Under the lock the hold would be left empty: 400
+// hold_would_be_empty, and the hold keeps a.
+func TestUpdateHoldEmptyCheckUnderTheLock(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets...)
+	other := newTestService(t, pool)
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{beforeLock: func() {
+		if _, err := other.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[1:]}); err != nil {
+			t.Fatal(err)
+		}
+	}})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[:1]})
+	wantCode(t, err, "hold_would_be_empty")
+	if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[:1]) {
+		t.Errorf("the hold has %v; want %v", got, f.tickets[:1])
+	}
+}
+
+// A ticket moved to another release after the checks (an organizer moving
+// seats, here to a release with no windows: held back) is not claimed: the
+// claim requires the release whose windows were checked (decided
+// 2026-12-04). 409 tickets_unavailable listing it, and the hold unchanged.
+func TestUpdateHoldTicketMovedToAnotherRelease(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 3)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{beforeLock: func() { f.moveToRelease(t, pool, f.tickets[2:3]) }})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:3]})
+	e := wantCode(t, err, "tickets_unavailable")
+	if got := e.Details["unavailable_ticket_ids"]; !slices.Equal(got.([]int64), f.tickets[2:3]) {
+		t.Errorf("unavailable_ticket_ids = %v; want %v", got, f.tickets[2:3])
+	}
+	if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[:1]) {
+		t.Errorf("the hold has %v; want %v, unchanged", got, f.tickets[:1])
+	}
+	for _, ticket := range f.tickets[1:] {
+		if status, _ := ticketState(t, pool, ticket); status != "available" {
+			t.Errorf("ticket %d is %s; want available", ticket, status)
+		}
+	}
+}
+
+// Removing from a cancelled event is allowed (only adding is refused): 1
+// of 2 tickets → 200, and the removed one is free again.
+func TestUpdateHoldRemoveFromACancelledEvent(t *testing.T) {
+	tx := testTx(t)
+	f := newFixture(t, tx, 2)
+	fan := f.user(t, tx, "fan")
+	id := rawHold(t, tx, fan, f.eventID, testDuration, f.tickets...)
+	exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
+
+	hold, err := newTestService(t, tx).UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[:1]})
+	if err != nil || len(hold.Tickets) != 1 || hold.Tickets[0].TicketID != f.tickets[1] {
+		t.Fatalf("UpdateHold = %+v, %v; want the hold with ticket 1 only", hold, err)
+	}
+	if status, _ := ticketState(t, tx, f.tickets[0]); status != "available" {
+		t.Errorf("the removed ticket is %s; want available", status)
+	}
+}
+
+// PATCH's unlocked reads are one snapshot, proven on every run: another
+// session releases the hold between the hold's read and its tickets' (the
+// afterHoldRead hook). The tickets are still read as of the hold's read,
+// so the checks pass and the transaction answers what happened: 410
+// hold_released. Separate reads would see the tickets already freed and
+// answer 400 tickets_not_in_hold.
+func TestUpdateHoldReadsOneSnapshot(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 3)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0], f.tickets[1])
+	releaser := newTestService(t, pool)
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{afterHoldRead: func() {
+		if err := releaser.ReleaseHold(context.Background(), fan, id); err != nil {
+			t.Fatal(err)
+		}
+	}})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[:1]})
+	wantCode(t, err, "hold_released")
 }
 
 // The checks against the hold run again under its lock: a change read

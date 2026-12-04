@@ -130,6 +130,15 @@ func createHold(t *testing.T, q *db.Queries, userID, eventID int64, d time.Durat
 	return h.HoldID
 }
 
+// inRelease gives ClaimTickets' release_ids for tickets all in release.
+func inRelease(release int64, tickets []int64) []int64 {
+	ids := make([]int64, len(tickets))
+	for i := range ids {
+		ids[i] = release
+	}
+	return ids
+}
+
 func claimedIDs(rows []db.ClaimTicketsRow) []int64 {
 	ids := make([]int64, len(rows))
 	for i, r := range rows {
@@ -150,7 +159,7 @@ func TestClaimTickets(t *testing.T) {
 	ann, bob := createTestUser(t, q, "ann").UserID, createTestUser(t, q, "bob").UserID
 
 	annHold := createHold(t, q, ann, f.eventID, 10*time.Minute)
-	rows, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[:2], HoldID: annHold})
+	rows, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[:2], ReleaseIds: inRelease(f.releaseID, f.tickets[:2]), HoldID: annHold})
 	if err != nil || !slices.Equal(claimedIDs(rows), f.tickets[:2]) || rows[0].SectionID != f.sectionID {
 		t.Fatalf("Ann's claim = %+v, %v; want tickets 1-2 in the section", rows, err)
 	}
@@ -164,14 +173,14 @@ func TestClaimTickets(t *testing.T) {
 
 	// Bob asks for tickets 2 and 3: only 3 is still available.
 	bobHold := createHold(t, q, bob, f.eventID, 10*time.Minute)
-	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[1:], HoldID: bobHold})
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[1:], ReleaseIds: inRelease(f.releaseID, f.tickets[1:]), HoldID: bobHold})
 	if err != nil || !slices.Equal(claimedIDs(rows), f.tickets[2:]) {
 		t.Errorf("Bob's claim = %v, %v; want only ticket 3 (fewer than asked: the caller rolls back)", claimedIDs(rows), err)
 	}
 
 	// A ticket of another event is never claimed, even by its ID.
 	other := createHoldFixture(t, tx, 1)
-	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: other.tickets, HoldID: bobHold})
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: other.tickets, ReleaseIds: inRelease(f.releaseID, other.tickets), HoldID: bobHold})
 	if err != nil || len(rows) != 0 {
 		t.Errorf("another event's ticket: %v, %v; want none", claimedIDs(rows), err)
 	}
@@ -185,19 +194,35 @@ func TestClaimTickets(t *testing.T) {
 	if _, err := q.EndHold(ctx, db.EndHoldParams{HoldID: ended, Status: "released"}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: ended})
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, ReleaseIds: inRelease(free.releaseID, free.tickets), HoldID: ended})
 	if err != nil || len(rows) != 0 {
 		t.Errorf("a claim for an ended hold: %v, %v; want none", claimedIDs(rows), err)
 	}
 	otherEvents := createHold(t, q, carl, other.eventID, 10*time.Minute)
-	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: otherEvents})
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, ReleaseIds: inRelease(free.releaseID, free.tickets), HoldID: otherEvents})
 	if err != nil || len(rows) != 0 {
 		t.Errorf("a claim for another event's hold: %v, %v; want none", claimedIDs(rows), err)
 	}
 	active := createHold(t, q, carl, free.eventID, 10*time.Minute)
-	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, HoldID: active})
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: free.eventID, TicketIds: free.tickets, ReleaseIds: inRelease(free.releaseID, free.tickets), HoldID: active})
 	if err != nil || !slices.Equal(claimedIDs(rows), free.tickets) {
 		t.Errorf("a claim for an active hold of the event: %v, %v; want both tickets (they were available)", claimedIDs(rows), err)
+	}
+
+	// A ticket no longer in the release the caller checked (moved since) is
+	// not claimed, though available; the others are.
+	moved := createHoldFixture(t, tx, 2)
+	dan := createTestUser(t, q, "dan").UserID
+	danHold := createHold(t, q, dan, moved.eventID, 10*time.Minute)
+	var otherRelease int64
+	if err := tx.QueryRow(ctx, `INSERT INTO releases (event_id, release_name, price) VALUES ($1, 'moved', 80.00) RETURNING release_id`,
+		moved.eventID).Scan(&otherRelease); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: moved.eventID, TicketIds: moved.tickets,
+		ReleaseIds: []int64{moved.releaseID, otherRelease}, HoldID: danHold})
+	if err != nil || !slices.Equal(claimedIDs(rows), moved.tickets[:1]) {
+		t.Errorf("a claim with the second ticket's release out of date: %v, %v; want only the first", claimedIDs(rows), err)
 	}
 }
 
@@ -211,10 +236,10 @@ func TestFreeHoldTickets(t *testing.T) {
 	f := createHoldFixture(t, tx, 4)
 	ann, bob := createTestUser(t, q, "ann").UserID, createTestUser(t, q, "bob").UserID
 	annHold, bobHold := createHold(t, q, ann, f.eventID, time.Minute), createHold(t, q, bob, f.eventID, time.Minute)
-	if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[:3], HoldID: annHold}); err != nil {
+	if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[:3], ReleaseIds: inRelease(f.releaseID, f.tickets[:3]), HoldID: annHold}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[3:], HoldID: bobHold}); err != nil {
+	if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets[3:], ReleaseIds: inRelease(f.releaseID, f.tickets[3:]), HoldID: bobHold}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -341,7 +366,7 @@ func TestCountTicketsTowardLimit(t *testing.T) {
 	annHold := createHold(t, q, ann, f.eventID, time.Minute)
 	bobHold := createHold(t, q, bob, f.eventID, time.Minute)
 	for hold, ids := range map[int64][]int64{annHold: f.tickets[1:3], bobHold: f.tickets[4:5]} {
-		if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: ids, HoldID: hold}); err != nil {
+		if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: ids, ReleaseIds: inRelease(f.releaseID, ids), HoldID: hold}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -502,7 +527,7 @@ func TestTwoFansOneSeat(t *testing.T) {
 	defer annTx.Rollback(ctx)
 	annQ := db.New(annTx)
 	annHold := createHold(t, annQ, ann, f.eventID, 10*time.Minute)
-	if rows, err := annQ.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, HoldID: annHold}); err != nil || len(rows) != 1 {
+	if rows, err := annQ.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, ReleaseIds: inRelease(f.releaseID, f.tickets), HoldID: annHold}); err != nil || len(rows) != 1 {
 		t.Fatalf("Ann's claim = %d rows, %v; want 1", len(rows), err)
 	}
 
@@ -528,7 +553,7 @@ func TestTwoFansOneSeat(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		rows, err := bobQ.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, HoldID: bobHold})
+		rows, err := bobQ.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, ReleaseIds: inRelease(f.releaseID, f.tickets), HoldID: bobHold})
 		done <- result{len(rows), err}
 	}()
 	waitBlocked(t, pool, pid)
@@ -563,7 +588,7 @@ func TestManyFansOneSeat(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				rows, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, HoldID: h.HoldID})
+				rows, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, ReleaseIds: inRelease(f.releaseID, f.tickets), HoldID: h.HoldID})
 				if err != nil {
 					return err
 				}
@@ -742,7 +767,7 @@ func TestOverlappingClaimsDoNotDeadlock(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: ids, HoldID: h.HoldID}); err != nil {
+					if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: ids, ReleaseIds: inRelease(f.releaseID, ids), HoldID: h.HoldID}); err != nil {
 						return err
 					}
 					time.Sleep(time.Millisecond) // keep the locks a moment, so claims overlap

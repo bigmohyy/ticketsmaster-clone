@@ -99,6 +99,13 @@ WHERE
 -- committing right after the check could still leave tickets in an ended
 -- hold.
 --
+-- release_ids gives, for each ticket_ids entry (same position), the release
+-- whose sale windows the caller checked: a ticket moved to another release
+-- since (an organizer moving seats, possibly to one not on sale) is not
+-- claimed, so fewer rows come back, and the caller answers 409
+-- tickets_unavailable (decided 2026-12-04). The price copied is then always
+-- that release's.
+--
 -- The tickets are locked first, sorted by ticket_id (the MATERIALIZED CTE
 -- runs on its own, before the UPDATE), so two claims of overlapping seats
 -- take their locks in the same order and can't deadlock. A ticket another
@@ -113,6 +120,10 @@ WITH
     WHERE
       t.event_id = sqlc.arg (event_id)
       AND t.ticket_id = ANY (sqlc.arg (ticket_ids)::bigint[])
+      -- the ticket's entry in release_ids (ticket_ids has no duplicates)
+      AND t.release_id = (sqlc.arg (release_ids)::bigint[]) [
+        array_position(sqlc.arg (ticket_ids)::bigint[], t.ticket_id)
+      ]
       AND t.ticket_status = 'available'
       AND EXISTS (
         SELECT

@@ -224,6 +224,22 @@ func TestClaimTickets(t *testing.T) {
 	if err != nil || !slices.Equal(claimedIDs(rows), moved.tickets[:1]) {
 		t.Errorf("a claim with the second ticket's release out of date: %v, %v; want only the first", claimedIDs(rows), err)
 	}
+
+	// A ticket whose seat is in another event's layout (the database
+	// allows it: here a seat of f's event) is not claimed, though
+	// available: the seat's layout is in use, just not this event's.
+	var outside int64
+	if err := tx.QueryRow(ctx, `
+INSERT INTO tickets (event_id, seat_id, release_id)
+SELECT $1, seat_id, $2 FROM tickets WHERE ticket_id = $3
+RETURNING ticket_id`, moved.eventID, moved.releaseID, f.tickets[0]).Scan(&outside); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: moved.eventID, TicketIds: []int64{outside},
+		ReleaseIds: []int64{moved.releaseID}, HoldID: danHold})
+	if err != nil || len(rows) != 0 {
+		t.Errorf("a ticket outside the event's layout: %v, %v; want none claimed", claimedIDs(rows), err)
+	}
 }
 
 // Freeing makes a hold's tickets available again, some of them

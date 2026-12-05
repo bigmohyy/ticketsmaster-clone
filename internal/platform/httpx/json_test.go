@@ -206,6 +206,20 @@ func TestDecodeJSONMaxUsesItsLimit(t *testing.T) {
 	if e, ok := apperr.As(decodeMax(int64(len(body) - 1))); !ok || e.Code != "body_too_large" {
 		t.Errorf("a body one byte over the limit: want body_too_large, got %v", e)
 	}
+
+	// The excess after a complete value: still body_too_large, not
+	// "a single JSON value"; within the limit, trailing data is invalid_json.
+	for _, tc := range []struct{ trailing, code string }{
+		{strings.Repeat(" ", 100), "body_too_large"},
+		{"x", "invalid_json"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body+tc.trailing))
+		req.Header.Set("Content-Type", "application/json")
+		_, err := DecodeJSONMax[holdRequest](httptest.NewRecorder(), req, int64(len(body)+10))
+		if e, ok := apperr.As(err); !ok || e.Code != tc.code {
+			t.Errorf("%d bytes after the value: %v; want %s", len(tc.trailing), err, tc.code)
+		}
+	}
 }
 
 // ---- helpers ----

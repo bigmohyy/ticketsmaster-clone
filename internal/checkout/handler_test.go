@@ -256,8 +256,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 // POST and PATCH refuse a body over maxBodyBytes (400 body_too_large)
-// after reading little more than that, before decoding any of it; the
-// largest valid body fits.
+// after reading at most maxBodyBytes+1 bytes of it; the largest valid body
+// fits.
 func TestHoldBodyLimit(t *testing.T) {
 	router := chi.NewRouter()
 	h := NewHandler(nil) // never reached: the body is refused first
@@ -277,8 +277,8 @@ func TestHoldBodyLimit(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "body_too_large") {
 			t.Errorf("%s: %d %s; want 400 body_too_large", tc.method, rec.Code, rec.Body)
 		}
-		if body.n > maxBodyBytes+64<<10 { // the decoder reads ahead in small chunks
-			t.Errorf("%s read %d bytes of the body; want about maxBodyBytes (%d)", tc.method, body.n, maxBodyBytes)
+		if body.n > maxBodyBytes+1 { // the one extra byte says it is over
+			t.Errorf("%s read %d bytes of the body; want at most maxBodyBytes+1 (%d)", tc.method, body.n, maxBodyBytes+1)
 		}
 	}
 

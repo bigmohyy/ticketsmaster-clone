@@ -203,7 +203,7 @@ func TestLoginEndpointRefusals(t *testing.T) {
 func TestSignupEndpointHugeName(t *testing.T) {
 	st := newServiceTest(t)
 	h := NewHandler(st.svc)
-	huge := strings.Repeat("ﷺ", 300_000) // under the 1 MB body limit
+	huge := strings.Repeat("ﷺ", 20_000) // 60,000 bytes: under the 64 KiB body limit (maxBodyBytes)
 	rec := call(h.Signup, `{"email":"`+uniqueEmail("huge")+`","password":"`+goodPassword+`","first_name":"`+huge+`","last_name":"Fan"}`, "")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"first_name"`) || strings.Contains(rec.Body.String(), `"password"`) {
 		t.Errorf("status %d, body %.200s; want 400 on first_name only", rec.Code, rec.Body)

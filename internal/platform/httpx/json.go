@@ -261,9 +261,11 @@ func DecodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 }
 
 // DecodeJSONMax is DecodeJSON with a body limit of maxBytes instead of
-// MaxBodyBytes: for endpoints whose bodies are always small, so an
-// oversized one is refused (400 body_too_large) after reading at most
-// maxBytes, before any of it is decoded or validated.
+// MaxBodyBytes: for endpoints whose bodies are always small. It reads at
+// most maxBytes+1 bytes of the body (the one extra byte tells it the body
+// is over the limit). A body over the limit is refused with 400
+// body_too_large, whether the excess is in the JSON value or after it,
+// unless invalid JSON appears first (then 400 invalid_json, as usual).
 func DecodeJSONMax[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (T, error) {
 	var dst T
 
@@ -280,7 +282,12 @@ func DecodeJSONMax[T any](w http.ResponseWriter, r *http.Request, maxBytes int64
 	}
 
 	// Decode reads only the first JSON value; anything after it is an error.
+	// Past the limit, that is body_too_large (decodeError), whatever the
+	// excess is.
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+			return dst, decodeError(err)
+		}
 		return dst, apperr.Invalid("invalid_json", "Request body must contain a single JSON value")
 	}
 

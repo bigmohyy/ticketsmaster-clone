@@ -135,7 +135,7 @@ DELETE FROM tickets WHERE event_id = %[2]d;
 DELETE FROM holds WHERE event_id = %[2]d;
 DELETE FROM users WHERE email LIKE '%[1]s-%%';
 DELETE FROM events WHERE event_id = %[2]d;
-DELETE FROM layouts WHERE layout_name = '%[1]s';
+DELETE FROM layouts WHERE layout_name IN ('%[1]s', '%[1]s-moved'); -- with moveToNewLayout's
 DELETE FROM venues WHERE venue_name = '%[1]s';
 DELETE FROM cities WHERE city_name = '%[1]s';
 DELETE FROM subcategories WHERE subcategory_name = '%[1]s';
@@ -216,6 +216,19 @@ INSERT INTO tickets (event_id, seat_id, release_id) SELECT $2, seat_id, $3 FROM 
 		t.Fatalf("ticket outside the layout: %v", err)
 	}
 	return id
+}
+
+// moveToNewLayout gives the event a new, empty layout of its venue (the
+// database allows it): none of its tickets has a seat in the event's
+// layout then.
+func (f fixture) moveToNewLayout(t *testing.T, conn db.DBTX) {
+	t.Helper()
+	exec(t, conn, `
+WITH l AS (
+  INSERT INTO layouts (venue_id, layout_name, image_path)
+  SELECT venue_id, layout_name || '-moved', 'z.png' FROM layouts WHERE layout_name = $1
+  RETURNING layout_id)
+UPDATE events SET layout_id = (SELECT layout_id FROM l) WHERE event_id = $2`, f.tag, f.eventID)
 }
 
 func exec(t *testing.T, conn db.DBTX, sql string, args ...any) {
@@ -722,6 +735,100 @@ func TestCreateHoldTicketMovedToAnotherRelease(t *testing.T) {
 	e := wantCode(t, err, "tickets_unavailable")
 	if got := e.Details["unavailable_ticket_ids"]; !slices.Equal(got.([]int64), f.tickets[1:]) {
 		t.Errorf("unavailable_ticket_ids = %v; want %v", got, f.tickets[1:])
+	}
+	var holds int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM holds WHERE user_id = $1`, fan).Scan(&holds); err != nil || holds != 0 {
+		t.Errorf("%d holds, %v; want none", holds, err)
+	}
+}
+
+// A double submit (decided 2026-12-05): two POSTs of the same fan, 6
+// tickets each, ticket_limit 8. Both pass the checks before the
+// transaction (the fan owns nothing yet); the second's transaction then
+// runs only after the first committed (the beforeCreate hook orders them),
+// and after what else changed meanwhile. It creates its hold right after
+// the event's check, so it meets the first hold on the unique index: 409
+// hold_exists naming it, not a ticket_limit_exceeded counted with the
+// first hold's 6 tickets, nor a not_on_sale from a window closed since.
+func TestDoubleSubmitAnswersHoldExists(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		meanwhile string // after the first commits; $1 the release
+	}{
+		{"nothing else changed", ""},
+		{"the window closed", `UPDATE release_windows SET ends_at = now() - interval '1 minute' WHERE release_id = $1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool(t)
+			f := committedFixture(t, pool, 12)
+			exec(t, pool, `UPDATE events SET ticket_limit = 8 WHERE event_id = $1`, f.eventID)
+			fan := f.user(t, pool, "fan")
+			s := newTestService(t, pool)
+			var arrivals atomic.Int32
+			bothChecked, firstDone := make(chan struct{}), make(chan struct{})
+			wait := func(ch chan struct{}) {
+				select {
+				case <-ch:
+				case <-time.After(10 * time.Second):
+					t.Error("the hook waited 10 s")
+				}
+			}
+			s.setHooks(testHooks{beforeCreate: func() {
+				switch arrivals.Add(1) {
+				case 1: // the first waits until the second has passed its checks
+					wait(bothChecked)
+				case 2: // the second goes on once the first has committed
+					close(bothChecked)
+					wait(firstDone)
+				}
+			}})
+
+			var wg sync.WaitGroup
+			var once sync.Once
+			holds := make([]Hold, 2)
+			errs := make([]error, 2)
+			for i := range 2 {
+				wg.Go(func() {
+					holds[i], errs[i] = s.CreateHold(context.Background(), CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[i*6 : i*6+6]})
+					once.Do(func() {
+						if tc.meanwhile != "" {
+							exec(t, pool, tc.meanwhile, f.releaseID)
+						}
+						close(firstDone)
+					})
+				})
+			}
+			wg.Wait()
+
+			created, refused := 0, 1
+			if errs[0] != nil {
+				created, refused = 1, 0
+			}
+			if errs[created] != nil {
+				t.Fatalf("errors %v; want one hold made", errs)
+			}
+			e := wantCode(t, errs[refused], "hold_exists")
+			if e.Details["hold_id"] != holds[created].ID {
+				t.Errorf("hold_id %v; want the hold made, %d", e.Details["hold_id"], holds[created].ID)
+			}
+		})
+	}
+}
+
+// A ticket whose seat is no longer in the event's layout when POST claims
+// it (the event moved to another layout at beforeCreate) is not claimed
+// (decided 2026-12-05): 409 tickets_unavailable, no hold.
+func TestCreateHoldEventMovedToAnotherLayout(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{beforeCreate: func() { f.moveToNewLayout(t, pool) }})
+
+	_, err := s.CreateHold(context.Background(), CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets})
+	e := wantCode(t, err, "tickets_unavailable")
+	if got := e.Details["unavailable_ticket_ids"]; !slices.Equal(got.([]int64), f.tickets) {
+		t.Errorf("unavailable_ticket_ids = %v; want %v", got, f.tickets)
 	}
 	var holds int
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM holds WHERE user_id = $1`, fan).Scan(&holds); err != nil || holds != 0 {

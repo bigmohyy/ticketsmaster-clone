@@ -68,6 +68,9 @@ type testHooks struct {
 	// beforeCreate runs inside POST's transaction, before its re-checks
 	// (proves them).
 	beforeCreate func()
+	// beforeExpire runs inside expirePastHold's transaction, before the
+	// hold's lock (proves it answers the hold's state as it is then).
+	beforeExpire func()
 }
 
 // run calls hook when a test set it.
@@ -144,14 +147,16 @@ type CreateHoldInput struct {
 //  4. every ticket's release has a window open now (409 not_on_sale); where
 //     only presale windows are open, the code must match one (403);
 //  5. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded);
-//  6. one transaction re-reads the event (1), the open windows and the
-//     code (4) and the count (5), so the checks before it may only refuse
-//     (a change another session committed before these reads is seen;
-//     only time passing is judged at the transaction's start, Postgres's
-//     now(), like every hold time); then it creates the hold and claims
-//     the tickets, each only while still in the release whose windows were
-//     checked, all or nothing: any ticket taken or moved → 409
-//     tickets_unavailable, listed.
+//  6. one transaction re-reads the event (1), creates the hold right
+//     after (a double submit of the same fan waits on the unique index
+//     while the first POST finishes, at most REQUEST_TIMEOUT, then gets
+//     409 hold_exists naming it), re-reads the open windows and the code
+//     (4) and recounts (5), so the checks before it may only refuse (a change another session committed before these reads
+//     is seen; only time passing is judged at the transaction's start,
+//     Postgres's now(), like every hold time); then it claims the
+//     tickets, each only while still in the release whose windows were
+//     checked and with a seat in the event's layout, all or nothing: any
+//     ticket taken or moved → 409 tickets_unavailable, listed.
 //
 // Anti-spinning, the presale lockout, rush and the cache come in later
 // build steps (4.11).
@@ -350,20 +355,24 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		if err := checkEventForNewHold(event, ok, len(ids)); err != nil {
 			return err
 		}
+		// The hold right after the event, before the other re-checks: a
+		// second POST of the same fan (a double submit) waits here on the
+		// unique index until the first finishes (at most REQUEST_TIMEOUT),
+		// then gets 409 hold_exists naming that hold, not a refusal
+		// counted or checked alongside the first one.
+		holdID, expiresAt, err := tx.createHold(ctx, userID, eventID, s.policy.Duration)
+		if err != nil {
+			return err
+		}
 		if err := s.checkOnSale(ctx, tx, tickets, in.PresaleCode); err != nil {
 			return err
 		}
-		counted, err := tx.ticketsTowardLimit(ctx, userID, eventID)
+		counted, err := tx.ticketsTowardLimit(ctx, userID, eventID) // the new hold has none yet
 		if err != nil {
 			return err
 		}
 		if counted+len(ids) > event.TicketLimit {
 			return errTicketLimitExceeded
-		}
-
-		holdID, expiresAt, err := tx.createHold(ctx, userID, eventID, s.policy.Duration)
-		if err != nil {
-			return err
 		}
 		claimed, err := tx.claimTickets(ctx, eventID, holdID, tickets)
 		if err != nil {
@@ -371,6 +380,8 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		}
 		if len(claimed) < len(ids) {
 			// Roll back: the fan keeps nothing, and learns which were taken.
+			// A seat in another fan's hold past its expiry, not yet expired
+			// by the worker, is taken too (accepted: see takenElsewhere).
 			return errTicketsUnavailable.WithDetails(map[string]any{"unavailable_ticket_ids": notIn(ids, ticketIDs(claimed))})
 		}
 		tickets, err := tx.holdTickets(ctx, holdID)

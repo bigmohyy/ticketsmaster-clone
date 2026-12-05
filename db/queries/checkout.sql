@@ -104,7 +104,9 @@ WHERE
 -- since (an organizer moving seats, possibly to one not on sale) is not
 -- claimed, so fewer rows come back, and the caller answers 409
 -- tickets_unavailable (decided 2026-12-04). The price copied is then always
--- that release's.
+-- that release's. Likewise a ticket whose seat is no longer in the event's
+-- layout (the event moved to another layout since the check; the
+-- database can't enforce it) is not claimed (decided 2026-12-05).
 --
 -- The tickets are locked first, sorted by ticket_id (the MATERIALIZED CTE
 -- runs on its own, before the UPDATE), so two claims of overlapping seats
@@ -124,6 +126,18 @@ WITH
       AND t.release_id = (sqlc.arg (release_ids)::bigint[]) [
         array_position(sqlc.arg (ticket_ids)::bigint[], t.ticket_id)
       ]
+      -- the seat in the event's layout
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          seats s
+          JOIN sections sec ON sec.section_id = s.section_id
+          JOIN events e ON e.event_id = t.event_id
+        WHERE
+          s.seat_id = t.seat_id
+          AND sec.layout_id = e.layout_id
+      )
       AND t.ticket_status = 'available'
       AND EXISTS (
         SELECT

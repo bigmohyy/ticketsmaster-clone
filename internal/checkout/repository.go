@@ -220,11 +220,11 @@ func ticketIDs(tickets []ticketInSection) []int64 {
 	return ids
 }
 
-// claimTickets holds the tickets that are still available, and still in
-// the release they were read with (whose windows were checked), for
-// holdID (locked in ID order), and returns those it claimed. The caller
-// rolls back when that is fewer than asked for. Nothing is claimed for a
-// hold that isn't active.
+// claimTickets holds, for holdID, the tickets that are still available,
+// with a seat in the event's layout, and still in the release they were
+// read with (whose windows were checked), locked in ID order, and returns
+// those it claimed. The caller rolls back when that is fewer than asked
+// for. Nothing is claimed for a hold that isn't active.
 func (r *Repository) claimTickets(ctx context.Context, eventID, holdID int64, tickets []requestedTicket) ([]ticketInSection, error) {
 	ids := make([]int64, len(tickets))
 	releaseIDs := make([]int64, len(tickets))

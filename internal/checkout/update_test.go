@@ -747,6 +747,131 @@ func TestUpdateHoldEmptyCheckUnderTheLock(t *testing.T) {
 	}
 }
 
+// Under the lock the checks run in the order they run before it
+// (decided 2026-12-04/05). The hold has a and b; at beforeLock another
+// session removes a from it and changes something a later check would
+// refuse; the PATCH removes a and adds tickets. The answer is the check
+// that comes first.
+func TestUpdateHoldOrderUnderTheLock(t *testing.T) {
+	tests := []struct {
+		name   string
+		change string // besides removing a: $1 the event, $2 the release
+		add    int    // tickets to add, from the third
+		code   string
+	}{
+		// The hold checks before the sale: not the closed window.
+		{"the window closed", `UPDATE release_windows SET ends_at = now() - interval '1 minute' WHERE release_id = $2 AND $1::bigint > 0`, 1, "tickets_not_in_hold"},
+		// The early limit before the hold checks: more added than the
+		// lowered limit at all.
+		{"ticket_limit lowered below the added", `UPDATE events SET ticket_limit = 1 WHERE event_id = $1 AND $2::bigint > 0`, 3, "ticket_limit_exceeded"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool(t)
+			f := committedFixture(t, pool, 5)
+			fan := f.user(t, pool, "fan")
+			id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[:2]...)
+			other := newTestService(t, pool)
+			s := newTestService(t, pool)
+			s.setHooks(testHooks{beforeLock: func() {
+				if _, err := other.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[:1]}); err != nil {
+					t.Fatal(err)
+				}
+				exec(t, pool, tc.change, f.eventID, f.releaseID)
+			}})
+
+			_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Remove: f.tickets[:1], Add: f.tickets[2 : 2+tc.add]})
+			wantCode(t, err, tc.code)
+			if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[1:2]) {
+				t.Errorf("the hold has %v; want %v (only the other session's change)", got, f.tickets[1:2])
+			}
+		})
+	}
+}
+
+// Added tickets whose seats are no longer in the event's layout when the
+// PATCH claims them (the event moved to another layout at beforeLock) are
+// not claimed (decided 2026-12-05): 409 tickets_unavailable, the hold
+// unchanged.
+func TestUpdateHoldEventMovedToAnotherLayout(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{beforeLock: func() { f.moveToNewLayout(t, pool) }})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:]})
+	e := wantCode(t, err, "tickets_unavailable")
+	if got := e.Details["unavailable_ticket_ids"]; !slices.Equal(got.([]int64), f.tickets[1:]) {
+		t.Errorf("unavailable_ticket_ids = %v; want %v", got, f.tickets[1:])
+	}
+	if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[:1]) {
+		t.Errorf("the hold has %v; want %v, unchanged", got, f.tickets[:1])
+	}
+}
+
+// expirePastHold answers from the hold's state as it is when it runs
+// (LockHoldForExpiry finds only a hold still active and past its expiry):
+// the PATCH finds the hold past its expiry under the lock (made so at
+// beforeLock), and before expirePastHold locks it, a payment converts it
+// (at beforeExpire). 410 hold_converted, and the hold stays converted.
+func TestExpirePastHoldAnswersTheStateItFinds(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+	s := newTestService(t, pool)
+	s.setHooks(testHooks{
+		beforeLock: func() {
+			exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, id)
+		},
+		beforeExpire: func() {
+			exec(t, pool, `UPDATE holds SET hold_status = 'converted', ended_at = now() WHERE hold_id = $1`, id)
+		},
+	})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:]})
+	wantCode(t, err, "hold_converted")
+	if status, _ := holdStatus(t, pool, id); status != "converted" {
+		t.Errorf("the hold is %s; want converted, untouched", status)
+	}
+}
+
+// When expirePastHold finds the hold's expiry extended (a payment extends
+// it, step 5) after the PATCH found it past expiry, the PATCH runs once
+// more from the hold's fresh state (decided 2026-12-05): 200 with the
+// change made. The hooks fire once each: past its expiry at beforeLock,
+// extended at beforeExpire.
+func TestUpdateHoldRerunsWhenTheExpiryWasExtended(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+	s := newTestService(t, pool)
+	var expired, extended sync.Once
+	s.setHooks(testHooks{
+		beforeLock: func() {
+			expired.Do(func() {
+				exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, id)
+			})
+		},
+		beforeExpire: func() {
+			extended.Do(func() {
+				exec(t, pool, `UPDATE holds SET expires_at = now() + interval '10 minutes' WHERE hold_id = $1`, id)
+			})
+		},
+	})
+
+	hold, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:]})
+	if err != nil || len(hold.Tickets) != 2 || hold.Status != statusActive {
+		t.Fatalf("UpdateHold = %+v, %v; want 200 with both tickets", hold, err)
+	}
+	if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets) {
+		t.Errorf("the hold has %v; want %v", got, f.tickets)
+	}
+}
+
 // A ticket moved to another release after the checks (an organizer moving
 // seats, here to a release with no windows: held back) is not claimed: the
 // claim requires the release whose windows were checked (decided

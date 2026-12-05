@@ -28,6 +28,16 @@ func NewHandler(service *Service) *Handler {
 	return &Handler{service: service, now: time.Now}
 }
 
+// maxBodyBytes bounds the bodies of signup, login and PATCH /me (64 KiB,
+// decided 2026-12-05), so an oversized one is refused (400
+// body_too_large) after reading that much. The largest valid body is
+// PATCH /me's, about 53 KB: two passwords of maxPasswordBytes with every
+// byte escaped in JSON's 6-byte form (a backslash, u, 4 hex digits; 49,152
+// in all), two names of maxNameLen characters at 12 bytes each (a
+// character outside the BMP, escaped as a UTF-16 pair: 2,400), the email
+// at 6 bytes a byte (1,524), and the keys.
+const maxBodyBytes = 64 << 10
+
 // signupRequest is POST /auth/signup's body.
 type signupRequest struct {
 	Email     string `json:"email"`
@@ -42,7 +52,8 @@ type signupRequest struct {
 //
 // The password is checked against the account's own words only from the
 // fields that passed their own checks: the check normalizes them (NFKC),
-// and a refused field may be up to the 1 MB body limit long.
+// and a refused field may be up to the 64 KiB body limit long
+// (maxBodyBytes).
 func (r *signupRequest) Validate() error {
 	r.Email = normalizeEmail(r.Email)
 	r.FirstName = strings.TrimSpace(r.FirstName)
@@ -120,7 +131,7 @@ type userResponse struct {
 
 // Signup handles POST /api/v1/auth/signup: 201, the user, and the cookie.
 func (h *Handler) Signup(w http.ResponseWriter, r *http.Request) {
-	req, err := httpx.DecodeJSON[signupRequest](w, r)
+	req, err := httpx.DecodeJSONMax[signupRequest](w, r, maxBodyBytes)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -137,7 +148,7 @@ func (h *Handler) Signup(w http.ResponseWriter, r *http.Request) {
 
 // Login handles POST /api/v1/auth/login: 200, the user, and the cookie.
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
-	req, err := httpx.DecodeJSON[loginRequest](w, r)
+	req, err := httpx.DecodeJSONMax[loginRequest](w, r, maxBodyBytes)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -273,7 +284,7 @@ func (h *Handler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, errUnauthenticated)
 		return
 	}
-	req, err := httpx.DecodeJSON[updateMeRequest](w, r)
+	req, err := httpx.DecodeJSONMax[updateMeRequest](w, r, maxBodyBytes)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

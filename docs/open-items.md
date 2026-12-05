@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-04 (step 4, build step 3: fourth review fixes done).
+Last updated: 2026-12-05 (step 4, build step 3: fifth review fixes done).
 
 ## Review findings, not fixed yet
 
@@ -19,11 +19,12 @@ Last updated: 2026-12-04 (step 4, build step 3: fourth review fixes done).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ with the review fixes of 2026-12-03 (this round's calls for review are listed in 4.11); next: build step 4 (rush). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11); next: build step 4 (rush). |
 | A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
 | Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
-| Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). |
+| Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). **It refuses to extend a hold already past its expiry**, checked under the hold's lock (decided 2026-12-05: an extension racing an expiry must lose; `expirePastHold` re-runs the PATCH when it finds one extended). |
 | Cancelling an event ends its active holds: a sweep, no event lock | Step 6 | Decided 2026-12-04 (gap C, option b): no lock on the event. POST and PATCH re-read the event in their transaction, but a cancel committing after that read isn't seen, so a hold can still be made or grown just after the cancel; and PATCH refuses only *adding* to a cancelled event (removing is allowed). So after the cancel commits, a sweep ends the event's active holds (each hold locked, ended, its tickets freed: hold row first, then tickets by ID), runs again later for stragglers, and the expiry worker ends anything left; payment refuses a cancelled event (step 5). |
+| Changing an event's layout keeps its tickets consistent | Step 6 | Decided 2026-12-05: changing `events.layout_id` is either refused for an event that has tickets, or moves the tickets to the new layout's seats in the same transaction. The claim already refuses a ticket whose seat isn't in the event's layout (409 `tickets_unavailable`), but nothing else should ever see that state. |
 | When an event goes back to draft, decide whether its active holds are released | Step 6 (organizer side) | Until then a fan's hold of a draft event still answers `GET` 200, deliberately; `POST` and `PATCH` answer 404 `event_not_found` (decided 2026-12-03). |
 | Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
 | A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
@@ -41,7 +42,30 @@ Last updated: 2026-12-04 (step 4, build step 3: fourth review fixes done).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-12-04, step 4 build step 3, fourth review)
+## Closed in the last round (2026-12-05, step 4 build step 3, sixth review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 4 of 5 mutations caught (an extended hold expired anyway, no re-run, the hold created after the window re-check, the claim ignoring the layout with a seat of another event's layout); the fifth, `expirePastHold` without its ended check, is equivalent: an ended hold is never past its expiry, so the re-run answers the same 410 from its fresh read (the check saves that run).
+
+- Call 1: `expirePastHold` locks with `LockHold` and re-checks from the fresh state: not found → 404, ended → its 410, past expiry → expired, extended meanwhile → the PATCH runs once more (`TestUpdateHoldRerunsWhenTheExpiryWasExtended`). Step 5's payment row: it refuses to extend a hold already past its expiry.
+- Call 2: POST inserts its hold right after re-reading the event; documented in `CreateHold` and 4.4 item 2 (the wait bounded by `REQUEST_TIMEOUT`); `TestDoubleSubmitAnswersHoldExists` with a window closed meanwhile.
+- The DB layout case uses a seat of a layout another event uses; the auth body estimate and `TestAuthLargestBodyFits` at 12 bytes per name character; the cleanup deletes `<tag>` and `<tag>-moved` by name.
+- Comments: `DecodeJSONMax` (unless invalid JSON comes first), the signup `Validate` (64 KiB), section 3's sentence order, this file's step 4 row; `checkout.sql` and `repository.go` re-wrapped, sqlc regenerated.
+- Step 6 row: changing an event's layout is refused with tickets, or moves them in the same transaction.
+
+## Closed earlier (2026-12-05, step 4 build step 3, fifth review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 9 of 9 mutations caught (the count before the hold, no early limit under the lock, the windows before the hold checks, the claim ignoring the layout, expirePastHold always answering expired, trailing excess not routed, each auth endpoint on 1 MB).
+
+- The early `ticket_limit` refusal repeated under the lock after the event's checks, so the order matches (`TestUpdateHoldOrderUnderTheLock`, with the hold checks before the sale).
+- Auth bodies (signup, login, `PATCH /me`) at most 64 KiB (`TestAuthBodyLimit`, `TestAuthLargestBodyFits`).
+- `ClaimTickets` claims only tickets with a seat in the event's layout (`TestCreateHoldEventMovedToAnotherLayout`, `TestUpdateHoldEventMovedToAnotherLayout`, `TestClaimTickets`).
+- Seats in an expired, not yet swept hold count as taken: accepted and documented (`takenElsewhere`, POST's claim, 4.4 item 3); the worker closes the gap.
+- POST creates the hold before counting: a double submit gets 409 `hold_exists` naming the hold (`TestDoubleSubmitAnswersHoldExists`).
+- `expirePastHold` locks with `LockHoldForExpiry` and answers the hold's state as it then is (`TestExpirePastHoldAnswersTheStateItFinds`, hook `beforeExpire`, Claude's call).
+- `TestHoldBodyLimit` asserts at most `maxBodyBytes`+1 bytes read; `DecodeJSONMax` answers `body_too_large` for excess after the value (`TestDecodeJSONMaxUsesItsLimit`).
+- Docs: 4.4 (a moved ticket or layout refused by the claim, not seen by the re-reads), 4.5 POST step 8 (the hold before the count) and PATCH, 4.11, the auth body cap (3.x).
+
+## Closed earlier (2026-12-04, step 4 build step 3, fourth review)
 
 Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 6 of 6 mutations caught.
 

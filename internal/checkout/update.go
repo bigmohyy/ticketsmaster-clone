@@ -27,6 +27,12 @@ var (
 // own (expirePastHold). Never leaves the service.
 var errPastExpiry = errors.New("the hold is past its expiry")
 
+// errNoLongerPastExpiry: expirePastHold found the hold active and within
+// its time after all: its expiry was extended meanwhile (a payment
+// extends it, step 5). UpdateHold then runs the change once more, from
+// the hold's fresh state. Never leaves the service.
+var errNoLongerPastExpiry = errors.New("the hold is no longer past its expiry")
+
 // UpdateHoldInput is a fan's change to one of their holds.
 type UpdateHoldInput struct {
 	UserID int64
@@ -45,7 +51,9 @@ type UpdateHoldInput struct {
 //
 //  1. the hold: another fan's or missing → 404; ended or past its expiry
 //     → 410, before anything about the change (one past its expiry is
-//     expired then, in its own committed transaction);
+//     expired then, in its own committed transaction, which re-checks it
+//     under the hold's lock; extended meanwhile → the whole change runs
+//     once more, decided 2026-12-05);
 //  2. the event: a draft → 404 event_not_found; when adding, cancelled →
 //     409 not_on_sale; a change that makes the hold bigger with more added
 //     tickets than ticket_limit at all → 409 ticket_limit_exceeded;
@@ -60,8 +68,9 @@ type UpdateHoldInput struct {
 //     a fan without the presale code learns nothing about presale seats);
 //  5. one transaction locks the hold and re-checks it (ended meanwhile →
 //     410; past its expiry → 410, expired as in 1), re-reads the event
-//     (2's checks), then locks the added and removed tickets together,
-//     sorted by ID, before changing any;
+//     and repeats 2's checks, the early ticket_limit refusal included,
+//     then locks the added and removed tickets together, sorted by ID,
+//     before changing any;
 //  6. under those locks, in 1-4's order: 3's checks against the hold,
 //     then, for added tickets, the open windows and the code (4). A change
 //     another session committed before these reads is seen; only time
@@ -84,6 +93,22 @@ type UpdateHoldInput struct {
 //
 // The presale lockout and the rate limit come in build step 7.
 func (s *Service) UpdateHold(ctx context.Context, in UpdateHoldInput) (Hold, error) {
+	hold, err := s.updateHold(ctx, in)
+	if errors.Is(err, errNoLongerPastExpiry) {
+		// The hold's expiry was extended between finding it past expiry
+		// and expiring it: run the change again, once, on its fresh state.
+		hold, err = s.updateHold(ctx, in)
+		if errors.Is(err, errNoLongerPastExpiry) {
+			// Twice in one request: an expiry extended again at the same
+			// moment. Not worth looping for.
+			return Hold{}, fmt.Errorf("update hold %d: %w, twice", in.HoldID, err)
+		}
+	}
+	return hold, err
+}
+
+// updateHold is one run of UpdateHold.
+func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, error) {
 	add := slices.Sorted(slices.Values(in.Add))
 	remove := slices.Sorted(slices.Values(in.Remove))
 	touched := slices.Sorted(slices.Values(slices.Concat(add, remove)))
@@ -185,6 +210,9 @@ func (s *Service) UpdateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		if err := checkEventForChange(event, len(add) > 0); err != nil {
 			return err
 		}
+		if grows && len(add) > event.TicketLimit { // as before the lock, with the limit re-read
+			return errTicketLimitExceeded
+		}
 		if err := tx.lockTickets(ctx, h.EventID, touched); err != nil {
 			return err
 		}
@@ -282,6 +310,14 @@ func checkTicketsAgainstHold(add, remove, held []int64) error {
 
 // takenElsewhere returns the IDs of the added tickets (sorted) that
 // another hold has or that are sold, sorted.
+//
+// A ticket in another fan's hold that is past its expiry but not yet
+// expired by the worker counts as taken: it is still held in the
+// database, and the claim (POST's and PATCH's alike) only takes available
+// tickets. Accepted (decided 2026-12-05): the seat is refused for at most
+// the worker's delay, and the worker, which wakes at the next expiry
+// (NextHoldExpiry), closes the gap; freeing another fan's hold here would
+// break the lock order (that hold's row first).
 func takenElsewhere(holdID int64, added []requestedTicket) []int64 {
 	var ids []int64
 	for _, t := range added {
@@ -296,8 +332,13 @@ func takenElsewhere(holdID int64, added []requestedTicket) []int64 {
 // expiry (Postgres's clock) as the worker would, freeing its tickets, and
 // commits that; then it answers 410 hold_expired. Its own transaction:
 // the hold's lock, then its tickets in ID order (Step 4 design 4.4).
+// Everything is re-checked from the hold's state under the lock (decided
+// 2026-12-05): gone → 404; ended meanwhile → its 410; no longer past its
+// expiry (extended meanwhile: a payment, step 5) → errNoLongerPastExpiry,
+// and UpdateHold runs the change once more.
 func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) error {
 	err := s.inTx(ctx, func(tx *Repository) error {
+		s.hooks.run(s.hooks.beforeExpire)
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
 			return err
@@ -308,12 +349,13 @@ func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) erro
 		if h.Status != statusActive {
 			return endedError(h) // ended meanwhile: say how
 		}
-		// expires_at never moves and now() only goes forward, so it is
-		// still past its expiry.
-		if err := tx.endHold(ctx, h.ID, statusExpired); err != nil {
+		if !h.PastExpiry {
+			return errNoLongerPastExpiry
+		}
+		if err := tx.endHold(ctx, holdID, statusExpired); err != nil {
 			return err
 		}
-		_, err = tx.freeAllHoldTickets(ctx, h.ID)
+		_, err = tx.freeAllHoldTickets(ctx, holdID)
 		return err
 	})
 	if err != nil {

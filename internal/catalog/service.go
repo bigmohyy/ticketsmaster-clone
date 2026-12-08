@@ -393,15 +393,26 @@ func priceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time) (l
 //
 // Releases with no windows at all (seats held back, like a production hold)
 // are never for sale, so their tickets don't stop an event being sold out.
+//
+// When no release has a ticket left, the event is all_held rather than
+// sold_out if a release with a window open now or opening later still has
+// held tickets (decided 2026-12-09, Step 4 design 4.6): a hold ending unpaid
+// frees them, and a fan could still buy them, so waiting may help. Held
+// tickets in a release whose windows have all closed don't count: freed,
+// they couldn't be bought. all_held replaces only sold_out; with tickets
+// left somewhere, the status is decided by those, as before.
 func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindow, now time.Time) SaleStatus {
 	if eventStatus == "cancelled" {
 		return SaleCancelled
 	}
 
 	states := windowsByRelease(windows, now)
-	var anyLeft, publicOpen, presaleOpen, later bool
+	var anyLeft, anyHeld, publicOpen, presaleOpen, later bool
 	for _, r := range releases {
 		st := states[r.ID]
+		if r.HeldTickets > 0 && (st.publicOpen || st.presaleOpen || st.later) {
+			anyHeld = true
+		}
 		if !st.any || r.AvailableTickets == 0 {
 			continue // never for sale, or nothing left in it
 		}
@@ -412,6 +423,8 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 	}
 
 	switch {
+	case !anyLeft && anyHeld:
+		return SaleAllHeld
 	case !anyLeft:
 		return SaleSoldOut
 	case publicOpen:

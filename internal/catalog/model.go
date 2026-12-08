@@ -84,6 +84,9 @@ type ReleaseStock struct {
 	ID               int64
 	PriceCents       int64
 	AvailableTickets int64
+	// HeldTickets are in fans' holds: they become available again if a hold
+	// ends unpaid (all_held, Step 4 design 4.6). Never shown as a number.
+	HeldTickets int64
 }
 
 // SaleWindow is a period when a release is on sale. A presale window needs
@@ -307,7 +310,8 @@ type SaleStatus string
 // The sale statuses, in order of precedence: the first that applies wins.
 const (
 	SaleCancelled    SaleStatus = "cancelled"       // the event is cancelled
-	SaleSoldOut      SaleStatus = "sold_out"        // no ticket that was ever for sale is left
+	SaleSoldOut      SaleStatus = "sold_out"        // no ticket that was ever for sale is left, and none may come back
+	SaleAllHeld      SaleStatus = "all_held"        // nothing available, but held tickets may come back while a window is open or opens later
 	SaleOnSale       SaleStatus = "on_sale"         // a public window is open, with tickets left
 	SalePresale      SaleStatus = "presale"         // only presale (code) windows are open, with tickets left
 	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // tickets left, and a window opens later

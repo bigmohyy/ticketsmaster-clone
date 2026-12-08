@@ -165,15 +165,15 @@ func TestEventDataReadsEverything(t *testing.T) {
 	}
 
 	// Releases come back in release_id order: Standard, VIP, Empty.
-	wantStock := []struct{ price, left int64 }{{12950, 2}, {45000, 0}, {1000, 0}}
+	wantStock := []struct{ price, left, held int64 }{{12950, 2, 1}, {45000, 0, 0}, {1000, 0, 0}}
 	if len(data.Releases) != len(wantStock) {
 		t.Fatalf("releases = %+v, want %d", data.Releases, len(wantStock))
 	}
 	for i, want := range wantStock {
 		got := data.Releases[i]
-		if got.PriceCents != want.price || got.AvailableTickets != want.left {
-			t.Errorf("release %d = %d cents, %d left; want %d cents, %d left",
-				i, got.PriceCents, got.AvailableTickets, want.price, want.left)
+		if got.PriceCents != want.price || got.AvailableTickets != want.left || got.HeldTickets != want.held {
+			t.Errorf("release %d = %d cents, %d left, %d held; want %d cents, %d left, %d held",
+				i, got.PriceCents, got.AvailableTickets, got.HeldTickets, want.price, want.left, want.held)
 		}
 	}
 
@@ -447,5 +447,68 @@ func TestEventDataNotFound(t *testing.T) {
 
 	if !apperr.IsKind(err, apperr.KindNotFound) {
 		t.Errorf("err = %v, want NotFound", err)
+	}
+}
+
+// The event page says all_held, end to end on the real schema (decided
+// 2026-12-09, Step 4 design 4.6): every Standard ticket held, none left
+// anywhere, during Standard's public window → all_held; the same once every
+// window has closed → sold_out (freed, they couldn't be bought). A held
+// ticket whose seat is outside the event's layout counts for nothing, like
+// an available one (the stock query's layout condition): with only that
+// one held, the event is sold_out.
+func TestEventPageAllHeld(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, fixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var eventID int64
+	if err := tx.QueryRow(ctx, `SELECT event_id FROM events WHERE event_name = 'Repo Test Event'`).Scan(&eventID); err != nil {
+		t.Fatalf("find event: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO users (email, password_hash, first_name, last_name)
+		  VALUES ('repo-test@user.example', 'x', 'Repo', 'Test');
+		INSERT INTO holds (user_id, event_id, expires_at)
+		  SELECT u.user_id, e.event_id, now() + interval '10 minutes'
+		  FROM users u, events e
+		  WHERE u.email = 'repo-test@user.example' AND e.event_name = 'Repo Test Event';
+		UPDATE tickets SET ticket_status = 'held', held_price = 129.50,
+		       hold_id = (SELECT max(hold_id) FROM holds)
+		WHERE event_id = (SELECT event_id FROM events WHERE event_name = 'Repo Test Event');
+	`); err != nil {
+		t.Fatalf("hold every ticket: %v", err)
+	}
+	status := func(at time.Time) catalog.SaleStatus {
+		t.Helper()
+		page, err := serviceAt(tx, at).EventPage(ctx, eventID)
+		if err != nil {
+			t.Fatalf("EventPage: %v", err)
+		}
+		return page.SaleStatus
+	}
+	duringStandard := time.Date(2029, 7, 1, 0, 0, 0, 0, time.UTC)
+	afterEveryWindow := time.Date(2030, 2, 1, 0, 0, 0, 0, time.UTC)
+	if got := status(duringStandard); got != catalog.SaleAllHeld {
+		t.Errorf("every ticket held, Standard's window open: %q; want all_held", got)
+	}
+	if got := status(afterEveryWindow); got != catalog.SaleSoldOut {
+		t.Errorf("every ticket held, every window closed: %q; want sold_out", got)
+	}
+
+	// Move every held ticket's seat outside the event's layout: they no
+	// longer count, held or not.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO layouts (venue_id, layout_name, image_path)
+		  SELECT venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
+		UPDATE sections SET layout_id = (SELECT layout_id FROM layouts WHERE layout_name = 'Repo Other Layout')
+		WHERE section_id IN (SELECT st.section_id FROM tickets t JOIN seats st USING (seat_id)
+		                     JOIN events e USING (event_id) WHERE e.event_name = 'Repo Test Event');
+	`); err != nil {
+		t.Fatalf("move the seats: %v", err)
+	}
+	if got := status(duringStandard); got != catalog.SaleSoldOut {
+		t.Errorf("only tickets outside the layout held: %q; want sold_out", got)
 	}
 }

@@ -29,6 +29,11 @@ func stock(id, priceCents, left int64) ReleaseStock {
 	return ReleaseStock{ID: id, PriceCents: priceCents, AvailableTickets: left}
 }
 
+// heldStock is a release with nothing available and held tickets in holds.
+func heldStock(id, held int64) ReleaseStock {
+	return ReleaseStock{ID: id, PriceCents: 1000, HeldTickets: held}
+}
+
 func TestSaleStatus(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -94,6 +99,70 @@ func TestSaleStatus(t *testing.T) {
 			},
 			windows: []SaleWindow{public(1, days(-1), days(5))},
 			want:    SaleSoldOut,
+		},
+		// all_held (decided 2026-12-09, Step 4 design 4.6): nothing
+		// available, but held tickets that a hold ending unpaid would free
+		// while they can still be bought.
+		{
+			name:     "nothing available, held tickets in an open public window",
+			releases: []ReleaseStock{stock(1, 1000, 0), heldStock(2, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-1), days(5))},
+			want:     SaleAllHeld,
+		},
+		{
+			name:     "nothing available, held tickets in an open presale window",
+			releases: []ReleaseStock{heldStock(1, 1)},
+			windows:  []SaleWindow{presale(1, days(-1), days(5))},
+			want:     SaleAllHeld,
+		},
+		{
+			name:     "nothing available, held tickets in a release opening later",
+			releases: []ReleaseStock{heldStock(1, 1)},
+			windows:  []SaleWindow{public(1, days(2), days(5))},
+			want:     SaleAllHeld,
+		},
+		{
+			name:     "held tickets in a release whose windows have closed: freed, they can't be bought",
+			releases: []ReleaseStock{stock(1, 1000, 0), heldStock(2, 4)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "held tickets in a window closing exactly now",
+			releases: []ReleaseStock{heldStock(1, 1)},
+			windows:  []SaleWindow{public(1, days(-5), now)},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "held tickets in a window opening exactly now",
+			releases: []ReleaseStock{heldStock(1, 1)},
+			windows:  []SaleWindow{public(1, now, days(5))},
+			want:     SaleAllHeld,
+		},
+		{
+			name:     "held tickets in a release with no windows (held back)",
+			releases: []ReleaseStock{stock(1, 1000, 0), heldStock(2, 2)},
+			windows:  []SaleWindow{public(1, days(-1), days(5))},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "all_held replaces only sold_out: tickets left in a later release decide",
+			releases: []ReleaseStock{heldStock(1, 5), stock(2, 1000, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(3), days(10))},
+			want:     SaleNotYetOnSale,
+		},
+		{
+			name:     "all_held replaces only sold_out: tickets left in a closed release decide",
+			releases: []ReleaseStock{heldStock(1, 5), stock(2, 1000, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
+			want:     SaleEnded,
+		},
+		{
+			name:        "cancelled beats all_held",
+			eventStatus: "cancelled",
+			releases:    []ReleaseStock{heldStock(1, 1)},
+			windows:     []SaleWindow{public(1, days(-1), days(5))},
+			want:        SaleCancelled,
 		},
 		{
 			name:     "a window is open at its start and closed at its end",

@@ -465,7 +465,12 @@ SELECT
     WHERE
       t.ticket_status = 'available'
       AND sec.layout_id = e.layout_id
-  ) AS available_tickets
+  ) AS available_tickets,
+  count(t.ticket_id) FILTER (
+    WHERE
+      t.ticket_status = 'held'
+      AND sec.layout_id = e.layout_id
+  ) AS held_tickets
 FROM
   releases r
   JOIN events e ON e.event_id = r.event_id
@@ -484,11 +489,14 @@ type ListEventReleaseStockRow struct {
 	ReleaseID        int64
 	PriceCents       int64
 	AvailableTickets int64
+	HeldTickets      int64
 }
 
 // ListEventReleaseStock returns each of the event's releases with its price
-// in cents and how many of its tickets are still 'available'. The LEFT JOINs
-// keep releases with no tickets at all (they count 0).
+// in cents, how many of its tickets are still 'available', and how many are
+// 'held' (in a fan's hold: they come back if it ends unpaid; the event page
+// says all_held rather than sold_out while some could, Step 4 design 4.6).
+// The LEFT JOINs keep releases with no tickets at all (they count 0).
 //
 // A ticket counts only if its seat is in the event's layout, the condition
 // the "buyable now" rule uses (ListSectionAvailability, ListBuyableTickets:
@@ -506,7 +514,12 @@ func (q *Queries) ListEventReleaseStock(ctx context.Context, eventID int64) ([]L
 	var items []ListEventReleaseStockRow
 	for rows.Next() {
 		var i ListEventReleaseStockRow
-		if err := rows.Scan(&i.ReleaseID, &i.PriceCents, &i.AvailableTickets); err != nil {
+		if err := rows.Scan(
+			&i.ReleaseID,
+			&i.PriceCents,
+			&i.AvailableTickets,
+			&i.HeldTickets,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

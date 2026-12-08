@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-08 (step 4, build step 4: rush, third review fixes done; committing, then build step 5).
+Last updated: 2026-12-08 (step 4: build step 4 committed as `11a402d`; build step 5, the expiry worker and seat cache clearing, built for review).
 
 ## Review findings, not fixed yet
 
@@ -19,7 +19,7 @@ Last updated: 2026-12-08 (step 4, build step 4: rush, third review fixes done; c
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11), build step 4 (rush) ✓ after three review rounds (2026-12-06 to 2026-12-08); next: build step 5 (the expiry worker and cache clearing). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11), build step 4 (rush) ✓ after three review rounds (2026-12-06 to 2026-12-08), build step 5 (the expiry worker and seat cache clearing) ✓ for review (2026-12-08); next: build step 6 (`all_held`). |
 | A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
 | Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
 | Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). **It refuses to extend a hold already past its expiry**, checked under the hold's lock (decided 2026-12-05: an extension racing an expiry must lose; `expirePastHold` re-runs the PATCH when it finds one extended). |
@@ -42,6 +42,10 @@ Last updated: 2026-12-08 (step 4, build step 4: rush, third review fixes done; c
 - Password reset (with email verification, then email change).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
+
+## Built for review (2026-12-08, step 4 build step 5: the expiry worker and seat cache clearing)
+
+Evidence: `go vet` and gofmt clean; every package passes under `-race` against Postgres and both Redis servers; 16 of 16 mutations caught (no clear after POST's claim, the stale-hold expiry, DELETE, the PATCH's past-expiry expiry or the worker's expiry; PATCH clearing only the claimed sections; a rolled-back claim clearing; the clear on the request's context; the worker expiring without the re-check under the lock, stopping at the first failing hold, listing only one batch; the runner without its minimum wait, or the minimum after a panic; the job's wait 0 with no active hold or after a failure; the forgetter without deduplication). Decisions and Claude's calls: `docs/api-design.md` 4.7, 4.8, 4.11 build step 5.
 
 ## Closed in the last round (2026-12-08, step 4 build step 4, rush's third review)
 

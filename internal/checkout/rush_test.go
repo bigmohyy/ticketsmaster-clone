@@ -103,7 +103,7 @@ func newRushService(t *testing.T, conn Conn, rushCache RushCache, rate int) *Ser
 	t.Helper()
 	policy := testPolicy
 	policy.RushRate = rate
-	s, err := NewService(NewRepository(conn), rushCache, policy)
+	s, err := NewService(NewRepository(conn), rushCache, nil, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func (f fixture) openWindowAgo(t *testing.T, conn Conn, ago, closes time.Duratio
 // period of more than 0.
 func TestNewServiceChecksThePolicy(t *testing.T) {
 	ok := HoldPolicy{Duration: 10 * time.Minute, RushDuration: 10 * time.Minute, RushRate: 1, RushPeriod: time.Hour}
-	if _, err := NewService(NewRepository(nil), nil, ok); err != nil {
+	if _, err := NewService(NewRepository(nil), nil, nil, ok); err != nil {
 		t.Errorf("rush as long as normal: %v; want accepted", err)
 	}
 	for name, change := range map[string]func(*HoldPolicy){
@@ -162,7 +162,7 @@ func TestNewServiceChecksThePolicy(t *testing.T) {
 	} {
 		p := ok
 		change(&p)
-		if _, err := NewService(NewRepository(nil), nil, p); err == nil {
+		if _, err := NewService(NewRepository(nil), nil, nil, p); err == nil {
 			t.Errorf("%s: accepted; want an error", name)
 		}
 	}

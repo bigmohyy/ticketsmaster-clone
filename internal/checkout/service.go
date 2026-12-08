@@ -65,7 +65,8 @@ type Service struct {
 	// The cache's failures, each kind logged at most once per 10 s on its
 	// own, so one kind failing doesn't hide another (decided 2026-12-08).
 	rushReadFailures, rushCountFailures, rushWriteFailures *logging.Throttled
-	hooks                                                  testHooks // its functions are unset in production
+	seats                                                  seatForgetter // clears the touched sections after each commit
+	hooks                                                  testHooks     // its functions are unset in production
 }
 
 // testHooks are points in UpdateHold and CreateHold where a test can make
@@ -97,8 +98,9 @@ func (testHooks) run(hook func()) {
 // NewService returns a holds service. A hold lasts policy.Duration, or
 // policy.RushDuration when its event is in rush (rush.go). cache is the
 // cache Redis, or nil (a nil interface, never a nil *cache.Redis) without
-// one: rush's time rule then decides alone.
-func NewService(repo *Repository, cache RushCache, policy HoldPolicy) (*Service, error) {
+// one: rush's time rule then decides alone. seats clears the cached seat
+// statuses after each change (seatcache.go), or is nil without Redis.
+func NewService(repo *Repository, cache RushCache, seats SeatCache, policy HoldPolicy) (*Service, error) {
 	if repo == nil {
 		return nil, errors.New("checkout: a repository is required")
 	}
@@ -112,6 +114,7 @@ func NewService(repo *Repository, cache RushCache, policy HoldPolicy) (*Service,
 		rushReadFailures:  logging.NewThrottled(logging.ThrottleEvery, time.Now),
 		rushCountFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
 		rushWriteFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		seats:             newSeatForgetter(seats),
 	}, nil
 }
 
@@ -188,8 +191,9 @@ type CreateHoldInput struct {
 // when the event is in rush, fixed then. After 6 commits, the fan counts
 // toward the event's rush (distinct fans who created a hold this minute).
 //
-// Anti-spinning, the presale lockout and the cache come in later build
-// steps (4.11).
+// After each commit (the stale hold's expiry, the claim), the touched
+// sections' cached seat statuses are cleared (4.7). Anti-spinning and the
+// presale lockout come in build step 7 (4.11).
 func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, error) {
 	ids := slices.Sorted(slices.Values(in.TicketIDs))
 
@@ -282,8 +286,9 @@ func ticketsNotIn(ids []int64, found []requestedTicket, eventID int64) []int64 {
 // 4.4.6: inside the claim transaction it would break the lock order). It
 // returns the ID of an active hold that is still running, else 0.
 func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (activeID int64, err error) {
+	var freed []ticketInSection
 	err = s.inTx(ctx, func(tx *Repository) error {
-		activeID = 0 // a retry starts over
+		activeID, freed = 0, nil // a retry starts over
 		h, ok, err := tx.lockActiveHold(ctx, userID, eventID)
 		if err != nil || !ok {
 			return err
@@ -295,9 +300,12 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 		if err := tx.endHold(ctx, h.ID, statusExpired); err != nil {
 			return err
 		}
-		_, err = tx.freeAllHoldTickets(ctx, h.ID)
+		freed, err = tx.freeAllHoldTickets(ctx, h.ID)
 		return err
 	})
+	if err == nil {
+		s.seats.forget(ctx, eventID, freed)
+	}
 	return activeID, err
 }
 
@@ -386,7 +394,9 @@ func normalizePresaleCode(code string) string {
 // transaction: all or nothing. createdAt is the hold's created_at.
 func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, tickets []requestedTicket, rush bool) (hold Hold, createdAt time.Time, err error) {
 	userID, eventID := in.UserID, in.EventID
+	var changed []ticketInSection
 	err = s.inTx(ctx, func(tx *Repository) error {
+		changed = nil // a retry starts over
 		s.hooks.run(s.hooks.beforeCreate)
 		event, ok, err := tx.eventForHold(ctx, eventID)
 		if err != nil {
@@ -429,7 +439,7 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 			return err
 		}
 		hold = Hold{ID: holdID, EventID: eventID, Status: statusActive, ExpiresAt: expiresAt, Rush: rush, Tickets: tickets}
-		createdAt = created
+		createdAt, changed = created, claimed
 		return nil
 	})
 	if errors.Is(err, errActiveHoldExists) {
@@ -448,6 +458,7 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 	if err != nil {
 		return Hold{}, time.Time{}, err
 	}
+	s.seats.forget(ctx, eventID, changed)
 	return hold, createdAt, nil
 }
 
@@ -502,7 +513,12 @@ func endedError(h holdState) error {
 // answered like a release, so repeating is safe. One past its expiry that
 // the worker hasn't reached yet is ended as expired: it did expire.
 func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
-	return s.inTx(ctx, func(tx *Repository) error {
+	var (
+		eventID int64
+		freed   []ticketInSection
+	)
+	err := s.inTx(ctx, func(tx *Repository) error {
+		freed = nil // a retry starts over
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
 			return err
@@ -520,9 +536,15 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 		if err := tx.endHold(ctx, h.ID, status); err != nil {
 			return err
 		}
-		_, err = tx.freeAllHoldTickets(ctx, h.ID)
+		eventID = h.EventID
+		freed, err = tx.freeAllHoldTickets(ctx, h.ID)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	s.seats.forget(ctx, eventID, freed)
+	return nil
 }
 
 // inTx runs fn in a transaction, and once more if Postgres reports a
@@ -530,10 +552,16 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 // tickets sorted by ID (Step 4 design 4.4.5), so one shouldn't happen; the
 // retry covers what that misses, and the warning says it happened.
 func (s *Service) inTx(ctx context.Context, fn func(tx *Repository) error) error {
-	err := s.repo.inTx(ctx, fn)
+	return inTxRetrying(ctx, s.repo, fn)
+}
+
+// inTxRetrying is Service.inTx on repo: the expiry worker's transactions
+// take the same locks, so they retry the same way.
+func inTxRetrying(ctx context.Context, repo *Repository, fn func(tx *Repository) error) error {
+	err := repo.inTx(ctx, fn)
 	if isDeadlock(err) {
 		slog.WarnContext(ctx, "hold transaction deadlocked; retrying once", "error", err)
-		err = s.repo.inTx(ctx, fn)
+		err = repo.inTx(ctx, fn)
 	}
 	return err
 }

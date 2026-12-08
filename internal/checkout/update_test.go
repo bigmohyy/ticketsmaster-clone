@@ -285,7 +285,7 @@ func TestHoldsUsePostgresClock(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, tx, 3)
 	fan := f.user(t, tx, "fan")
-	s, err := NewService(NewRepository(tx), nil, HoldPolicy{Duration: time.Second, RushDuration: time.Second / 2, RushRate: 100, RushPeriod: time.Minute})
+	s, err := NewService(NewRepository(tx), nil, nil, HoldPolicy{Duration: time.Second, RushDuration: time.Second / 2, RushRate: 100, RushPeriod: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

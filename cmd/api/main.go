@@ -204,8 +204,10 @@ func run() error {
 	// sessionCache follows the same rule: a nil interface without Redis,
 	// never a nil *cache.Redis (see auth.NewSessions).
 	var sessionCache auth.SessionCache
-	// rushCache too: without Redis, rush's time rule decides alone.
+	// rushCache too: without Redis, rush's time rule decides alone. And
+	// seatCache: without Redis, there are no seat statuses to clear.
 	var rushCache checkout.RushCache
+	var seatCache checkout.SeatCache
 	if cfg.RedisURL != "" {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -231,10 +233,12 @@ func run() error {
 		cachePinger = redisCache
 		sessionCache = redisCache
 		rushCache = redisCache
+		seatCache = catalog.NewSectionTicketsForgetter(redisCache)
 	}
 
 	// Holds: their length (rush or not) is also on the event page, below.
-	holds, err := checkout.NewService(checkout.NewRepository(pool), rushCache, checkout.HoldPolicy{
+	// Every change clears the touched sections' cached seat statuses.
+	holds, err := checkout.NewService(checkout.NewRepository(pool), rushCache, seatCache, checkout.HoldPolicy{
 		Duration: cfg.Holds.Duration, RushDuration: cfg.Holds.RushDuration,
 		RushRate: cfg.Holds.RushRate, RushPeriod: cfg.Holds.RushPeriod,
 	})

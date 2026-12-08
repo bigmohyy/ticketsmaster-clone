@@ -184,8 +184,12 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		}
 	}
 
-	var hold Hold
+	var (
+		hold    Hold
+		changed []ticketInSection // claimed and freed, for the seat cache
+	)
 	err = s.inTx(ctx, func(tx *Repository) error {
+		changed = nil // a retry starts over
 		s.hooks.run(s.hooks.beforeLock)
 		h, ok, err := tx.lockHold(ctx, in.HoldID, in.UserID)
 		if err != nil {
@@ -241,8 +245,9 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 			}
 		}
 
+		var claimed []ticketInSection
 		if len(add) > 0 {
-			claimed, err := tx.claimTickets(ctx, h.EventID, h.ID, added)
+			claimed, err = tx.claimTickets(ctx, h.EventID, h.ID, added)
 			if err != nil {
 				return err
 			}
@@ -266,6 +271,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 			return err
 		}
 		hold = Hold{ID: h.ID, EventID: h.EventID, Status: statusActive, ExpiresAt: h.ExpiresAt, Rush: h.Rush, Tickets: tickets}
+		changed = slices.Concat(claimed, freed)
 		return nil
 	})
 	if errors.Is(err, errPastExpiry) {
@@ -274,6 +280,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 	if err != nil {
 		return Hold{}, err
 	}
+	s.seats.forget(ctx, hold.EventID, changed)
 	return hold, nil
 }
 
@@ -337,7 +344,12 @@ func takenElsewhere(holdID int64, added []requestedTicket) []int64 {
 // expiry (extended meanwhile: a payment, step 5) → errNoLongerPastExpiry,
 // and UpdateHold runs the change once more.
 func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) error {
+	var (
+		eventID int64
+		freed   []ticketInSection
+	)
 	err := s.inTx(ctx, func(tx *Repository) error {
+		freed = nil // a retry starts over
 		s.hooks.run(s.hooks.beforeExpire)
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
@@ -355,12 +367,14 @@ func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) erro
 		if err := tx.endHold(ctx, holdID, statusExpired); err != nil {
 			return err
 		}
-		_, err = tx.freeAllHoldTickets(ctx, holdID)
+		eventID = h.EventID
+		freed, err = tx.freeAllHoldTickets(ctx, holdID)
 		return err
 	})
 	if err != nil {
 		return err
 	}
+	s.seats.forget(ctx, eventID, freed)
 	return errHoldExpired
 }
 

@@ -107,3 +107,108 @@ func TestRunEveryStartsNoRunAfterShutdown(t *testing.T) {
 		}
 	}
 }
+
+// scheduled runs RunScheduled with s until fn cancels it (or 2 s pass)
+// and returns the times its runs started.
+func scheduled(t *testing.T, s Schedule, fn func(ctx context.Context, run int, cancel func()) (time.Duration, error)) []time.Time {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var starts []time.Time // only RunScheduled's goroutine appends, read after done
+	done := make(chan struct{})
+	go func() {
+		RunScheduled(ctx, "test", s, func(ctx context.Context) (time.Duration, error) {
+			starts = append(starts, time.Now())
+			return fn(ctx, len(starts), cancel)
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunScheduled did not return after its context was cancelled")
+	}
+	return starts
+}
+
+// gaps returns the time between consecutive starts.
+func gaps(starts []time.Time) []time.Duration {
+	var g []time.Duration
+	for i := 1; i < len(starts); i++ {
+		g = append(g, starts[i].Sub(starts[i-1]))
+	}
+	return g
+}
+
+// The wait a run returns is kept within MinWait and MaxWait: a run asking
+// for none (or a negative one: an expiry already due) waits MinWait, one
+// asking for longer than MaxWait waits MaxWait, one in between its own.
+// The first run starts at once.
+func TestRunScheduledKeepsTheWaitWithinItsBounds(t *testing.T) {
+	s := Schedule{MinWait: 40 * time.Millisecond, MaxWait: 200 * time.Millisecond, Timeout: time.Second}
+	asked := []time.Duration{-time.Second, 0, time.Hour, 100 * time.Millisecond}
+	want := []time.Duration{s.MinWait, s.MinWait, s.MaxWait, 100 * time.Millisecond}
+	start := time.Now()
+	starts := scheduled(t, s, func(_ context.Context, run int, cancel func()) (time.Duration, error) {
+		if run > len(asked) {
+			cancel()
+			return 0, nil
+		}
+		return asked[run-1], nil
+	})
+	if first := starts[0].Sub(start); first > 30*time.Millisecond {
+		t.Errorf("first run after %s; want at once", first)
+	}
+	for i, g := range gaps(starts) {
+		// Timers are never early, and may be late on a busy machine.
+		if g < want[i] || g > want[i]+80*time.Millisecond {
+			t.Errorf("wait %d: %s; want about %s (asked %s)", i+1, g, want[i], asked[i])
+		}
+	}
+}
+
+// A failed run's wait still applies (the job chose it), and a panic is
+// recovered and followed by MaxWait; the job keeps going after both. Each
+// run has a deadline.
+func TestRunScheduledAfterErrorsAndPanics(t *testing.T) {
+	s := Schedule{MinWait: 10 * time.Millisecond, MaxWait: 150 * time.Millisecond, Timeout: time.Second}
+	var sawDeadline atomic.Bool
+	starts := scheduled(t, s, func(ctx context.Context, run int, cancel func()) (time.Duration, error) {
+		_, ok := ctx.Deadline()
+		sawDeadline.Store(ok)
+		switch run {
+		case 1:
+			return 50 * time.Millisecond, errors.New("failed")
+		case 2:
+			panic("boom")
+		}
+		cancel()
+		return 0, nil
+	})
+	g := gaps(starts)
+	if len(g) != 2 || g[0] < 50*time.Millisecond || g[0] > 120*time.Millisecond || g[1] < s.MaxWait {
+		t.Errorf("waits %v; want about 50ms after the error, MaxWait (%s) after the panic", g, s.MaxWait)
+	}
+	if !sawDeadline.Load() {
+		t.Error("the run's context has no deadline")
+	}
+}
+
+// On shutdown the run in progress sees its context cancelled and is waited
+// for, and no run starts after it, however short the wait.
+func TestRunScheduledStopsOnShutdown(t *testing.T) {
+	s := Schedule{MinWait: time.Millisecond, MaxWait: time.Millisecond, Timeout: time.Second}
+	var finished atomic.Bool
+	starts := scheduled(t, s, func(ctx context.Context, run int, cancel func()) (time.Duration, error) {
+		if run == 2 {
+			cancel()
+			<-ctx.Done() // the run's context ends with the shutdown
+			time.Sleep(20 * time.Millisecond)
+			finished.Store(true)
+		}
+		return 0, nil
+	})
+	if len(starts) != 2 || !finished.Load() {
+		t.Errorf("%d runs, the last finished %v; want 2, waited for", len(starts), finished.Load())
+	}
+}

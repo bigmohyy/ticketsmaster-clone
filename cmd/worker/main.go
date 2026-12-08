@@ -8,7 +8,10 @@
 //     Redis (needs REDIS_URL).
 //   - session-cleanup: every SESSION_CLEANUP_INTERVAL (1h by default),
 //     deletes expired sessions (Postgres only).
-//   - hold expiry: Phase 1, step 4.
+//   - hold-expiry: expires holds past their expiry and frees their
+//     tickets, waking at the next expiry (at least 1 s, at most 30 s
+//     apart); clears the freed sections' cached seat statuses when
+//     REDIS_URL is set.
 package main
 
 import (
@@ -25,6 +28,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
@@ -40,6 +44,13 @@ const (
 	// is much longer than warmInterval, so every sale is warmed several
 	// times before it opens, even if a run or two fails.
 	warmLead = 15 * time.Minute
+	// holdExpiryTimeout is one hold-expiry run's deadline: each hold is one
+	// short transaction, so a run that long has a hung query.
+	holdExpiryTimeout = time.Minute
+	// holdExpiryRetry is the wait after a failed hold-expiry run (Postgres
+	// down): soon enough that holds are freed within seconds of its
+	// return, rare enough that an outage logs 12 lines a minute, not 60.
+	holdExpiryRetry = 5 * time.Second
 )
 
 func main() {
@@ -84,6 +95,9 @@ func run() error {
 	// (their cancelled run included) before the resources above are closed.
 	var wg sync.WaitGroup
 
+	// seatCache clears the cached seat statuses of the sections whose
+	// holds expired: a nil interface without Redis (nothing to clear).
+	var seatCache checkout.SeatCache
 	if cfg.RedisURL == "" {
 		logger.Warn("REDIS_URL not set: cache warming is off")
 	} else {
@@ -100,6 +114,7 @@ func run() error {
 		// writes is exactly what the API reads.
 		repo := catalog.NewRepository(pool)
 		warmer := catalog.NewWarmer(repo, catalog.NewCachedStore(repo, redisCache), time.Now, warmLead)
+		seatCache = catalog.NewSectionTicketsForgetter(redisCache)
 
 		wg.Go(func() {
 			jobs.RunEvery(ctx, "warm-cache", warmInterval, func(ctx context.Context) error {
@@ -117,11 +132,20 @@ func run() error {
 		})
 	}
 
-	// Expired sessions: Postgres only, so it runs with or without Redis.
-	// Started last (found in review, 2026-11-30): a job starts its first run
-	// at once, so a setup step failing after it (a bad REDIS_URL) would
-	// return and close the pool under a running DELETE. Nothing after this
-	// point can fail.
+	// Expired holds and expired sessions: Postgres first, so they run with
+	// or without Redis. Started last (found in review, 2026-11-30): a job
+	// starts its first run at once, so a setup step failing after it (a bad
+	// REDIS_URL) would return and close the pool under a running
+	// transaction. Nothing after this point can fail.
+	expirer := checkout.NewExpirer(checkout.NewRepository(pool), seatCache)
+	wg.Go(func() {
+		jobs.RunScheduled(ctx, "hold-expiry", jobs.Schedule{
+			MinWait: checkout.ExpiryMinWait, MaxWait: checkout.ExpiryMaxWait, Timeout: holdExpiryTimeout,
+		}, func(ctx context.Context) (time.Duration, error) {
+			return expireHolds(ctx, expirer)
+		})
+	})
+
 	cleaner := auth.NewSessionCleaner(auth.NewRepository(pool), time.Now)
 	wg.Go(func() {
 		jobs.RunEvery(ctx, "session-cleanup", cfg.SessionCleanupInterval, func(ctx context.Context) error {
@@ -137,6 +161,40 @@ func run() error {
 	wg.Wait()
 	logger.Info("worker stopped")
 	return nil
+}
+
+// holdExpirer is what expireHolds needs of a checkout.Expirer (a fake in
+// tests).
+type holdExpirer interface {
+	ExpireDue(ctx context.Context) (checkout.ExpiryResult, error)
+	NextExpiry(ctx context.Context) (wait time.Duration, ok bool, err error)
+}
+
+// expireHolds is one run of the hold-expiry job: expire every hold past
+// its expiry, then return how long until the next one expires (RunScheduled
+// keeps it within 1 s and 30 s; with no active hold, the 30 s). Logged as
+// the session cleanup: one Info line when it expired something, even when
+// the run then failed, so the count is never lost; errors are returned,
+// and the runner logs them at ERROR. After a failure it retries in
+// holdExpiryRetry.
+func expireHolds(ctx context.Context, expirer holdExpirer) (time.Duration, error) {
+	start := time.Now()
+	result, err := expirer.ExpireDue(ctx)
+	if result.Expired > 0 {
+		slog.InfoContext(ctx, "expired holds", "job", "hold-expiry", "expired", result.Expired,
+			"tickets", result.Tickets, "failed", result.Failed, "duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
+	}
+	if err != nil {
+		return holdExpiryRetry, err
+	}
+	wait, ok, err := expirer.NextExpiry(ctx)
+	if err != nil {
+		return holdExpiryRetry, err
+	}
+	if !ok {
+		return checkout.ExpiryMaxWait, nil
+	}
+	return wait, nil
 }
 
 // expiredSessionDeleter is what cleanSessions needs of an

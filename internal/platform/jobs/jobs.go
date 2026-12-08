@@ -90,3 +90,52 @@ func safeCall(ctx context.Context, fn Func) (err error) {
 	}()
 	return fn(ctx)
 }
+
+// NextFunc is one run of a job that decides when it runs next: it returns
+// how long to wait before the next run, an error or not.
+type NextFunc func(ctx context.Context) (wait time.Duration, err error)
+
+// Schedule bounds a RunScheduled job.
+type Schedule struct {
+	// MinWait and MaxWait bound the wait a run returns; MaxWait is also
+	// the wait after a run that panicked.
+	MinWait, MaxWait time.Duration
+	// Timeout is each run's deadline.
+	Timeout time.Duration
+}
+
+// RunScheduled runs fn once right away, then again after the wait each run
+// returns, kept within [MinWait, MaxWait], until ctx is cancelled (the
+// hold-expiry job: it wakes at the next expiry; Step 4 design 4.8). It has
+// RunEvery's guarantees: runs never overlap (the wait starts when a run
+// ends), each run has a deadline (Timeout), a panic is recovered and
+// logged (then MaxWait), and on shutdown the run in progress is cancelled,
+// not finished, and waited for. A failed run is logged at ERROR, like
+// RunEvery's, and the wait it returned still applies.
+func RunScheduled(ctx context.Context, name string, s Schedule, fn NextFunc) {
+	logger := slog.With("job", name)
+	logger.Info("job started", "min_wait", s.MinWait.String(), "max_wait", s.MaxWait.String())
+	for {
+		wait := s.MaxWait // kept when the run panics
+		runOnce(ctx, logger, s.Timeout, func(ctx context.Context) error {
+			w, err := fn(ctx)
+			wait = w
+			return err
+		})
+		wait = min(max(wait, s.MinWait), s.MaxWait)
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logger.Info("job stopped")
+			return
+		case <-timer.C:
+			// As in RunEvery: never start a run that is already cancelled.
+			if ctx.Err() != nil {
+				logger.Info("job stopped")
+				return
+			}
+		}
+	}
+}

@@ -59,7 +59,7 @@ func testDeps(db Pinger) Deps {
 	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
-	holds, err := checkout.NewService(checkout.NewRepository(nil), nil,
+	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil,
 		checkout.HoldPolicy{Duration: 10 * time.Minute, RushDuration: 5 * time.Minute, RushRate: 100, RushPeriod: time.Hour})
 	if err != nil {
 		panic(err)

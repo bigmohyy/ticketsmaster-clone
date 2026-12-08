@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 )
 
 // fakeDeleter is an expiredSessionDeleter that returns a fixed result.
@@ -65,6 +67,71 @@ func TestCleanSessionsLogging(t *testing.T) {
 				if !strings.Contains(text, part) {
 					t.Errorf("logged %q, want %q in it", text, part)
 				}
+			}
+		})
+	}
+}
+
+// fakeExpirer is a holdExpirer with fixed answers.
+type fakeExpirer struct {
+	result             checkout.ExpiryResult
+	expireErr, nextErr error
+	next               time.Duration
+	active             bool
+	nextCalls          int
+}
+
+func (f *fakeExpirer) ExpireDue(context.Context) (checkout.ExpiryResult, error) {
+	return f.result, f.expireErr
+}
+
+func (f *fakeExpirer) NextExpiry(context.Context) (time.Duration, bool, error) {
+	f.nextCalls++
+	return f.next, f.active, f.nextErr
+}
+
+// One run of the hold-expiry job: the wait until the next expiry (kept
+// within 1 s and 30 s by the runner), 30 s with no active hold, and
+// holdExpiryRetry after a failure, which is returned for the runner to log
+// at ERROR. One Info line when it expired something, even in a run that
+// then failed; nothing otherwise.
+func TestExpireHoldsWaitAndLogging(t *testing.T) {
+	failure := errors.New("hold expiry (1 failed, 2 expired): boom")
+	tests := []struct {
+		name     string
+		expirer  fakeExpirer
+		wantWait time.Duration
+		wantErr  error
+		wantLog  string // "" = no line
+	}{
+		{"nothing due, next in 3s", fakeExpirer{next: 3 * time.Second, active: true}, 3 * time.Second, nil, ""},
+		{"nothing active", fakeExpirer{}, checkout.ExpiryMaxWait, nil, ""},
+		{"expired some, next due already", fakeExpirer{result: checkout.ExpiryResult{Expired: 2, Tickets: 5}, next: -time.Second, active: true},
+			-time.Second, nil, "expired=2 tickets=5 failed=0"},
+		{"failed after expiring some", fakeExpirer{result: checkout.ExpiryResult{Expired: 2, Tickets: 3, Failed: 1}, expireErr: failure},
+			holdExpiryRetry, failure, "expired=2 tickets=3 failed=1"},
+		{"next expiry unreadable", fakeExpirer{nextErr: failure}, holdExpiryRetry, failure, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			wait, err := expireHolds(context.Background(), &tc.expirer)
+			if wait != tc.wantWait || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Errorf("wait %s, error %v; want %s, %v", wait, err, tc.wantWait, tc.wantErr)
+			}
+			if tc.expirer.expireErr != nil && tc.expirer.nextCalls != 0 {
+				t.Error("the next expiry was read after a failed run")
+			}
+			text := logs.String()
+			if tc.wantLog == "" {
+				if text != "" {
+					t.Errorf("log %q; want nothing", text)
+				}
+				return
+			}
+			if strings.Count(text, "level=") != 1 || !strings.Contains(text, "level=INFO") || !strings.Contains(text, "job=hold-expiry") ||
+				!strings.Contains(text, tc.wantLog) || !strings.Contains(text, "finished="+strconv.FormatBool(tc.wantErr == nil)) {
+				t.Errorf("log %q; want one Info line with %s", text, tc.wantLog)
 			}
 		})
 	}

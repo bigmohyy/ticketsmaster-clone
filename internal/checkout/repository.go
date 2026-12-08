@@ -205,7 +205,7 @@ func (r *Repository) createHold(ctx context.Context, userID, eventID int64, d ti
 }
 
 // ticketInSection is a ticket a hold claimed or freed, with its section:
-// what the cache will need to forget (build step 5).
+// what the seat cache forgets after the commit (seatcache.go).
 type ticketInSection struct {
 	TicketID  int64
 	SectionID int64

@@ -71,7 +71,7 @@ const testRushDuration = 4 * time.Minute
 // rule alone).
 func newTestService(t *testing.T, conn Conn) *Service {
 	t.Helper()
-	s, err := NewService(NewRepository(conn), nil, testPolicy)
+	s, err := NewService(NewRepository(conn), nil, nil, testPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}

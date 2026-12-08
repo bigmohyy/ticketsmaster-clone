@@ -118,24 +118,15 @@ func TestEventDataReadsEverything(t *testing.T) {
 		t.Fatalf("fixture: %v", err)
 	}
 	// Mark one of the three tickets as held, so 2 are left available.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO users (email, password_hash, first_name, last_name)
-		  VALUES ('repo-test@user.example', 'x', 'Repo', 'Test');
-		INSERT INTO holds (user_id, event_id, expires_at)
-		  SELECT u.user_id, e.event_id, now() + interval '10 minutes'
-		  FROM users u, events e
-		  WHERE u.email = 'repo-test@user.example' AND e.event_name = 'Repo Test Event';
-		UPDATE tickets SET ticket_status = 'held', held_price = 129.50,
-		       hold_id = (SELECT max(hold_id) FROM holds)
-		WHERE ticket_id = (SELECT min(t.ticket_id) FROM tickets t
-		                   JOIN events e USING (event_id) WHERE e.event_name = 'Repo Test Event');
-	`); err != nil {
-		t.Fatalf("hold a ticket: %v", err)
-	}
-
 	var eventID int64
 	if err := tx.QueryRow(ctx, `SELECT event_id FROM events WHERE event_name = 'Repo Test Event'`).Scan(&eventID); err != nil {
 		t.Fatalf("find event: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE tickets SET ticket_status = 'held', held_price = 129.50, hold_id = $1
+		WHERE ticket_id = (SELECT min(ticket_id) FROM tickets WHERE event_id = $2)`,
+		newHold(t, tx, eventID), eventID); err != nil {
+		t.Fatalf("hold a ticket: %v", err)
 	}
 
 	data, err := catalog.NewRepository(tx).EventData(ctx, eventID)
@@ -452,8 +443,9 @@ func TestEventDataNotFound(t *testing.T) {
 
 // The event page says all_held, end to end on the real schema (decided
 // 2026-12-09, Step 4 design 4.6): every Standard ticket held, none left
-// anywhere, during Standard's public window → all_held; the same once every
-// window has closed → sold_out (freed, they couldn't be bought). A held
+// anywhere, during Standard's public window → all_held, priced by the held
+// Standard tickets; the same once every window has closed → sales_ended
+// (freed, they couldn't be bought). A held
 // ticket whose seat is outside the event's layout counts for nothing, like
 // an available one (the stock query's layout condition): with only that
 // one held, the event is sold_out.
@@ -467,34 +459,29 @@ func TestEventPageAllHeld(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT event_id FROM events WHERE event_name = 'Repo Test Event'`).Scan(&eventID); err != nil {
 		t.Fatalf("find event: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO users (email, password_hash, first_name, last_name)
-		  VALUES ('repo-test@user.example', 'x', 'Repo', 'Test');
-		INSERT INTO holds (user_id, event_id, expires_at)
-		  SELECT u.user_id, e.event_id, now() + interval '10 minutes'
-		  FROM users u, events e
-		  WHERE u.email = 'repo-test@user.example' AND e.event_name = 'Repo Test Event';
-		UPDATE tickets SET ticket_status = 'held', held_price = 129.50,
-		       hold_id = (SELECT max(hold_id) FROM holds)
-		WHERE event_id = (SELECT event_id FROM events WHERE event_name = 'Repo Test Event');
-	`); err != nil {
+	holdID := newHold(t, tx, eventID)
+	if _, err := tx.Exec(ctx, `UPDATE tickets SET ticket_status = 'held', held_price = 129.50, hold_id = $1 WHERE event_id = $2`,
+		holdID, eventID); err != nil {
 		t.Fatalf("hold every ticket: %v", err)
 	}
-	status := func(at time.Time) catalog.SaleStatus {
+	page := func(at time.Time) catalog.EventPage {
 		t.Helper()
 		page, err := serviceAt(tx, at).EventPage(ctx, eventID)
 		if err != nil {
 			t.Fatalf("EventPage: %v", err)
 		}
-		return page.SaleStatus
+		return page
 	}
+	status := func(at time.Time) catalog.SaleStatus { t.Helper(); return page(at).SaleStatus }
 	duringStandard := time.Date(2029, 7, 1, 0, 0, 0, 0, time.UTC)
 	afterEveryWindow := time.Date(2030, 2, 1, 0, 0, 0, 0, time.UTC)
-	if got := status(duringStandard); got != catalog.SaleAllHeld {
-		t.Errorf("every ticket held, Standard's window open: %q; want all_held", got)
+	if p := page(duringStandard); p.SaleStatus != catalog.SaleAllHeld ||
+		p.MinPriceCents == nil || *p.MinPriceCents != 12950 || p.MaxPriceCents == nil || *p.MaxPriceCents != 12950 {
+		t.Errorf("every ticket held, Standard's window open: %q, prices %v to %v; want all_held, the held Standard's 12950",
+			p.SaleStatus, p.MinPriceCents, p.MaxPriceCents)
 	}
-	if got := status(afterEveryWindow); got != catalog.SaleSoldOut {
-		t.Errorf("every ticket held, every window closed: %q; want sold_out", got)
+	if got := status(afterEveryWindow); got != catalog.SaleEnded {
+		t.Errorf("every ticket held, every window closed: %q; want sales_ended", got)
 	}
 
 	// Move every held ticket's seat outside the event's layout: they no
@@ -511,4 +498,25 @@ func TestEventPageAllHeld(t *testing.T) {
 	if got := status(duringStandard); got != catalog.SaleSoldOut {
 		t.Errorf("only tickets outside the layout held: %q; want sold_out", got)
 	}
+}
+
+// newHold creates a fan and an active hold of theirs for the event, and
+// returns the hold's ID (from RETURNING: another hold in the database can't
+// be picked up by mistake).
+func newHold(t *testing.T, tx pgx.Tx, eventID int64) int64 {
+	t.Helper()
+	var holdID int64
+	err := tx.QueryRow(context.Background(), `
+		WITH fan AS (
+		  INSERT INTO users (email, password_hash, first_name, last_name)
+		  VALUES ('repo-test@user.example', 'x', 'Repo', 'Test')
+		  RETURNING user_id
+		)
+		INSERT INTO holds (user_id, event_id, expires_at)
+		SELECT user_id, $1, now() + interval '10 minutes' FROM fan
+		RETURNING hold_id`, eventID).Scan(&holdID)
+	if err != nil {
+		t.Fatalf("create a hold: %v", err)
+	}
+	return holdID
 }

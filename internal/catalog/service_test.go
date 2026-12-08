@@ -116,10 +116,10 @@ func TestSaleStatus(t *testing.T) {
 			want:     SaleAllHeld,
 		},
 		{
-			name:     "nothing available, held tickets in a release opening later",
+			name:     "nothing available, held tickets only in a release opening later",
 			releases: []ReleaseStock{heldStock(1, 1)},
 			windows:  []SaleWindow{public(1, days(2), days(5))},
-			want:     SaleAllHeld,
+			want:     SaleNotYetOnSale,
 		},
 		{
 			name:     "held tickets in a release whose windows have closed: freed, they can't be bought",
@@ -128,10 +128,10 @@ func TestSaleStatus(t *testing.T) {
 			want:     SaleSoldOut,
 		},
 		{
-			name:     "held tickets in a window closing exactly now",
+			name:     "held tickets in a window closing exactly now: every window closed",
 			releases: []ReleaseStock{heldStock(1, 1)},
 			windows:  []SaleWindow{public(1, days(-5), now)},
-			want:     SaleSoldOut,
+			want:     SaleEnded,
 		},
 		{
 			name:     "held tickets in a window opening exactly now",
@@ -145,16 +145,35 @@ func TestSaleStatus(t *testing.T) {
 			windows:  []SaleWindow{public(1, days(-1), days(5))},
 			want:     SaleSoldOut,
 		},
+		// The reviewer's two cases (2026-12-09): what is held now beats
+		// what opens later, and leftovers in a closed release never decide.
 		{
-			name:     "all_held replaces only sold_out: tickets left in a later release decide",
+			name:     "a release opening in 3 days, an open release all held",
 			releases: []ReleaseStock{heldStock(1, 5), stock(2, 1000, 3)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(3), days(10))},
-			want:     SaleNotYetOnSale,
+			want:     SaleAllHeld,
 		},
 		{
-			name:     "all_held replaces only sold_out: tickets left in a closed release decide",
+			name:     "a closed release with leftovers, an open release all held",
 			releases: []ReleaseStock{heldStock(1, 5), stock(2, 1000, 3)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
+			want:     SaleAllHeld,
+		},
+		{
+			name:     "a closed release with leftovers, an open release empty",
+			releases: []ReleaseStock{stock(1, 1000, 0), stock(2, 1000, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "available presale beats held public",
+			releases: []ReleaseStock{heldStock(1, 5), stock(2, 1000, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), presale(2, days(-1), days(5))},
+			want:     SalePresale,
+		},
+		{
+			name:     "no windows at all",
+			releases: []ReleaseStock{stock(1, 1000, 3)},
 			want:     SaleEnded,
 		},
 		{
@@ -301,6 +320,43 @@ func TestEventPageComputesSaleFields(t *testing.T) {
 	}
 	if page.OnSaleAt == nil || !page.OnSaleAt.Equal(days(-1)) {
 		t.Errorf("OnSaleAt = %v, want %v", page.OnSaleAt, days(-1))
+	}
+}
+
+// An all_held event's price range is its held tickets' in releases with
+// a window open now (decided 2026-12-09, after review): not the available
+// tickets of a release opening later, nor the held ones of a closed or
+// later release. An event that isn't all_held keeps the usual range.
+func TestEventPageAllHeldPriceRange(t *testing.T) {
+	releases := []ReleaseStock{
+		{ID: 1, PriceCents: 45000, HeldTickets: 2}, // presale open now: counts
+		{ID: 2, PriceCents: 19900, HeldTickets: 1}, // public open now: counts
+		{ID: 3, PriceCents: 9900, HeldTickets: 4},  // window closed: doesn't
+		{ID: 4, PriceCents: 99900, HeldTickets: 1}, // opens later: doesn't
+		{ID: 5, PriceCents: 5000, HeldTickets: 3},  // no window: doesn't
+		stock(6, 12950, 8),                         // available, opens later: doesn't
+		{ID: 7, PriceCents: 1000},                  // open now, nothing in it: doesn't
+	}
+	windows := []SaleWindow{
+		presale(1, days(-1), days(5)), public(2, days(-1), days(5)), public(3, days(-10), days(-1)),
+		public(4, days(3), days(10)), public(6, days(3), days(10)), public(7, days(-1), days(5)),
+	}
+	page, err := newTestService(fakeEvents{data: EventData{Event: Event{ID: 1, Status: "published"}, Releases: releases, Windows: windows}}).
+		EventPage(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.SaleStatus != SaleAllHeld || deref(page.MinPriceCents) != int64(19900) || deref(page.MaxPriceCents) != int64(45000) {
+		t.Errorf("all_held: %q, %v to %v; want all_held, 19900 to 45000", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
+	}
+
+	// With a ticket available now, on_sale and the usual range (available
+	// tickets now or later), held ones left out.
+	releases[6] = stock(7, 1000, 1)
+	page, _ = newTestService(fakeEvents{data: EventData{Event: Event{ID: 1, Status: "published"}, Releases: releases, Windows: windows}}).
+		EventPage(context.Background(), 1)
+	if page.SaleStatus != SaleOnSale || deref(page.MinPriceCents) != int64(1000) || deref(page.MaxPriceCents) != int64(12950) {
+		t.Errorf("on_sale: %q, %v to %v; want on_sale, 1000 to 12950", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
 	}
 }
 

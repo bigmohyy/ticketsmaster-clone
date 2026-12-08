@@ -307,15 +307,16 @@ type TicketList struct {
 // SaleStatus says whether a fan can buy tickets for an event right now.
 type SaleStatus string
 
-// The sale statuses, in order of precedence: the first that applies wins.
+// The sale statuses, in order of precedence: the first that applies wins
+// (saleStatus; decided 2026-12-09, after review).
 const (
 	SaleCancelled    SaleStatus = "cancelled"       // the event is cancelled
-	SaleSoldOut      SaleStatus = "sold_out"        // no ticket that was ever for sale is left, and none may come back
-	SaleAllHeld      SaleStatus = "all_held"        // nothing available, but held tickets may come back while a window is open or opens later
-	SaleOnSale       SaleStatus = "on_sale"         // a public window is open, with tickets left
-	SalePresale      SaleStatus = "presale"         // only presale (code) windows are open, with tickets left
-	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // tickets left, and a window opens later
-	SaleEnded        SaleStatus = "sales_ended"     // tickets left, but every window has closed
+	SaleOnSale       SaleStatus = "on_sale"         // a public window open now has available tickets
+	SalePresale      SaleStatus = "presale"         // a presale (code) window open now has available tickets
+	SaleAllHeld      SaleStatus = "all_held"        // a window open now has held tickets, none available: they come back if a hold ends unpaid
+	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has tickets, available or held
+	SaleSoldOut      SaleStatus = "sold_out"        // a window is open now, with nothing left in it
+	SaleEnded        SaleStatus = "sales_ended"     // every window has closed (or there is none)
 )
 
 // EventPage is the event as a fan sees it: the stored data plus the values
@@ -333,8 +334,10 @@ type EventPage struct {
 	PresaleAt *time.Time
 
 	// MinPriceCents and MaxPriceCents cover tickets a fan can still buy:
-	// available tickets in releases with a window open now or later. Nil
-	// when there are none (sold out, or sales ended).
+	// available tickets in releases with a window open now or later. When
+	// the event is all_held, the held tickets in releases with a window open
+	// now instead (heldPriceRange). Nil when there are none (sold out, or
+	// sales ended).
 	MinPriceCents *int64
 	MaxPriceCents *int64
 

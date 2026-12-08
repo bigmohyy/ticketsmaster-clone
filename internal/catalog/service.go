@@ -308,8 +308,12 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 		HoldTerms:  data.HoldTerms,
 	}
 	page.OnSaleAt, page.PresaleAt = saleDates(data.Windows)
-	page.MinPriceCents, page.MaxPriceCents = priceRange(data.Releases, data.Windows, now)
 	page.SaleStatus = saleStatus(data.Event.Status, data.Releases, data.Windows, now)
+	if page.SaleStatus == SaleAllHeld {
+		page.MinPriceCents, page.MaxPriceCents = heldPriceRange(data.Releases, data.Windows, now)
+	} else {
+		page.MinPriceCents, page.MaxPriceCents = priceRange(data.Releases, data.Windows, now)
+	}
 	return page, nil
 }
 
@@ -387,52 +391,80 @@ func priceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time) (l
 	return lowest, highest
 }
 
-// saleStatus decides the event's sale status at time now. The statuses are
-// checked in order of precedence (see the SaleStatus constants); only
-// releases that still have available tickets can make an event on sale.
+// heldPriceRange is the price range of an all_held event (decided
+// 2026-12-09, after review): the lowest and highest price of the held
+// tickets in releases with a window open now, the tickets a fan waiting for
+// a hold to end could get. Tickets opening later don't count: the status
+// says to wait for these. Both are nil if there are none.
+func heldPriceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time) (lowest, highest *int64) {
+	states := windowsByRelease(windows, now)
+	for _, r := range releases {
+		st := states[r.ID]
+		if r.HeldTickets == 0 || !(st.publicOpen || st.presaleOpen) {
+			continue
+		}
+		price := r.PriceCents
+		if lowest == nil || price < *lowest {
+			lowest = &price
+		}
+		if highest == nil || price > *highest {
+			highest = &price
+		}
+	}
+	return lowest, highest
+}
+
+// saleStatus decides the event's sale status at time now, by the tickets
+// a fan can buy now or later (decided 2026-12-09, after review; Step 4
+// design 4.6). The first rule that holds wins, in the order of the
+// SaleStatus constants:
+//  1. the event is cancelled → cancelled;
+//  2. a public window open now has available tickets → on_sale;
+//  3. a presale window open now has available tickets → presale;
+//  4. a window open now has held tickets → all_held (a hold ending unpaid
+//     frees them while they can be bought);
+//  5. a window opening later has tickets, available or held →
+//     not_yet_on_sale;
+//  6. a window is open now, with nothing left in it → sold_out;
+//  7. otherwise (every window closed, or none) → sales_ended.
 //
-// Releases with no windows at all (seats held back, like a production hold)
-// are never for sale, so their tickets don't stop an event being sold out.
-//
-// When no release has a ticket left, the event is all_held rather than
-// sold_out if a release with a window open now or opening later still has
-// held tickets (decided 2026-12-09, Step 4 design 4.6): a hold ending unpaid
-// frees them, and a fan could still buy them, so waiting may help. Held
-// tickets in a release whose windows have all closed don't count: freed,
-// they couldn't be bought. all_held replaces only sold_out; with tickets
-// left somewhere, the status is decided by those, as before.
+// Tickets in releases whose windows have all closed never decide the
+// status, and neither do releases with no windows at all (seats held back,
+// like a production hold).
 func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindow, now time.Time) SaleStatus {
 	if eventStatus == "cancelled" {
 		return SaleCancelled
 	}
 
 	states := windowsByRelease(windows, now)
-	var anyLeft, anyHeld, publicOpen, presaleOpen, later bool
+	var publicAvailable, presaleAvailable, openHeld, laterTickets, anyOpen bool
 	for _, r := range releases {
 		st := states[r.ID]
-		if r.HeldTickets > 0 && (st.publicOpen || st.presaleOpen || st.later) {
-			anyHeld = true
+		open := st.publicOpen || st.presaleOpen
+		anyOpen = anyOpen || open
+		if r.AvailableTickets > 0 {
+			publicAvailable = publicAvailable || st.publicOpen
+			presaleAvailable = presaleAvailable || st.presaleOpen
 		}
-		if !st.any || r.AvailableTickets == 0 {
-			continue // never for sale, or nothing left in it
+		if r.HeldTickets > 0 && open {
+			openHeld = true
 		}
-		anyLeft = true
-		publicOpen = publicOpen || st.publicOpen
-		presaleOpen = presaleOpen || st.presaleOpen
-		later = later || st.later
+		if r.AvailableTickets+r.HeldTickets > 0 && st.later {
+			laterTickets = true
+		}
 	}
 
 	switch {
-	case !anyLeft && anyHeld:
-		return SaleAllHeld
-	case !anyLeft:
-		return SaleSoldOut
-	case publicOpen:
+	case publicAvailable:
 		return SaleOnSale
-	case presaleOpen:
+	case presaleAvailable:
 		return SalePresale
-	case later:
+	case openHeld:
+		return SaleAllHeld
+	case laterTickets:
 		return SaleNotYetOnSale
+	case anyOpen:
+		return SaleSoldOut
 	default:
 		return SaleEnded
 	}

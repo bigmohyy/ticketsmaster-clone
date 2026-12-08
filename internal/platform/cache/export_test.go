@@ -23,3 +23,19 @@ func WarmUp(ctx context.Context, r *Redis) error {
 	defer cancel()
 	return r.client.Ping(ctx).Err()
 }
+
+// SetBreakerClock gives r's breaker the clock now, so a test can pass its
+// 5 s cool-down without waiting. Call it before r's first call.
+func SetBreakerClock(r *Redis, now func() time.Time) {
+	r.breaker = newBreaker(now)
+}
+
+// BreakerOpen reports whether r's breaker is open (skipping calls).
+func BreakerOpen(r *Redis) bool {
+	r.breaker.mu.Lock()
+	defer r.breaker.mu.Unlock()
+	return r.breaker.open
+}
+
+// CoolDown is the breaker's cool-down, for the tests.
+const CoolDown = coolDown

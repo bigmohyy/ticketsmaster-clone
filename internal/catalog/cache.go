@@ -3,10 +3,13 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
 
 // Cache stores bytes for a limited time. *cache.Redis implements it.
@@ -204,14 +207,20 @@ func (c *CachedStore) SectionTickets(ctx context.Context, eventID, sectionID int
 //
 // Errors from load, "not found" included, are returned as they are and never
 // cached. Cache errors are only logged: the value is loaded as if there were
-// no cache.
+// no cache. A call the cache's breaker skipped (cache.ErrSkipped: Redis
+// failed less than 5 s ago) is handled the same, but not logged here: the
+// breaker logs the outage, with how many calls it skipped, at most every
+// 10 s, and one line per skipped call would flood the log at full request
+// speed.
 func getOrLoad[T any](ctx context.Context, c Cache, key string, ttl time.Duration,
 	cacheable func(T) bool, load func(context.Context) (T, error)) (T, error) {
 	// 1. Try the cache.
 	b, found, err := c.Get(ctx, key)
 	readFailed := err != nil
 	if readFailed {
-		slog.WarnContext(ctx, "cache read failed, using the database", "key", key, "error", err)
+		if !errors.Is(err, cache.ErrSkipped) {
+			slog.WarnContext(ctx, "cache read failed, using the database", "key", key, "error", err)
+		}
 	} else if found {
 		var v T
 		if err := json.Unmarshal(b, &v); err == nil {
@@ -233,7 +242,7 @@ func getOrLoad[T any](ctx context.Context, c Cache, key string, ttl time.Duratio
 	if readFailed || !cacheable(v) {
 		return v, nil
 	}
-	if err := put(ctx, c, key, v, ttl); err != nil {
+	if err := put(ctx, c, key, v, ttl); err != nil && !errors.Is(err, cache.ErrSkipped) {
 		slog.WarnContext(ctx, "cache write failed", "key", key, "error", err)
 	}
 	return v, nil

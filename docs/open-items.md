@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-08 (step 4: build step 4 committed as `11a402d`; build step 5, the expiry worker and seat cache clearing, built for review).
+Last updated: 2026-12-08 (step 4: build step 5 committed as `48ae4bc`; its review fix group 2, the cache Redis's breaker, built).
 
 ## Review findings, not fixed yet
 
@@ -42,6 +42,15 @@ Last updated: 2026-12-08 (step 4: build step 4 committed as `11a402d`; build ste
 - Password reset (with email verification, then email change).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
+
+## Closed in the last round (2026-12-08, step 4 build step 5 review, group 2: the cache Redis's breaker)
+
+Evidence: `go vet` and gofmt clean; every package passes under `-race` against Postgres and both Redis servers; 13 of 13 mutations caught (no breaker at all, which fails the 1,000-hold test; no cool-down; several probes at once; a probe whose caller left keeping the probe slot; an error reply, a cancellation, a short caller deadline or a connection error counted wrongly; skipped calls not counted; an answer not closing it; `Ping` through the breaker; catalog warning per skipped call; a skipped `Get` reporting found). **`TestExpiryWithTheCacheRedisStuck`: 1,000 due holds with the cache Redis stuck expired in 6.5 s** (each call would wait 200 ms without the breaker: over 3 minutes). Design and Claude's calls: `docs/api-design.md` "Caching plan" (the breaker), 4.7, 4.11 build step 5.
+
+- The breaker in `platform/cache` (option B): a timeout or connection error opens it for 5 s, one probe after, misses and the caller's cancellation never count; `Ping` and `RunID` bypass it.
+- Every caller unchanged: a skipped call returns what a failed one does (`TestCatalogWithTheCacheBreakerOpen`, `TestSessionsWithTheCacheBreakerOpen`, `TestHoldsWithTheCacheBreakerOpen` each compare the two).
+- *Claude's calls, for review:* a caller deadline with less than 50 ms left isn't blamed on Redis; catalog's unthrottled per-call warnings skip `cache.ErrSkipped` (the breaker logs the outage); `Ping`/`RunID` outside the breaker; an answer from any call closes it (like the limits breaker).
+- Accepted (api-design "Caching plan"): under an intermittent fault, one timeout skips calls for 5 s although Redis may already answer.
 
 ## Built for review (2026-12-08, step 4 build step 5: the expiry worker and seat cache clearing)
 

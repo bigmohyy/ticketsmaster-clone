@@ -163,14 +163,21 @@ func silentServer(t *testing.T) string {
 
 // A request's call gives up after opTimeout (200ms), the worker's SetMany
 // after bulkTimeout (2s). This only holds if go-redis applies each call's
-// deadline to its network reads; otherwise both would wait the same.
+// deadline to its network reads; otherwise both would wait the same. Each
+// call gets its own client: the first failure opens a client's breaker,
+// which would skip the second call.
 func TestStuckRedisCallsStopAtTheirOwnDeadline(t *testing.T) {
-	c, err := cache.NewRedis("redis://" + silentServer(t) + "/0")
-	if err != nil {
-		t.Fatal(err)
+	addr := silentServer(t)
+	newClient := func() *cache.Redis {
+		c, err := cache.NewRedis("redis://" + addr + "/0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
 	}
-	defer c.Close()
 	ctx := context.Background()
+	c := newClient()
 
 	start := time.Now()
 	if _, _, err := c.Get(ctx, "k"); err == nil {
@@ -181,7 +188,7 @@ func TestStuckRedisCallsStopAtTheirOwnDeadline(t *testing.T) {
 	}
 
 	start = time.Now()
-	if err := c.SetMany(ctx, map[string][]byte{"a": {1}}, time.Minute); err == nil {
+	if err := newClient().SetMany(ctx, map[string][]byte{"a": {1}}, time.Minute); err == nil {
 		t.Fatal("SetMany on a stuck Redis returned no error")
 	}
 	if elapsed := time.Since(start); elapsed < time.Second || elapsed > 3*time.Second {

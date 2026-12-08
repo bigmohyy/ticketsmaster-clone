@@ -1,0 +1,112 @@
+package catalog
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
+)
+
+// breakerOpenRedis returns a real cache client for a Redis that isn't
+// there, whose breaker its first failure has opened: every call returns
+// cache.ErrSkipped at once, for the next 5 s.
+func breakerOpenRedis(t *testing.T) *cache.Redis {
+	t.Helper()
+	c, err := cache.NewRedis("redis://localhost:1/0") // nothing listens on port 1
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
+	_, _, _ = c.Get(ctx, "x")
+	if _, _, err := c.Get(ctx, "x"); !errors.Is(err, cache.ErrSkipped) {
+		t.Fatalf("the breaker isn't open: %v", err)
+	}
+	return c
+}
+
+// With the cache's breaker open, every catalog use of the cache behaves as
+// with the cache failing (today's behavior, a fake failing every call):
+// reads come from the database, each time; refreshes and clears report
+// their failure. Only the log differs: a skipped call isn't logged per
+// call (the breaker reports the outage), a failed one is.
+func TestCatalogWithTheCacheBreakerOpen(t *testing.T) {
+	down := errors.New("redis: connection refused")
+	type outcome struct {
+		Layout        Layout
+		Section       LayoutSection
+		Sales         EventSales
+		Tickets       []SectionTicket
+		Reads         map[string]int
+		WarmReloaded  bool
+		WarmFailed    bool
+		ForgetFailed  bool
+		WarnedPerCall bool
+	}
+	run := func(t *testing.T, c Cache, deleter KeyDeleter) outcome {
+		var logs bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(old)
+
+		store := &fakeStore{
+			layout:  testLayout(),
+			sales:   EventSales{EventID: 1, Status: "published", LayoutID: 1},
+			tickets: []SectionTicket{{TicketID: 7, SeatID: 1, ReleaseID: 2, Status: "available"}},
+		}
+		cached := NewCachedStore(store, c)
+		ctx := context.Background()
+		var o outcome
+		var err error
+		for range 2 {
+			if o.Layout, err = cached.Layout(ctx, 1); err != nil {
+				t.Fatalf("Layout: %v", err)
+			}
+			if o.Section, err = cached.LayoutSection(ctx, 1, 1); err != nil {
+				t.Fatalf("LayoutSection: %v", err)
+			}
+			if o.Sales, err = cached.EventSales(ctx, 1); err != nil {
+				t.Fatalf("EventSales: %v", err)
+			}
+			if o.Tickets, err = cached.SectionTickets(ctx, 1, 1); err != nil {
+				t.Fatalf("SectionTickets: %v", err)
+			}
+		}
+		o.WarmReloaded, err = cached.WarmLayout(ctx, 1)
+		o.WarmFailed = err != nil
+		o.ForgetFailed = NewSectionTicketsForgetter(deleter).ForgetSectionTickets(ctx, 1, []int64{1, 2}) != nil
+		o.Reads = store.calls
+		o.WarnedPerCall = strings.Contains(logs.String(), "cache read failed")
+		return o
+	}
+
+	failing := &fakeCache{data: map[string][]byte{}, getErr: down, setErr: down}
+	want := run(t, failing, failingDeleter{down})
+	skipping := breakerOpenRedis(t)
+	start := time.Now()
+	got := run(t, skipping, skipping)
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("the calls with the breaker open took %s; want no waiting", took)
+	}
+
+	if !want.WarnedPerCall || got.WarnedPerCall {
+		t.Errorf("per-call warnings: failing %v, skipped %v; want only the failing ones", want.WarnedPerCall, got.WarnedPerCall)
+	}
+	want.WarnedPerCall, got.WarnedPerCall = false, false
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("with the breaker open:\n%+v\nwith the cache failing:\n%+v", got, want)
+	}
+	if want.Reads["Layout"] < 2 || !want.WarmReloaded || !want.WarmFailed || !want.ForgetFailed {
+		t.Errorf("the reference itself: %+v; want every read from the database, the refresh and clear failed", want)
+	}
+}
+
+type failingDeleter struct{ err error }
+
+func (d failingDeleter) Delete(context.Context, ...string) error { return d.err }

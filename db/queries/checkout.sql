@@ -494,3 +494,11 @@ WHERE
   AND t.ticket_status = 'held'
 ORDER BY
   t.ticket_id;
+
+-- name: SetLocalLockTimeout :exec
+-- SetLocalLockTimeout sets lock_timeout for the rest of the transaction
+-- only (SET LOCAL, through set_config with is_local true), e.g. "2s": the
+-- expiry worker's, so a hold whose tickets another transaction keeps locked
+-- is left for the next run instead of holding the run up.
+SELECT
+  set_config('lock_timeout', sqlc.arg (lock_timeout)::text, true);

@@ -120,9 +120,15 @@ const layoutRefreshBelow = 12 * time.Hour
 // written, so a fresh marker does. If Redis evicted one section later
 // (LFU), the first request needing it reloads it; if it evicted the
 // marker, everything is reloaded, the safe direction. If the TTL can't be
-// read, it reloads too.
+// read, it reloads too, except when the cache's breaker skipped the read
+// (cache.ErrSkipped, decided 2026-12-08): the writes would be skipped too,
+// so reading a whole stadium from Postgres would be wasted; it returns the
+// error at once.
 func (c *CachedStore) WarmLayout(ctx context.Context, layoutID int64) (reloaded bool, err error) {
 	left, found, err := c.cache.TTL(ctx, layoutWarmMarkerKey(layoutID))
+	if errors.Is(err, cache.ErrSkipped) {
+		return false, err
+	}
 	if err == nil && found && left >= layoutRefreshBelow {
 		return false, nil
 	}

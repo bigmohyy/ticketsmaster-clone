@@ -27,7 +27,8 @@ func WarmUp(ctx context.Context, r *Redis) error {
 // SetBreakerClock gives r's breaker the clock now, so a test can pass its
 // 5 s cool-down without waiting. Call it before r's first call.
 func SetBreakerClock(r *Redis, now func() time.Time) {
-	r.breaker = newBreaker(now)
+	r.breaker.now = now
+	r.breaker.lines = newBreaker(now).lines
 }
 
 // BreakerOpen reports whether r's breaker is open (skipping calls).

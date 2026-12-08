@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
@@ -86,11 +87,17 @@ type cachedSessionStore struct {
 	// most every 10 s: while Redis is down, every request with a cookie
 	// fails the same way.
 	readFailures, writeFailures *logging.Throttled
+	// slideDeleteFailures and markerFailures do the same for the calls that
+	// bypass the cache's breaker (decided 2026-12-08, after review): during
+	// an outage each of them still tries Redis, and fails, on every slide,
+	// logout and password change.
+	slideDeleteFailures, markerFailures *logging.Throttled
 }
 
 func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStore {
-	return &cachedSessionStore{next: next, cache: c,
-		readFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), writeFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
+	throttled := func() *logging.Throttled { return logging.NewThrottled(logging.ThrottleEvery, time.Now) }
+	return &cachedSessionStore{next: next, cache: c, readFailures: throttled(), writeFailures: throttled(),
+		slideDeleteFailures: throttled(), markerFailures: throttled()}
 }
 
 // get returns the cached session if there is one; else it reads it from
@@ -138,7 +145,9 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID i
 		// here on writes its marker after this delete, and the fill then
 		// leaves the marker alone.
 		slog.WarnContext(ctx, "session cache entry unreadable, using the database")
-		if err := c.cache.Delete(ctx, key); err != nil {
+		if err := c.cache.Delete(ctx, key); err != nil && !errors.Is(err, cache.ErrSkipped) {
+			// A skipped delete isn't logged per call: the cache's breaker
+			// reports the outage.
 			slog.WarnContext(ctx, "session cache delete of an unreadable entry failed", "error", err)
 		}
 	}
@@ -205,8 +214,11 @@ func (c *cachedSessionStore) slide(ctx context.Context, tokenHash []byte, expire
 	switch {
 	case err == nil:
 		key := sessionCacheKey(tokenHash)
-		if err := c.cache.Delete(context.WithoutCancel(ctx), key); err != nil {
-			slog.WarnContext(ctx, "session cache delete after a slide failed", "error", err)
+		// Past the cache's breaker (decided 2026-12-08): see markDeleted. So
+		// during an outage a slide (once a day per session) waits up to the
+		// call's 200 ms limit.
+		if err := c.cache.Delete(cache.BypassBreaker(context.WithoutCancel(ctx)), key); err != nil {
+			c.slideDeleteFailures.Warn(ctx, "session cache delete after a slide failed", "error", err)
 		}
 	case errors.Is(err, ErrNoSession):
 		c.markDeleted(ctx, [][]byte{tokenHash})
@@ -247,11 +259,19 @@ func (c *cachedSessionStore) deleteUser(ctx context.Context, userID int64) ([][]
 // after clicking logout must not leave a cached session behind just
 // because the request's context was cancelled between the Postgres delete
 // and this write. It gets its own limit instead (markDeletedTimeout).
+//
+// It always goes to Redis, past the cache's breaker (decided 2026-12-08,
+// after review: option A), as the delete after a slide does: skipped while
+// the breaker is open, a marker would leave a cached copy of the deleted
+// session behind, usable again once the breaker closes, for up to its 5
+// minutes. Logouts are rare enough that waiting the 200 ms limit during an
+// outage costs little. Its failures are logged at most every 10 s
+// (markerFailures), with the count left out.
 func (c *cachedSessionStore) markDeleted(ctx context.Context, hashes [][]byte) {
 	if len(hashes) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markDeletedTimeout)
+	ctx, cancel := context.WithTimeout(cache.BypassBreaker(context.WithoutCancel(ctx)), markDeletedTimeout)
 	defer cancel()
 	var err error
 	if len(hashes) == 1 {
@@ -264,7 +284,7 @@ func (c *cachedSessionStore) markDeleted(ctx context.Context, hashes [][]byte) {
 		err = c.cache.SetMany(ctx, markers, sessionCacheTTL)
 	}
 	if err != nil {
-		slog.WarnContext(ctx, "session cache update after a delete failed; cached entries expire within the cache TTL",
+		c.markerFailures.Warn(ctx, "session cache update after a delete failed; cached entries expire within the cache TTL",
 			"sessions", len(hashes), "ttl", sessionCacheTTL.String(), "error", err)
 	}
 }

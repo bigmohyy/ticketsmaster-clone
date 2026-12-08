@@ -979,3 +979,17 @@ func (q *Queries) OpenWindowsForReleases(ctx context.Context, releaseIds []int64
 	}
 	return items, nil
 }
+
+const setLocalLockTimeout = `-- name: SetLocalLockTimeout :exec
+SELECT
+  set_config('lock_timeout', $1::text, true)
+`
+
+// SetLocalLockTimeout sets lock_timeout for the rest of the transaction
+// only (SET LOCAL, through set_config with is_local true), e.g. "2s": the
+// expiry worker's, so a hold whose tickets another transaction keeps locked
+// is left for the next run instead of holding the run up.
+func (q *Queries) SetLocalLockTimeout(ctx context.Context, lockTimeout string) error {
+	_, err := q.db.Exec(ctx, setLocalLockTimeout, lockTimeout)
+	return err
+}

@@ -90,7 +90,17 @@ func (f *Fallback) check(ctx context.Context, rule Rule, key string,
 		return call(f.backup, ctx, rule, key)
 	}
 
+	// A panic in primary must not leave the probe slot taken, which would
+	// keep primary unused for good: released in a defer unless an outcome
+	// below records it.
+	recorded := false
+	defer func() {
+		if !recorded {
+			f.endProbe(probe)
+		}
+	}()
 	res, err := call(f.primary, ctx, rule, key)
+	recorded = true
 	switch {
 	case err == nil:
 		f.answered(ctx, probe)

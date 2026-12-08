@@ -1,6 +1,7 @@
 package cache_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -129,13 +131,15 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 
 	proxy.stop()
 	start := time.Now()
-	if _, _, err := c.Get(ctx, key); err == nil || errors.Is(err, cache.ErrSkipped) {
-		t.Fatalf("first Get after the outage: %v; want a real failure", err)
+	for i := range 3 {
+		if _, _, err := c.Get(ctx, key); err == nil || errors.Is(err, cache.ErrSkipped) {
+			t.Fatalf("Get %d after the outage: %v; want a real failure", i+1, err)
+		}
+		if open := cache.BreakerOpen(c); open != (i == 2) {
+			t.Fatalf("after %d failures: open %v; want open only at the third", i+1, open)
+		}
 	}
-	t.Logf("the first failure took %s", time.Since(start))
-	if !cache.BreakerOpen(c) {
-		t.Fatal("the breaker isn't open after a failure")
-	}
+	t.Logf("the three failures took %s", time.Since(start))
 
 	calls := map[string]func() error{
 		"Get":     func() error { _, _, err := c.Get(ctx, key); return err },
@@ -177,6 +181,15 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	}
 
 	proxy.start()
+	// The session cache's markers bypass the breaker (decided 2026-12-08):
+	// they reach Redis while every other call is skipped, and leave it
+	// open.
+	if err := c.Set(cache.BypassBreaker(ctx), key, []byte("v"), time.Minute); err != nil {
+		t.Errorf("a bypassing Set while open, Redis back: %v; want it written", err)
+	}
+	if !cache.BreakerOpen(c) {
+		t.Error("a bypassing call closed the breaker")
+	}
 	advance(cache.CoolDown - time.Millisecond)
 	if _, _, err := c.Get(ctx, key); !errors.Is(err, cache.ErrSkipped) {
 		t.Errorf("Redis back but the cool-down not over: %v; want skipped", err)
@@ -190,6 +203,104 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	}
 	if err := c.Delete(ctx, key); err != nil {
 		t.Errorf("Delete once closed: %v", err)
+	}
+}
+
+// replyingServer is a fake Redis answering every command with reply (a
+// RESP line, "-LOADING ..." say), but the connection's setup: HELLO is
+// refused, so go-redis falls back to RESP2, and CLIENT gets +OK.
+func replyingServer(t *testing.T, reply string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				for {
+					cmd, err := readCommand(r)
+					if err != nil {
+						return
+					}
+					answer := reply
+					switch strings.ToUpper(cmd) {
+					case "HELLO":
+						answer = "-ERR unknown command 'HELLO'"
+					case "CLIENT":
+						answer = "+OK"
+					}
+					if _, err := conn.Write([]byte(answer + "\r\n")); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// readCommand reads one RESP array of bulk strings and returns its first
+// element, the command's name.
+func readCommand(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "*")))
+	if err != nil {
+		return "", err
+	}
+	var name string
+	for i := range n {
+		if _, err := r.ReadString('\n'); err != nil { // $len
+			return "", err
+		}
+		arg, err := r.ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		if i == 0 {
+			name = strings.TrimSpace(arg)
+		}
+	}
+	return name, nil
+}
+
+// Error replies by which Redis says it can't serve open the breaker, as
+// go-redis really returns them (its own typed errors, through the real
+// client): three in a second, like any failure. Any other reply is an
+// answer.
+func TestCannotServeRepliesOpenTheBreaker(t *testing.T) {
+	for reply, wantOpen := range map[string]bool{
+		"-LOADING Redis is loading the dataset in memory":                                   true,
+		"-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.": true,
+		"-READONLY You can't write against a read only replica.":                            true,
+		"-OOM command not allowed when used memory > 'maxmemory'.":                          true,
+		"-ERR max number of clients reached":                                                true,
+		"-WRONGTYPE Operation against a key holding the wrong kind of value":                false,
+		"-ERR unknown command": false,
+	} {
+		c, err := cache.NewRedis("redis://" + replyingServer(t, reply) + "/0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if _, _, err := c.Get(context.Background(), "k"); err == nil || errors.Is(err, cache.ErrSkipped) {
+				t.Fatalf("%s: Get = %v; want the reply as an error", reply, err)
+			}
+		}
+		if open := cache.BreakerOpen(c); open != wantOpen {
+			t.Errorf("%s three times: open %v; want %v", reply, open, wantOpen)
+		}
+		_ = c.Close()
 	}
 }
 
@@ -245,13 +356,8 @@ func TestBreakerCallerCancelIsNotAFailure(t *testing.T) {
 	if cache.BreakerOpen(c) {
 		t.Fatal("the caller's own cancellation or short deadline opened the breaker")
 	}
-	// Yet a full call that times out does open it.
-	if _, _, err := c.Get(context.Background(), "k"); err == nil || errors.Is(err, cache.ErrSkipped) {
-		t.Fatalf("Get after the cancellations: %v; want it tried (a real timeout)", err)
-	}
-	if !cache.BreakerOpen(c) {
-		t.Error("a full timeout didn't open the breaker")
-	}
+	// Yet three full calls that time out do open it.
+	openBreaker(t, c)
 }
 
 // Ping is a check (/readyz): it asks Redis even while the breaker is open,
@@ -263,16 +369,42 @@ func TestPingBypassesTheBreaker(t *testing.T) {
 	}
 	defer c.Close()
 	ctx := context.Background()
-	_, _, _ = c.Get(ctx, "k") // opens it
-	if !cache.BreakerOpen(c) {
-		t.Fatal("not open")
-	}
+	openBreaker(t, c)
 	start := time.Now()
 	if err := c.Ping(ctx); err == nil || errors.Is(err, cache.ErrSkipped) {
 		t.Errorf("Ping while open: %v; want a real failure", err)
 	}
 	if took := time.Since(start); took < 150*time.Millisecond {
 		t.Errorf("Ping took %s; want it to have asked Redis", took)
+	}
+}
+
+// A call past the breaker (BypassBreaker) keeps its usual limit: with the
+// breaker open and Redis stuck, it tries Redis, not skipped, and gives up
+// after its 200 ms, like any call; it leaves the breaker open.
+func TestBypassKeepsItsTimeLimit(t *testing.T) {
+	c, err := cache.NewRedis("redis://" + silentServer(t) + "/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := cache.BypassBreaker(context.Background())
+	openBreaker(t, c)
+	for name, call := range map[string]func() error{
+		"Set":    func() error { return c.Set(ctx, "k", []byte("v"), time.Minute) },
+		"Delete": func() error { return c.Delete(ctx, "k") },
+	} {
+		start := time.Now()
+		err := call()
+		if took := time.Since(start); took < 150*time.Millisecond || took > time.Second {
+			t.Errorf("%s past the breaker took %s; want about its 200 ms", name, took)
+		}
+		if err == nil || errors.Is(err, cache.ErrSkipped) {
+			t.Errorf("%s past the breaker: %v; want a real failure", name, err)
+		}
+	}
+	if !cache.BreakerOpen(c) {
+		t.Error("the bypassing calls closed the breaker")
 	}
 }
 
@@ -285,7 +417,7 @@ func TestBreakerConcurrentCalls(t *testing.T) {
 	}
 	defer c.Close()
 	ctx := context.Background()
-	_, _, _ = c.Get(ctx, "k") // opens it
+	openBreaker(t, c)
 
 	start := time.Now()
 	var wg sync.WaitGroup
@@ -306,5 +438,18 @@ func TestBreakerConcurrentCalls(t *testing.T) {
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("500 skipped calls took %s; want no waiting", took)
+	}
+}
+
+// openBreaker opens c's breaker with three calls to its stuck Redis.
+func openBreaker(t *testing.T, c *cache.Redis) {
+	t.Helper()
+	for range 3 {
+		if _, _, err := c.Get(context.Background(), "k"); err == nil || errors.Is(err, cache.ErrSkipped) {
+			t.Fatalf("Get on a stuck Redis: %v; want a real failure", err)
+		}
+	}
+	if !cache.BreakerOpen(c) {
+		t.Fatal("three timeouts didn't open the breaker")
 	}
 }

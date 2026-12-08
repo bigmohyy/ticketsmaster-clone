@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 )
@@ -29,6 +31,22 @@ const (
 // listed until a short one.
 const expiryBatchSize = 1000
 
+// expiryLockTimeout is how long one expiry transaction waits for a lock
+// (SET LOCAL lock_timeout; decided 2026-12-08, after review, 500 ms after
+// the second review). The hold row is never waited for (SKIP LOCKED); its
+// tickets can be, behind another transaction touching them. Every hold
+// transaction is short, so a wait this long means one is stuck: the hold
+// is skipped until the next run, not counted as a failure, and the run
+// goes on. It must be at least 1 ms (lockTimeoutSetting).
+const expiryLockTimeout = 500 * time.Millisecond
+
+// ExpirySkipWarnAfter is how many runs in a row may skip the same hold
+// (its tickets locked past the lock timeout) before it is reported, once,
+// in ExpiryResult.Stuck (decided 2026-12-08, after review): one skip is a
+// busy moment, the same hold skipped run after run is a stuck transaction
+// someone must look at.
+const ExpirySkipWarnAfter = 5
+
 // Expirer expires holds past their expiry: the worker's hold-expiry job
 // (Step 4 design 4.8; Postgres only, the cache Redis only to clear seat
 // statuses). Each hold is expired in its own transaction, as the API does
@@ -38,17 +56,22 @@ const expiryBatchSize = 1000
 // ended or extended it since the listing), end it as expired, free its
 // tickets in ID order, commit; then its sections' cached seat statuses are
 // cleared (4.7). The lock order is every hold transaction's: the hold row,
-// then its tickets by ID.
+// then its tickets by ID. A lock not granted within expiryLockTimeout
+// skips the hold until the next run.
 type Expirer struct {
-	repo      *Repository
-	seats     seatForgetter
-	batchSize int32 // expiryBatchSize; smaller in tests
+	repo        *Repository
+	seats       seatForgetter
+	batchSize   int32         // expiryBatchSize; smaller in tests
+	lockTimeout time.Duration // expiryLockTimeout; shorter in tests
+
+	mu    sync.Mutex    // one run at a time (RunScheduled never overlaps them anyway)
+	skips map[int64]int // holds skipped by the latest runs: how many runs in a row
 }
 
 // NewExpirer returns an expirer working on repo (the pool). seats clears
 // the cached seat statuses, or is nil without Redis.
 func NewExpirer(repo *Repository, seats SeatCache) *Expirer {
-	return &Expirer{repo: repo, seats: newSeatForgetter(seats), batchSize: expiryBatchSize}
+	return &Expirer{repo: repo, seats: newSeatForgetter(seats), batchSize: expiryBatchSize, lockTimeout: expiryLockTimeout}
 }
 
 // ExpiryResult is what one expiry run did.
@@ -56,26 +79,48 @@ type ExpiryResult struct {
 	Expired int // holds expired, those of an unfinished run too
 	Tickets int // tickets they freed
 	Failed  int // holds whose transaction failed (left active for the next run)
+	Skipped int // holds left for the next run: a lock not granted within the lock timeout
+	// Stuck lists the holds this run skipped for the ExpirySkipWarnAfter-th
+	// run in a row: each is listed once, when it reaches that count.
+	Stuck []int64
 }
 
 // ExpireDue expires every active hold past its expiry, in batches, once
 // each: the listing goes on after the last hold listed until it comes back
 // short, so a hold skipped or failed in this run isn't listed again in it.
 // A hold another transaction has locked is skipped (SKIP LOCKED, decided
-// 2026-12-08), never waited for, and tried again by the next run. A hold
-// that fails is counted and skipped, so one bad hold doesn't keep the
+// 2026-12-08), never waited for, and tried again by the next run; so is
+// one whose tickets stay locked past the lock timeout (counted in Skipped,
+// not a failure). A hold that fails is counted and skipped, so one bad hold doesn't keep the
 // others waiting; the run then ends, after that batch, with an error
 // naming the first failure (the job logs it at ERROR, decided 2026-11-30
 // for every job), and the next run tries it again. It stops between holds
 // when ctx is done (the shutdown, or the run's deadline): each hold is one
 // transaction, so a stopped one rolls back whole; that error says how many
 // expired and failed, and the first failure.
-func (e *Expirer) ExpireDue(ctx context.Context) (ExpiryResult, error) {
+//
+// Skips are counted per hold across runs (ExpirySkipWarnAfter, Stuck). A
+// run that listed every due hold forgets the holds it didn't skip; one
+// that stopped early keeps the counts of the holds it didn't reach.
+func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error) {
 	var (
-		result   ExpiryResult
 		after    expiryCursor
 		firstErr error
+		complete bool
 	)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	skipped := map[int64]int{}
+	defer func() {
+		if !complete {
+			for id, n := range e.skips {
+				if _, seen := skipped[id]; !seen {
+					skipped[id] = n
+				}
+			}
+		}
+		e.skips = skipped
+	}()
 	stopped := func(err error) error {
 		if firstErr != nil {
 			return fmt.Errorf("hold expiry (stopped after expiring %d, %d failed; first failure: %w): %w", result.Expired, result.Failed, firstErr, err)
@@ -96,6 +141,14 @@ func (e *Expirer) ExpireDue(ctx context.Context) (ExpiryResult, error) {
 				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 					return result, stopped(err)
 				}
+				if isLockTimeout(err) {
+					result.Skipped++
+					skipped[h.ID] = e.skips[h.ID] + 1
+					if skipped[h.ID] == ExpirySkipWarnAfter {
+						result.Stuck = append(result.Stuck, h.ID)
+					}
+					continue
+				}
 				result.Failed++
 				if firstErr == nil {
 					firstErr = fmt.Errorf("expire hold %d: %w", h.ID, err)
@@ -111,6 +164,7 @@ func (e *Expirer) ExpireDue(ctx context.Context) (ExpiryResult, error) {
 			return result, fmt.Errorf("hold expiry (%d failed, %d expired): %w", result.Failed, result.Expired, firstErr)
 		}
 		if len(due) < int(e.batchSize) {
+			complete = true
 			return result, nil
 		}
 		after = due[len(due)-1]
@@ -120,14 +174,22 @@ func (e *Expirer) ExpireDue(ctx context.Context) (ExpiryResult, error) {
 // expire expires one hold if it is still active and past its expiry once
 // locked, and says how many tickets it freed. A hold that ended or was
 // extended since the listing, or that another transaction has locked now,
-// is left alone (expired false).
+// is left alone (expired false). A lock its tickets wait for longer than
+// the lock timeout returns lock_not_available (isLockTimeout).
 func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired bool, err error) {
 	var (
 		eventID int64
 		tickets []ticketInSection
 	)
+	lockTimeout, err := lockTimeoutSetting(e.lockTimeout)
+	if err != nil {
+		return 0, false, err
+	}
 	err = inTxRetrying(ctx, e.repo, func(tx *Repository) error {
 		tickets, expired = nil, false // a retry starts over
+		if err := tx.q.SetLocalLockTimeout(ctx, lockTimeout); err != nil {
+			return fmt.Errorf("set lock timeout: %w", err)
+		}
 		h, ok, err := tx.lockHoldForExpiry(ctx, holdID)
 		if err != nil || !ok {
 			return err
@@ -148,6 +210,23 @@ func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired 
 		e.seats.forget(ctx, eventID, tickets)
 	}
 	return len(tickets), expired, nil
+}
+
+// lockTimeoutSetting returns d as a lock_timeout value, in whole
+// milliseconds. It refuses anything under 1 ms: Postgres reads "0ms" as no
+// timeout at all, so a typo would make every hold wait forever again.
+func lockTimeoutSetting(d time.Duration) (string, error) {
+	if d < time.Millisecond {
+		return "", fmt.Errorf("expiry lock timeout %s: must be at least 1ms (0 disables it)", d)
+	}
+	return fmt.Sprintf("%dms", d.Milliseconds()), nil
+}
+
+// isLockTimeout reports whether err is Postgres's lock_not_available: a
+// lock not granted within lock_timeout.
+func isLockTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 // NextExpiry returns how long until the next active hold expires

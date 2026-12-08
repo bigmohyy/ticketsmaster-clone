@@ -43,12 +43,14 @@ func stuckRedis(t *testing.T) *cache.Redis {
 	return c
 }
 
-// breakerOpenRedis is stuckRedis with its breaker opened by a first
-// failure: every call returns cache.ErrSkipped at once, for 5 s.
+// breakerOpenRedis is stuckRedis with its breaker opened by its first
+// failures: every call returns cache.ErrSkipped at once, for 5 s.
 func breakerOpenRedis(t *testing.T) *cache.Redis {
 	t.Helper()
 	c := stuckRedis(t)
-	_, _, _ = c.Get(context.Background(), "x")
+	for range 3 { // three failures within a second open it
+		_, _, _ = c.Get(context.Background(), "x")
+	}
 	if _, _, err := c.Get(context.Background(), "x"); !errors.Is(err, cache.ErrSkipped) {
 		t.Fatalf("the breaker isn't open: %v", err)
 	}
@@ -123,9 +125,11 @@ func TestHoldsWithTheCacheBreakerOpen(t *testing.T) {
 
 // The problem the breaker solves (decided 2026-12-08): with the cache
 // Redis stuck, each expired hold's seat clear used to wait its 200 ms, so
-// 1,000 due holds took over 3 minutes. With the breaker, they are all
-// expired in seconds: one call waits, the rest are skipped, one probe per
-// 5 s waits again. The holds are made in bulk in the test's transaction
+// 1,000 due holds took over 3 minutes. With the breaker, only the calls
+// that open it (3) and one probe per 5 s cool-down wait; the rest are
+// skipped. Counted, not just timed: how long Postgres takes per hold
+// varies with the machine (6 to 20 ms here), what the breaker controls is
+// how many clears wait. The holds are made in bulk in the test's transaction
 // (rolled back with it).
 func TestExpiryWithTheCacheRedisStuck(t *testing.T) {
 	tx := testTx(t)
@@ -143,22 +147,43 @@ UPDATE tickets t SET hold_id = h.hold_id, ticket_status = 'held', held_price = 5
   WHERE h.rn = k.rn AND t.ticket_id = k.ticket_id;`, f.tag, n, f.eventID))
 
 	logs := captureLogs(t)
-	e := NewExpirer(NewRepository(tx), catalog.NewSectionTicketsForgetter(stuckRedis(t)))
+	seats := &timedSeatCache{next: catalog.NewSectionTicketsForgetter(stuckRedis(t))}
+	e := NewExpirer(NewRepository(tx), seats)
 	start := time.Now()
 	result, err := e.ExpireDue(ctx)
 	took := time.Since(start)
-	t.Logf("%d holds expired in %s", result.Expired, took)
+	t.Logf("%d holds expired in %s; %d of %d seat clears waited for Redis", result.Expired, took, seats.slow, seats.calls)
 	if err != nil || result.Expired < n || result.Tickets < n || result.Failed != 0 {
 		t.Fatalf("ExpireDue: %+v, %v; want at least %d expired", result, err, n)
 	}
-	if took > 20*time.Second {
-		t.Errorf("%d holds took %s with the cache Redis stuck; want seconds (without the breaker: over %s)", n, took, n*200*time.Millisecond)
+	if most := 3 + int(took/(5*time.Second)) + 1; seats.slow > most {
+		t.Errorf("%d seat clears waited for the stuck Redis in %s; want at most %d (3 to open it, one probe per 5 s)", seats.slow, took, most)
+	}
+	if took > time.Minute {
+		t.Errorf("%d holds took %s with the cache Redis stuck; want well under a minute (without the breaker: over %s)", n, took, n*200*time.Millisecond)
 	}
 	var left int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tickets WHERE event_id = $1 AND ticket_status <> 'available'`, f.eventID).Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d tickets not freed, %v; want all free", left, err)
 	}
-	if c := strings.Count(logs.String(), "seat cache clear failed"); c < 1 || c > 3 {
-		t.Errorf("%d seat clear warnings; want the throttled few", c)
+	if c, most := strings.Count(logs.String(), "seat cache clear failed"), 1+int(took/(10*time.Second)); c < 1 || c > most {
+		t.Errorf("%d seat clear warnings in %s; want 1 to %d (one per 10 s)", c, took, most)
 	}
+}
+
+// timedSeatCache passes clears to next and counts those that waited (100 ms
+// or more: a call that reached the stuck Redis).
+type timedSeatCache struct {
+	next        SeatCache
+	calls, slow int
+}
+
+func (c *timedSeatCache) ForgetSectionTickets(ctx context.Context, eventID int64, sectionIDs []int64) error {
+	start := time.Now()
+	err := c.next.ForgetSectionTickets(ctx, eventID, sectionIDs)
+	c.calls++
+	if time.Since(start) >= 100*time.Millisecond {
+		c.slow++
+	}
+	return err
 }

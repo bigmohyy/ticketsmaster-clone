@@ -41,10 +41,11 @@ const bulkTimeout = 2 * time.Second
 // as its own field, when the key is harmless (the catalog's are).
 //
 // Its data calls (Get, Set, SetNX, SetMany, CountDistinct, Delete, TTL) go
-// through a breaker: after a timeout or connection error, they are skipped
-// for 5 s, returning ErrSkipped at once, then one call probes Redis. Ping
-// and RunID don't: they are checks (/readyz, startup) and must report what
-// Redis does now, and they neither open nor close it.
+// through a breaker (breaker.go): after 3 failures within a second, they
+// are skipped for 5 s, returning ErrSkipped at once, then one call probes
+// Redis. Ping and RunID don't: they are checks (/readyz, startup) and must
+// report what Redis does now, and they neither open nor close it; nor do
+// calls on a context from BypassBreaker.
 type Redis struct {
 	client  *redis.Client
 	breaker *breaker
@@ -60,7 +61,9 @@ func NewRedis(url string) (*Redis, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Redis{client: client, breaker: newBreaker(time.Now)}, nil
+	b := newBreaker(time.Now)
+	client.AddHook(dialHook{b})
+	return &Redis{client: client, breaker: b}, nil
 }
 
 // withTimeout gives one call at most d in total: dial, write and read
@@ -73,11 +76,21 @@ func withTimeout(ctx context.Context, d time.Duration) (context.Context, context
 // the breaker. fn gets the call's context and returns go-redis's error, a
 // miss already turned into nil. A context that has already ended returns
 // its error without touching Redis or the breaker, as go-redis would; a
-// skipped call returns ErrSkipped.
+// skipped call returns ErrSkipped; a call on a BypassBreaker context goes
+// to Redis and leaves the breaker as it is.
 func (r *Redis) call(ctx context.Context, timeout time.Duration, op string, fn func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
+	callCtx, cancel := withTimeout(ctx, timeout)
+	defer cancel()
+	if bypassesBreaker(ctx) {
+		if err := fn(callCtx); err != nil {
+			return fmt.Errorf("%s: %w", op, err)
+		}
+		return nil
+	}
+
 	ok, probe := r.breaker.allow()
 	if !ok {
 		return fmt.Errorf("%s: %w", op, ErrSkipped)
@@ -86,11 +99,13 @@ func (r *Redis) call(ctx context.Context, timeout time.Duration, op string, fn f
 	if deadline, has := ctx.Deadline(); has {
 		budget = min(budget, time.Until(deadline))
 	}
-	callCtx, cancel := withTimeout(ctx, timeout)
-	defer cancel()
-
-	err := fn(callCtx)
-	r.breaker.record(ctx, probe, classify(ctx, budget, err), err)
+	// The outcome is recorded in a defer, so a panic in fn can't leave the
+	// probe slot taken and the breaker open for good: it counts as neither.
+	var err error
+	o := neither
+	defer func() { r.breaker.record(ctx, probe, o, err) }()
+	err = fn(callCtx)
+	o = classify(ctx, budget, err)
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}

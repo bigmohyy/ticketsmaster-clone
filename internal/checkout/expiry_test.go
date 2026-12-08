@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 )
 
@@ -126,6 +129,54 @@ func TestExpirerRechecksUnderTheLock(t *testing.T) {
 // the oldest, isn't listed again in the run (it would come back first
 // forever).
 func TestExpirerSkipsALockedHold(t *testing.T) {
+	for _, batch := range []int32{1, 2} {
+		t.Run(fmt.Sprintf("batches of %d", batch), func(t *testing.T) {
+			pool := testPool(t)
+			ctx := context.Background()
+			f := committedFixture(t, pool, 3)
+			holds := dueHolds(t, pool, f, 3)
+			blocker, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = blocker.Rollback(ctx) }()
+			exec(t, blocker, `SELECT 1 FROM holds WHERE hold_id = $1 FOR UPDATE`, holds[0])
+
+			tx := testTx(t) // the expiry rolls back with it; the fixture's cleanup runs after
+			e := NewExpirer(NewRepository(tx), nil)
+			e.batchSize = batch
+			runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			start := time.Now()
+			result, err := e.ExpireDue(runCtx)
+			if took := time.Since(start); err != nil || result.Failed != 0 || took > 3*time.Second {
+				t.Fatalf("ExpireDue with a locked hold: %+v, %v, after %s; want no error, no waiting", result, err, took)
+			}
+			if st, _ := holdStatus(t, tx, holds[0]); st != statusActive {
+				t.Errorf("the locked hold is %s; want still active", st)
+			}
+			for i, id := range holds[1:] {
+				if st, _ := holdStatus(t, tx, id); st != statusExpired {
+					t.Errorf("due hold %d is %s; want expired", i+2, st)
+				}
+			}
+
+			_ = blocker.Rollback(ctx)
+			if _, err := e.ExpireDue(runCtx); err != nil {
+				t.Fatal(err)
+			}
+			if st, _ := holdStatus(t, tx, holds[0]); st != statusExpired {
+				t.Errorf("the hold once unlocked is %s; want expired by the next run", st)
+			}
+		})
+	}
+}
+
+// A hold whose tickets another transaction keeps locked past the lock
+// timeout (500 ms in production, 200 ms here) is skipped until the next run,
+// not a failure (decided 2026-12-08): no error, counted in Skipped, and
+// the other due holds are expired.
+func TestExpirerSkipsAHoldPastTheLockTimeout(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	f := committedFixture(t, pool, 2)
@@ -135,32 +186,156 @@ func TestExpirerSkipsALockedHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = blocker.Rollback(ctx) }()
-	exec(t, blocker, `SELECT 1 FROM holds WHERE hold_id = $1 FOR UPDATE`, holds[0])
+	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
 
-	tx := testTx(t) // the expiry rolls back with it; the fixture's cleanup runs after
+	tx := testTx(t)
 	e := NewExpirer(NewRepository(tx), nil)
-	e.batchSize = 1
+	e.lockTimeout = 200 * time.Millisecond
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	start := time.Now()
 	result, err := e.ExpireDue(runCtx)
-	if took := time.Since(start); err != nil || result.Failed != 0 || took > 3*time.Second {
-		t.Fatalf("ExpireDue with a locked hold: %+v, %v, after %s; want no error, no waiting", result, err, took)
+	if took := time.Since(start); err != nil || result.Skipped != 1 || result.Failed != 0 || took > 2*time.Second {
+		t.Fatalf("ExpireDue: %+v, %v, after %s; want one skipped after the lock timeout, no error", result, err, took)
 	}
 	if st, _ := holdStatus(t, tx, holds[0]); st != statusActive {
-		t.Errorf("the locked hold is %s; want still active", st)
+		t.Errorf("the skipped hold is %s; want still active", st)
 	}
 	if st, _ := holdStatus(t, tx, holds[1]); st != statusExpired {
 		t.Errorf("the other due hold is %s; want expired", st)
 	}
+	if expiryLockTimeout != 500*time.Millisecond || NewExpirer(NewRepository(tx), nil).lockTimeout != expiryLockTimeout {
+		t.Errorf("lock timeout %s; want the decided 500 ms", expiryLockTimeout)
+	}
+}
 
-	_ = blocker.Rollback(ctx)
-	if _, err := e.ExpireDue(runCtx); err != nil {
+// A hold skipped run after run (its tickets locked by a stuck transaction)
+// is reported once, by the ExpirySkipWarnAfter-th run in a row that
+// skipped it, in Stuck (decided 2026-12-08); and forgotten once a run
+// expires it.
+func TestExpirerReportsAHoldSkippedRunAfterRun(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedFixture(t, pool, 1)
+	holds := dueHolds(t, pool, f, 1)
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := holdStatus(t, tx, holds[0]); st != statusExpired {
-		t.Errorf("the hold once unlocked is %s; want expired by the next run", st)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
+
+	tx := testTx(t)
+	e := NewExpirer(NewRepository(tx), nil)
+	e.lockTimeout = 20 * time.Millisecond
+	for run := 1; run <= ExpirySkipWarnAfter+1; run++ {
+		result, err := e.ExpireDue(ctx)
+		if err != nil || result.Skipped < 1 {
+			t.Fatalf("run %d: %+v, %v; want the hold skipped", run, result, err)
+		}
+		reported := slices.Contains(result.Stuck, holds[0])
+		if want := run == ExpirySkipWarnAfter; reported != want {
+			t.Errorf("run %d: Stuck %v; want the hold reported %v (once, by run %d)", run, result.Stuck, want, ExpirySkipWarnAfter)
+		}
 	}
+	_ = blocker.Rollback(ctx)
+	if result, err := e.ExpireDue(ctx); err != nil || len(result.Stuck) != 0 {
+		t.Fatalf("the run once unlocked: %+v, %v", result, err)
+	}
+	if st, _ := holdStatus(t, tx, holds[0]); st != statusExpired {
+		t.Errorf("the hold once unlocked is %s; want expired", st)
+	}
+	if _, kept := e.skips[holds[0]]; kept {
+		t.Error("the expired hold's skip count is still kept")
+	}
+}
+
+// A run that stops early keeps the skip counts of the holds it didn't
+// reach; one that listed every due hold forgets those it didn't skip.
+func TestExpirerSkipCountsAcrossRuns(t *testing.T) {
+	tx := testTx(t)
+	e := NewExpirer(NewRepository(tx), nil)
+	e.skips = map[int64]int{-1: 3}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := e.ExpireDue(gone); err == nil {
+		t.Fatal("a cancelled run: no error")
+	}
+	if e.skips[-1] != 3 {
+		t.Errorf("after a stopped run: %v; want the count kept", e.skips)
+	}
+	if _, err := e.ExpireDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.skips) != 0 {
+		t.Errorf("after a complete run: %v; want the counts of holds it didn't skip forgotten", e.skips)
+	}
+}
+
+// The lock timeout must be at least 1 ms: Postgres reads "0ms" as none,
+// so a zero would make every hold wait forever. A run with one fails each
+// hold, loudly, instead.
+func TestLockTimeoutSetting(t *testing.T) {
+	for _, tc := range []struct {
+		d    time.Duration
+		want string
+	}{{500 * time.Millisecond, "500ms"}, {time.Millisecond, "1ms"}, {1500 * time.Microsecond, "1ms"}, {999 * time.Microsecond, ""}, {0, ""}, {-time.Second, ""}} {
+		got, err := lockTimeoutSetting(tc.d)
+		if got != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("lockTimeoutSetting(%s) = %q, %v; want %q", tc.d, got, err, tc.want)
+		}
+	}
+	e := &Expirer{lockTimeout: 0}
+	if _, _, err := e.expire(context.Background(), 1); err == nil || !strings.Contains(err.Error(), "at least 1ms") {
+		t.Errorf("expire with a zero lock timeout: %v; want refused", err)
+	}
+}
+
+// SET LOCAL lasts only for its transaction: after an expiry commits, and
+// after one rolls back (a lock timeout), the connection's lock_timeout is
+// back to the server's (0, none), so the pool's next user doesn't inherit
+// it. One connection in the pool, so the check runs on the same one.
+func TestExpiryLockTimeoutDoesNotLeak(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedFixture(t, pool, 2)
+	holds := dueHolds(t, pool, f, 2)
+	opts := database.DefaultOptions()
+	opts.MaxConns, opts.MinConns = 1, 0
+	one, err := database.NewPool(ctx, os.Getenv("DATABASE_URL"), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	var before string
+	if err := one.QueryRow(ctx, `SHOW lock_timeout`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	e := NewExpirer(NewRepository(one), nil)
+	e.lockTimeout = 200 * time.Millisecond
+	check := func(after string) {
+		t.Helper()
+		var got string
+		if err := one.QueryRow(ctx, `SHOW lock_timeout`).Scan(&got); err != nil || got != before {
+			t.Errorf("lock_timeout after %s: %q, %v; want %q, as before", after, got, err, before)
+		}
+	}
+
+	if _, expired, err := e.expire(ctx, holds[0]); err != nil || !expired {
+		t.Fatalf("expire: %v, %v", expired, err)
+	}
+	check("a commit")
+
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[1])
+	if _, _, err := e.expire(ctx, holds[1]); !isLockTimeout(err) {
+		t.Fatalf("expire with its ticket locked: %v; want the lock timeout", err)
+	}
+	check("a rollback")
 }
 
 // dueHolds makes n committed holds of the fixture, one ticket each (in
@@ -180,9 +355,8 @@ func dueHolds(t *testing.T, pool *pgxpool.Pool, f fixture, n int) []int64 {
 	return holds
 }
 
-// A hold whose transaction fails (here: one of its tickets locked by
-// another session past the lock timeout; only the hold row is skipped when
-// locked) is counted and skipped: the other due holds are still expired,
+// A hold whose transaction fails (here: a statement timing out while one
+// of its tickets is locked by another session) is counted and skipped: the other due holds are still expired,
 // and the run ends with an error naming the failure, for the next run to
 // try again.
 func TestExpirerSkipsAFailingHold(t *testing.T) {
@@ -198,7 +372,9 @@ func TestExpirerSkipsAFailingHold(t *testing.T) {
 	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
 
 	tx := testTx(t)
-	exec(t, tx, `SET LOCAL lock_timeout = '200ms'`)
+	// The statement's own timeout (57014), shorter than the worker's lock
+	// timeout, which would only skip the hold.
+	exec(t, tx, `SET LOCAL statement_timeout = '200ms'`)
 	result, err := NewExpirer(NewRepository(tx), nil).ExpireDue(ctx)
 	if err == nil || result.Failed < 1 || !strings.Contains(fmt.Sprint(err), fmt.Sprintf("expire hold %d", holds[0])) {
 		t.Errorf("ExpireDue: %+v, %v; want an error naming hold %d", result, err, holds[0])
@@ -213,8 +389,8 @@ func TestExpirerSkipsAFailingHold(t *testing.T) {
 
 // A run stopped (its deadline here) after a hold failed says so: how many
 // expired and failed, and the first failure, with the stop as the error.
-// Both holds' tickets are locked: the first fails at the lock timeout, the
-// second is still waiting when the run's deadline passes.
+// Both holds' tickets are locked: the first fails at the statement
+// timeout, the second is still waiting when the run's deadline passes.
 func TestExpirerStoppedErrorSaysWhatHappened(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -228,7 +404,7 @@ func TestExpirerStoppedErrorSaysWhatHappened(t *testing.T) {
 	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = ANY($1) FOR UPDATE`, f.tickets)
 
 	tx := testTx(t)
-	exec(t, tx, `SET LOCAL lock_timeout = '300ms'`)
+	exec(t, tx, `SET LOCAL statement_timeout = '300ms'`)
 	runCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	result, err := NewExpirer(NewRepository(tx), nil).ExpireDue(runCtx)

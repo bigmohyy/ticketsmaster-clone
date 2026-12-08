@@ -1,9 +1,12 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,13 +75,22 @@ func TestCachedStoreSurvivesTheCacheBeingDown(t *testing.T) {
 	}
 }
 
-// A write can still fail on its own (the read worked): that is only logged.
+// A write can still fail on its own (the read worked): that is only logged,
+// and still logged now that skipped calls aren't (the breaker reports
+// those).
 func TestCachedStoreSurvivesAFailedWrite(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
 	c := &fakeCache{data: map[string][]byte{}, setErr: errors.New("redis: OOM")}
 	cached := NewCachedStore(&fakeStore{layout: testLayout()}, c)
 
 	if _, err := cached.Layout(context.Background(), 1); err != nil {
 		t.Fatalf("a failed cache write made the request fail: %v", err)
+	}
+	if !strings.Contains(logs.String(), "cache write failed") || !strings.Contains(logs.String(), "redis: OOM") {
+		t.Errorf("log %q; want the write failure", logs.String())
 	}
 	if c.setCalls != 1 {
 		t.Errorf("Set called %d times, want 1 (the read worked, so it tries)", c.setCalls)

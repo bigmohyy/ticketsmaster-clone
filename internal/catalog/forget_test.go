@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
@@ -66,6 +67,15 @@ func TestForgetSectionTicketsOnRedis(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = redisCache.Close() })
 	ctx := context.Background()
+	// Open the connection first (Ping, retried for up to 2 s): under the
+	// whole suite with -race, opening it can take longer than a call's
+	// 200 ms, and a failed read or write here would only count an extra
+	// database read.
+	for deadline := time.Now().Add(2 * time.Second); redisCache.Ping(ctx) != nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("Redis didn't answer within 2 s")
+		}
+	}
 	const eventID = -42 // no real event has it: the keys can't clash with real ones
 	t.Cleanup(func() {
 		_ = redisCache.Delete(context.Background(), sectionTicketsCacheKey(eventID, 1), sectionTicketsCacheKey(eventID, 2))

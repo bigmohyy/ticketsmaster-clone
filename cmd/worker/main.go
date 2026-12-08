@@ -52,6 +52,13 @@ const (
 	// down): soon enough that holds are freed within seconds of its
 	// return, rare enough that an outage logs 12 lines a minute, not 60.
 	holdExpiryRetry = 5 * time.Second
+	// holdExpirySkippedWait is the wait after a run whose only due holds
+	// were skipped (their tickets locked past the lock timeout; decided
+	// 2026-12-08, after review): those holds are still due, so the next
+	// expiry would be "now", and runs every second would each wait the lock
+	// timeout per locked hold again. A hold falling due meanwhile waits up
+	// to these 5 s longer (Claude's call: the value).
+	holdExpirySkippedWait = 5 * time.Second
 )
 
 func main() {
@@ -180,24 +187,49 @@ type holdExpirer interface {
 // holdExpiryRetry.
 //
 // A backlog is not a failure (decided 2026-12-08): a run that reached its
-// time limit (holdExpiryTimeout) after expiring holds was busy, not stuck,
-// so it logs a Warn and the next run starts after ExpiryMinWait (1 s), not
-// an ERROR and holdExpiryRetry. A run that reached it without expiring
-// anything has a hung query: an error, as before.
+// time limit (holdExpiryTimeout) after expiring holds, with none failed,
+// was busy, not stuck, so it logs a Warn and the next run starts after
+// ExpiryMinWait (1 s), not an ERROR and holdExpiryRetry. A run that
+// reached it without expiring anything has a hung query, and one where a
+// hold failed has a problem someone must see (decided 2026-12-08, after
+// review): both are errors, as before, the latter's naming the first
+// failure.
+//
+// Holds skipped for the lock timeout are counted in the Info line, not an
+// error (decided 2026-12-08, after review): a run that reached its time
+// limit having only skipped holds is not hung either (a Warn, and
+// holdExpirySkippedWait); a finished run whose only due holds were skipped
+// waits holdExpirySkippedWait, not 1 s; a hold skipped ExpirySkipWarnAfter
+// runs in a row is reported once, in a Warn naming it.
 func expireHolds(ctx context.Context, expirer holdExpirer) (time.Duration, error) {
 	start := time.Now()
 	result, err := expirer.ExpireDue(ctx)
-	if result.Expired > 0 {
+	if result.Expired > 0 || result.Skipped > 0 {
 		slog.InfoContext(ctx, "expired holds", "job", "hold-expiry", "expired", result.Expired,
-			"tickets", result.Tickets, "failed", result.Failed, "duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
+			"tickets", result.Tickets, "failed", result.Failed, "skipped", result.Skipped,
+			"duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
 	}
-	if err != nil && result.Expired > 0 && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if len(result.Stuck) > 0 {
+		slog.WarnContext(ctx, "hold expiry keeps skipping holds whose tickets another transaction keeps locked",
+			"job", "hold-expiry", "hold_ids", result.Stuck, "runs_in_a_row", checkout.ExpirySkipWarnAfter)
+	}
+	onlySkipped := result.Expired == 0 && result.Failed == 0 && result.Skipped > 0
+	if err != nil && result.Failed == 0 && (result.Expired > 0 || onlySkipped) &&
+		errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if onlySkipped {
+			slog.WarnContext(ctx, "hold expiry: the run reached its time limit skipping holds whose tickets stay locked; the next run starts in 5 s",
+				"job", "hold-expiry", "skipped", result.Skipped, "time_limit", holdExpiryTimeout.String())
+			return holdExpirySkippedWait, nil
+		}
 		slog.WarnContext(ctx, "hold expiry backlog: the run reached its time limit with holds still due; the next run starts in 1 s",
 			"job", "hold-expiry", "expired", result.Expired, "failed", result.Failed, "time_limit", holdExpiryTimeout.String())
 		return checkout.ExpiryMinWait, nil
 	}
 	if err != nil {
 		return holdExpiryRetry, err
+	}
+	if onlySkipped {
+		return holdExpirySkippedWait, nil
 	}
 	wait, ok, err := expirer.NextExpiry(ctx)
 	if err != nil {

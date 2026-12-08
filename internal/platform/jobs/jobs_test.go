@@ -175,29 +175,42 @@ func TestRunScheduledKeepsTheWaitWithinItsBounds(t *testing.T) {
 // A schedule that would let a job spin or never run is a bug: it panics
 // before the first run.
 func TestRunScheduledRejectsAnInvalidSchedule(t *testing.T) {
-	for name, s := range map[string]Schedule{
-		"no min wait":            {MinWait: 0, MaxWait: time.Second, Timeout: time.Second},
-		"negative min wait":      {MinWait: -time.Second, MaxWait: time.Second, Timeout: time.Second},
-		"max wait below the min": {MinWait: 2 * time.Second, MaxWait: time.Second, Timeout: time.Second},
-		"no timeout":             {MinWait: time.Second, MaxWait: time.Second, Timeout: 0},
-	} {
-		func() {
-			ran := false
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s: no panic", name)
-				}
-				if ran {
-					t.Errorf("%s: a run started", name)
-				}
+	// A deadline of its own: a schedule check that let RunScheduled start
+	// would loop until the test binary's timeout.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for name, s := range map[string]Schedule{
+			"no min wait":            {MinWait: 0, MaxWait: time.Second, Timeout: time.Second},
+			"negative min wait":      {MinWait: -time.Second, MaxWait: time.Second, Timeout: time.Second},
+			"max wait below the min": {MinWait: 2 * time.Second, MaxWait: time.Second, Timeout: time.Second},
+			"no timeout":             {MinWait: time.Second, MaxWait: time.Second, Timeout: 0},
+		} {
+			func() {
+				var ran atomic.Bool
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				defer func() {
+					if recover() == nil {
+						t.Errorf("%s: no panic", name)
+					}
+					if ran.Load() {
+						t.Errorf("%s: a run started", name)
+					}
+				}()
+				RunScheduled(ctx, "bad", s, func(context.Context) (time.Duration, error) { ran.Store(true); cancel(); return 0, nil })
 			}()
-			RunScheduled(t.Context(), "bad", s, func(context.Context) (time.Duration, error) { ran = true; return 0, nil })
-		}()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		RunScheduled(ctx, "edge", Schedule{MinWait: time.Second, MaxWait: time.Second, Timeout: time.Second},
+			func(context.Context) (time.Duration, error) { return 0, nil }) // MaxWait == MinWait is valid
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunScheduled didn't return within 5 s")
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	RunScheduled(ctx, "edge", Schedule{MinWait: time.Second, MaxWait: time.Second, Timeout: time.Second},
-		func(context.Context) (time.Duration, error) { return 0, nil }) // MaxWait == MinWait is valid
 }
 
 // A failed run's wait still applies (the job chose it), and a panic is

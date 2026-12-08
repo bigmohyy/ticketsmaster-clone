@@ -2,9 +2,12 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
 
 // UpcomingSale is an event with a sale window opening soon, and the layout
@@ -94,7 +97,9 @@ func (w *Warmer) WarmUpcoming(ctx context.Context) (WarmResult, error) {
 				return result, fmt.Errorf("warm cache: %w", ctx.Err())
 			}
 			result.Failed++
-			slog.WarnContext(ctx, "warm event sales failed", "event_id", s.EventID, "error", err)
+			if !errors.Is(err, cache.ErrSkipped) { // the breaker logs the outage
+				slog.WarnContext(ctx, "warm event sales failed", "event_id", s.EventID, "error", err)
+			}
 		} else {
 			result.EventSales++
 		}
@@ -110,7 +115,9 @@ func (w *Warmer) WarmUpcoming(ctx context.Context) (WarmResult, error) {
 			return result, fmt.Errorf("warm cache: %w", ctx.Err())
 		case err != nil:
 			result.Failed++
-			slog.WarnContext(ctx, "warm layout failed", "layout_id", s.LayoutID, "event_id", s.EventID, "error", err)
+			if !errors.Is(err, cache.ErrSkipped) { // the breaker logs the outage
+				slog.WarnContext(ctx, "warm layout failed", "layout_id", s.LayoutID, "event_id", s.EventID, "error", err)
+			}
 		case reloaded:
 			result.Layouts++
 		default:

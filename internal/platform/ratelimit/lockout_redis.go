@@ -244,7 +244,15 @@ func fallbackCall[T any](f *LockoutFallback, ctx context.Context, rule LockoutRu
 	if !use {
 		return op(f.backup, ctx, rule, key)
 	}
+	// As in Fallback.check: a panic in primary releases the probe slot.
+	recorded := false
+	defer func() {
+		if !recorded {
+			f.endProbe(probe)
+		}
+	}()
 	got, err := op(f.primary, ctx, rule, key)
+	recorded = true
 	switch {
 	case err == nil:
 		f.answered(ctx, probe)

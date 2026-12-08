@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -95,6 +96,63 @@ func (f *fakeExpirer) NextExpiry(context.Context) (time.Duration, bool, error) {
 // holdExpiryRetry after a failure, which is returned for the runner to log
 // at ERROR. One Info line when it expired something, even in a run that
 // then failed; nothing otherwise.
+// A run that reached its time limit after expiring holds is a backlog,
+// not a failure (decided 2026-12-08): one Warn, no error (so no ERROR from
+// the runner), and the next run after 1 s, not holdExpiryRetry. A run that
+// reached it without expiring anything is stuck: an error, as before; and
+// neither a run stopped by the shutdown (cancelled) nor one failed by
+// another deadline while it still had time is a backlog.
+func TestExpireHoldsBacklog(t *testing.T) {
+	timedOut, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	shutdown, stop := context.WithCancel(context.Background())
+	stop()
+	limit := fmt.Errorf("hold expiry (stopped after expiring 7, 0 failed): %w", context.DeadlineExceeded)
+	stopped := fmt.Errorf("hold expiry (stopped after expiring 7, 0 failed): %w", context.Canceled)
+	tests := []struct {
+		name     string
+		ctx      context.Context
+		expirer  fakeExpirer
+		wantWait time.Duration
+		wantErr  bool
+		wantWarn bool
+	}{
+		{"time limit after expiring some", timedOut, fakeExpirer{result: checkout.ExpiryResult{Expired: 7, Tickets: 9}, expireErr: limit}, checkout.ExpiryMinWait, false, true},
+		{"time limit, nothing expired", timedOut, fakeExpirer{expireErr: limit}, holdExpiryRetry, true, false},
+		{"shutdown after expiring some", shutdown, fakeExpirer{result: checkout.ExpiryResult{Expired: 7}, expireErr: stopped}, holdExpiryRetry, true, false},
+		// Another deadline (pgx's connect timeout: Postgres unreachable)
+		// while the run still has time: a failure, not a backlog.
+		{"another deadline after expiring some", context.Background(), fakeExpirer{result: checkout.ExpiryResult{Expired: 7}, expireErr: limit}, holdExpiryRetry, true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			wait, err := expireHolds(tc.ctx, &tc.expirer)
+			if wait != tc.wantWait || (err != nil) != tc.wantErr {
+				t.Errorf("wait %s, error %v; want %s, error %v", wait, err, tc.wantWait, tc.wantErr)
+			}
+			text := logs.String()
+			if warned := strings.Contains(text, "level=WARN") && strings.Contains(text, "hold expiry backlog"); warned != tc.wantWarn {
+				t.Errorf("log %q; want the backlog warning %v", text, tc.wantWarn)
+			}
+			if tc.wantWarn && (!strings.Contains(text, "expired=7") || !strings.Contains(text, "time_limit=1m0s")) {
+				t.Errorf("log %q; want the count and the time limit", text)
+			}
+			if tc.expirer.nextCalls != 0 {
+				t.Error("the next expiry was read after a run that didn't finish")
+			}
+		})
+	}
+}
+
+// A run's time limit is the decided minute (4.8): each hold is one short
+// transaction, so a run that long is a backlog or a hung query.
+func TestHoldExpiryTimeLimit(t *testing.T) {
+	if holdExpiryTimeout != time.Minute || holdExpiryRetry != 5*time.Second {
+		t.Errorf("time limit %s, retry %s; want 1m, 5s", holdExpiryTimeout, holdExpiryRetry)
+	}
+}
+
 func TestExpireHoldsWaitAndLogging(t *testing.T) {
 	failure := errors.New("hold expiry (1 failed, 2 expired): boom")
 	tests := []struct {

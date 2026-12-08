@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-08 (step 4: build step 5 committed as `48ae4bc`; its review fix group 2, the cache Redis's breaker, built).
+Last updated: 2026-12-08 (step 4: build step 5 committed as `48ae4bc`, the cache Redis's breaker as `346a194`; the rest of its review fixes built).
 
 ## Review findings, not fixed yet
 
@@ -20,6 +20,9 @@ Last updated: 2026-12-08 (step 4: build step 5 committed as `48ae4bc`; its revie
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
 | Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11), build step 4 (rush) ✓ after three review rounds (2026-12-06 to 2026-12-08), build step 5 (the expiry worker and seat cache clearing) ✓ for review (2026-12-08); next: build step 6 (`all_held`). |
+| Payments never hold the hold's row lock while calling the provider | Step 5 | Lock the hold, check it, update it, commit; only then call the payment provider. A provider call inside the transaction would keep the hold locked for the whole call: PATCH and DELETE would wait on it (the expiry worker now skips it: SKIP LOCKED, 4.8). Noted 2026-12-08. |
+| Versioned section cache keys | Phase 2, measured with k6 | Closes the seat map's refill race (4.7: a reader writing its copy after the clear shows a held seat as free for up to 60 s). Each section gets a version bumped on every change; readers cache under the version they read, so a stale copy is never read again. Build it together with live seat updates (they share the versions). Noted 2026-12-08. |
+| Live seat updates over SSE for events in rush | Phase 2 | A snapshot plus versioned changes through Redis pub/sub, polling as the fallback. Build it together with the versioned section keys (they share the versions). Noted 2026-12-08. |
 | A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
 | Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
 | Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). **It refuses to extend a hold already past its expiry**, checked under the hold's lock (decided 2026-12-05: an extension racing an expiry must lose; `expirePastHold` re-runs the PATCH when it finds one extended). |
@@ -43,7 +46,23 @@ Last updated: 2026-12-08 (step 4: build step 5 committed as `48ae4bc`; its revie
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-12-08, step 4 build step 5 review, group 2: the cache Redis's breaker)
+## Closed in the last round (2026-12-08, step 4 build step 5 review, the rest)
+
+Evidence: `go vet` and gofmt clean; every package passes under `-race` against Postgres and both Redis servers; 10 of 10 mutations caught (`LockHoldForExpiry` without `SKIP LOCKED`, which hangs `TestExpirerSkipsALockedHold`; the listing without its cursor, which loops on a locked hold; the backlog as an error, without progress, or on another deadline; the stopped error without its first failure; `RunScheduled` without its schedule check; a runner waking every `MinWait`; the worker's clear inside the transaction; the forgetter deleting another key than `SectionTickets` reads).
+
+- Decided: `SKIP LOCKED` now (4.8): a locked hold is skipped this run, not waited for; tested without `SET LOCAL lock_timeout` (`TestExpirerSkipsALockedHold`). *Claude's call:* the listing pages by `(expires_at, hold_id)` within a run, so a skipped hold isn't listed again in it (`ListExpiredHolds` gained a cursor; sqlc regenerated).
+- Decided: the seat map's refill race documented in 4.7 next to the failure case (up to 60 s; claims stay correct); closed later by versioned keys (Deferred work).
+- Decided: clearing when the commit's result is unknown kept as it is (60 s TTL), documented in 4.7.
+- Fix 1: `TestForgetSectionTicketsOnRedis` goes through `CachedStore.SectionTickets` (fill, clear, read from the database again); 4.11's claim corrected.
+- Fix 2: a run reaching its time limit after expiring holds logs a backlog Warn and the next run starts after 1 s (`TestExpireHoldsBacklog`).
+- Fix 3: the stopped run's error has the counts and the first failure (`TestExpirerStoppedErrorSaysWhatHappened`).
+- Fix 4: `RunScheduled` panics on an invalid schedule (`TestRunScheduledRejectsAnInvalidSchedule`).
+- Fix 5: the worker's startup warning without `REDIS_URL` says seat caches won't be cleared.
+- Fix 6: `TestHoldExpiryTimeLimit`; the wait-bounds test checks its run count; the wake test fails a worker checking every second (it counts runs: 2); `TestSeatClearsHappenAfterTheCommit`.
+- Fix 7: doc comments of their own for `ExpiryMinWait` and `ExpiryMaxWait`; `LockHold`'s comment no longer says the worker uses it; CLAUDE.md's worker command.
+- New in Deferred work: payments never call the provider under the hold's lock (step 5); versioned section keys and live seat updates over SSE (Phase 2).
+
+## Closed earlier (2026-12-08, step 4 build step 5 review, group 2: the cache Redis's breaker)
 
 Evidence: `go vet` and gofmt clean; every package passes under `-race` against Postgres and both Redis servers; 13 of 13 mutations caught (no breaker at all, which fails the 1,000-hold test; no cool-down; several probes at once; a probe whose caller left keeping the probe slot; an error reply, a cancellation, a short caller deadline or a connection error counted wrongly; skipped calls not counted; an answer not closing it; `Ping` through the breaker; catalog warning per skipped call; a skipped `Get` reporting found). **`TestExpiryWithTheCacheRedisStuck`: 1,000 due holds with the cache Redis stuck expired in 6.5 s** (each call would wait 200 ms without the breaker: over 3 minutes). Design and Claude's calls: `docs/api-design.md` "Caching plan" (the breaker), 4.7, 4.11 build step 5.
 
@@ -52,7 +71,7 @@ Evidence: `go vet` and gofmt clean; every package passes under `-race` against P
 - *Claude's calls, for review:* a caller deadline with less than 50 ms left isn't blamed on Redis; catalog's unthrottled per-call warnings skip `cache.ErrSkipped` (the breaker logs the outage); `Ping`/`RunID` outside the breaker; an answer from any call closes it (like the limits breaker).
 - Accepted (api-design "Caching plan"): under an intermittent fault, one timeout skips calls for 5 s although Redis may already answer.
 
-## Built for review (2026-12-08, step 4 build step 5: the expiry worker and seat cache clearing)
+## Closed earlier (2026-12-08, step 4 build step 5: the expiry worker and seat cache clearing, committed `48ae4bc`)
 
 Evidence: `go vet` and gofmt clean; every package passes under `-race` against Postgres and both Redis servers; 16 of 16 mutations caught (no clear after POST's claim, the stale-hold expiry, DELETE, the PATCH's past-expiry expiry or the worker's expiry; PATCH clearing only the claimed sections; a rolled-back claim clearing; the clear on the request's context; the worker expiring without the re-check under the lock, stopping at the first failing hold, listing only one batch; the runner without its minimum wait, or the minimum after a panic; the job's wait 0 with no active hold or after a failure; the forgetter without deduplication). Decisions and Claude's calls: `docs/api-design.md` 4.7, 4.8, 4.11 build step 5.
 

@@ -112,7 +112,14 @@ type Schedule struct {
 // logged (then MaxWait), and on shutdown the run in progress is cancelled,
 // not finished, and waited for. A failed run is logged at ERROR, like
 // RunEvery's, and the wait it returned still applies.
+//
+// It panics when s is invalid (MinWait or Timeout not positive, MaxWait
+// below MinWait): a schedule is fixed in code, so that is a bug, and a
+// MinWait of 0 would let a job that keeps failing spin.
 func RunScheduled(ctx context.Context, name string, s Schedule, fn NextFunc) {
+	if s.MinWait <= 0 || s.MaxWait < s.MinWait || s.Timeout <= 0 {
+		panic(fmt.Sprintf("jobs: invalid schedule for %s: min wait %s, max wait %s, timeout %s", name, s.MinWait, s.MaxWait, s.Timeout))
+	}
 	logger := slog.With("job", name)
 	logger.Info("job started", "min_wait", s.MinWait.String(), "max_wait", s.MaxWait.String())
 	for {

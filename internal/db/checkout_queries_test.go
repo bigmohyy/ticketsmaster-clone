@@ -486,7 +486,8 @@ func TestOpenWindowsForReleases(t *testing.T) {
 	}
 }
 
-// The expiry worker's queries: due holds oldest first, and the wait until
+// The expiry worker's queries: due holds oldest first, after a cursor (the
+// last hold listed: it and those before it are left out), and the wait until
 // the next expiry (negative once one is due), by Postgres's clock. Other
 // tests' and the dev database's holds may be active too, and this test
 // must not lock them (found in review, 2026-12-01: tests touching other
@@ -507,21 +508,33 @@ func TestExpiryQueries(t *testing.T) {
 
 	older := createHold(t, q, bob, f.eventID, -2*time.Minute)
 	newer := createHold(t, q, ann, other.eventID, -time.Minute)
-	due, err := q.ListExpiredHolds(ctx, 1000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ours []int64
-	for _, id := range due {
-		if id == older || id == newer {
-			ours = append(ours, id)
+	list := func(after db.ListExpiredHoldsRow, batch int32) []db.ListExpiredHoldsRow {
+		t.Helper()
+		due, err := q.ListExpiredHolds(ctx, db.ListExpiredHoldsParams{AfterExpiresAt: after.ExpiresAt, AfterHoldID: after.HoldID, BatchSize: batch})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return due
 	}
-	if !slices.Equal(ours, []int64{older, newer}) {
-		t.Errorf("our due holds = %v; want [%d %d], oldest first", ours, older, newer)
+	ours := func(due []db.ListExpiredHoldsRow) []int64 {
+		var ids []int64
+		for _, h := range due {
+			if h.HoldID == older || h.HoldID == newer {
+				ids = append(ids, h.HoldID)
+			}
+		}
+		return ids
 	}
-	if one, err := q.ListExpiredHolds(ctx, 1); err != nil || len(one) != 1 {
-		t.Errorf("ListExpiredHolds(1) = %v, %v; want one hold", one, err)
+	due := list(db.ListExpiredHoldsRow{}, 1000)
+	if got := ours(due); !slices.Equal(got, []int64{older, newer}) {
+		t.Errorf("our due holds = %v; want [%d %d], oldest first", got, older, newer)
+	}
+	if one := list(db.ListExpiredHoldsRow{}, 1); len(one) != 1 {
+		t.Errorf("ListExpiredHolds with a batch of 1 = %v; want one hold", one)
+	}
+	at := slices.IndexFunc(due, func(h db.ListExpiredHoldsRow) bool { return h.HoldID == older })
+	if got := ours(list(due[at], 1000)); !slices.Equal(got, []int64{newer}) {
+		t.Errorf("our due holds after the older one = %v; want [%d]", got, newer)
 	}
 	if next, err := q.NextHoldExpiry(ctx); err != nil || next > -115_000 {
 		t.Errorf("NextHoldExpiry with a hold 2 minutes due = %d ms, %v; want -115 s or less", next, err)

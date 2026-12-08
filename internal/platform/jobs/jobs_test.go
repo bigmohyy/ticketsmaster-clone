@@ -156,6 +156,11 @@ func TestRunScheduledKeepsTheWaitWithinItsBounds(t *testing.T) {
 		}
 		return asked[run-1], nil
 	})
+	// One run per asked wait, plus the one that stops it: fewer would let
+	// the loop below check nothing.
+	if len(starts) != len(asked)+1 {
+		t.Fatalf("%d runs; want %d", len(starts), len(asked)+1)
+	}
 	if first := starts[0].Sub(start); first > 30*time.Millisecond {
 		t.Errorf("first run after %s; want at once", first)
 	}
@@ -165,6 +170,34 @@ func TestRunScheduledKeepsTheWaitWithinItsBounds(t *testing.T) {
 			t.Errorf("wait %d: %s; want about %s (asked %s)", i+1, g, want[i], asked[i])
 		}
 	}
+}
+
+// A schedule that would let a job spin or never run is a bug: it panics
+// before the first run.
+func TestRunScheduledRejectsAnInvalidSchedule(t *testing.T) {
+	for name, s := range map[string]Schedule{
+		"no min wait":            {MinWait: 0, MaxWait: time.Second, Timeout: time.Second},
+		"negative min wait":      {MinWait: -time.Second, MaxWait: time.Second, Timeout: time.Second},
+		"max wait below the min": {MinWait: 2 * time.Second, MaxWait: time.Second, Timeout: time.Second},
+		"no timeout":             {MinWait: time.Second, MaxWait: time.Second, Timeout: 0},
+	} {
+		func() {
+			ran := false
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: no panic", name)
+				}
+				if ran {
+					t.Errorf("%s: a run started", name)
+				}
+			}()
+			RunScheduled(t.Context(), "bad", s, func(context.Context) (time.Duration, error) { ran = true; return 0, nil })
+		}()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	RunScheduled(ctx, "edge", Schedule{MinWait: time.Second, MaxWait: time.Second, Timeout: time.Second},
+		func(context.Context) (time.Duration, error) { return 0, nil }) // MaxWait == MinWait is valid
 }
 
 // A failed run's wait still applies (the job chose it), and a panic is

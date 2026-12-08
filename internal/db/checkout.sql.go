@@ -614,35 +614,55 @@ func (q *Queries) GetTicketsForHold(ctx context.Context, ticketIds []int64) ([]G
 
 const listExpiredHolds = `-- name: ListExpiredHolds :many
 SELECT
-  hold_id
+  hold_id,
+  expires_at
 FROM
   holds
 WHERE
   hold_status = 'active'
   AND expires_at <= now()
+  AND (expires_at, hold_id) > (
+    $1::timestamptz,
+    $2::bigint
+  )
 ORDER BY
-  expires_at
+  expires_at,
+  hold_id
 LIMIT
-  $1
+  $3
 `
 
+type ListExpiredHoldsParams struct {
+	AfterExpiresAt time.Time
+	AfterHoldID    int64
+	BatchSize      int32
+}
+
+type ListExpiredHoldsRow struct {
+	HoldID    int64
+	ExpiresAt time.Time
+}
+
 // ListExpiredHolds returns up to batch_size active holds past their expiry
-// (by Postgres's clock), oldest first, for the expiry worker
-// (holds_active_expires_at_idx). It locks nothing: the worker locks and
-// re-checks each one (LockHoldForExpiry).
-func (q *Queries) ListExpiredHolds(ctx context.Context, batchSize int32) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listExpiredHolds, batchSize)
+// (by Postgres's clock), oldest first, after (after_expires_at,
+// after_hold_id): the expiry worker pages through the due holds once per
+// run, so a hold it skipped (locked by another transaction) or that failed
+// is not listed again in the same run (holds_active_expires_at_idx). It
+// locks nothing: the worker locks and re-checks each one
+// (LockHoldForExpiry).
+func (q *Queries) ListExpiredHolds(ctx context.Context, arg ListExpiredHoldsParams) ([]ListExpiredHoldsRow, error) {
+	rows, err := q.db.Query(ctx, listExpiredHolds, arg.AfterExpiresAt, arg.AfterHoldID, arg.BatchSize)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ListExpiredHoldsRow
 	for rows.Next() {
-		var hold_id int64
-		if err := rows.Scan(&hold_id); err != nil {
+		var i ListExpiredHoldsRow
+		if err := rows.Scan(&i.HoldID, &i.ExpiresAt); err != nil {
 			return nil, err
 		}
-		items = append(items, hold_id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -792,8 +812,9 @@ type LockHoldRow struct {
 }
 
 // LockHold locks one of the fan's holds by ID (another fan's is not found,
-// so it is never locked): PATCH, DELETE and the worker take this lock
-// before touching a hold's tickets. past_expiry is by Postgres's clock.
+// so it is never locked): PATCH and DELETE take this lock before touching
+// a hold's tickets (the expiry worker, acting for no fan, uses
+// LockHoldForExpiry). past_expiry is by Postgres's clock.
 func (q *Queries) LockHold(ctx context.Context, arg LockHoldParams) (LockHoldRow, error) {
 	row := q.db.QueryRow(ctx, lockHold, arg.HoldID, arg.UserID)
 	var i LockHoldRow
@@ -819,7 +840,7 @@ WHERE
   hold_id = $1
   AND hold_status = 'active'
   AND expires_at <= now()
-FOR UPDATE
+FOR UPDATE SKIP LOCKED
 `
 
 type LockHoldForExpiryRow struct {
@@ -830,7 +851,10 @@ type LockHoldForExpiryRow struct {
 // LockHoldForExpiry is LockHold for the expiry worker, which acts for no
 // fan. It finds the hold only while it is still active and past its
 // expiry, re-checked after the lock: a PATCH or DELETE that ended it
-// meanwhile leaves nothing to do.
+// meanwhile leaves nothing to do. SKIP LOCKED (decided 2026-12-08): a hold
+// another transaction has locked (a PATCH, a DELETE, a payment) is not
+// found either, instead of making the worker wait for it; the next run
+// tries it again.
 func (q *Queries) LockHoldForExpiry(ctx context.Context, holdID int64) (LockHoldForExpiryRow, error) {
 	row := q.db.QueryRow(ctx, lockHoldForExpiry, holdID)
 	var i LockHoldForExpiryRow

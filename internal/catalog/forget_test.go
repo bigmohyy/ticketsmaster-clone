@@ -50,9 +50,11 @@ func TestForgetSectionTickets(t *testing.T) {
 	}
 }
 
-// On the real cache Redis (skipped without REDIS_URL): what CachedStore
-// cached for a section is gone after ForgetSectionTickets, so the next read
-// goes to the database; another section's entry stays.
+// On the real cache Redis (skipped without REDIS_URL), end to end through
+// the read path: section detail's tickets cached by CachedStore are read
+// from the cache until ForgetSectionTickets, then from the database again;
+// another section's entry stays. This proves the forgetter deletes the very
+// key SectionTickets reads, whatever its format and version.
 func TestForgetSectionTicketsOnRedis(t *testing.T) {
 	url := os.Getenv("REDIS_URL")
 	if url == "" {
@@ -65,21 +67,33 @@ func TestForgetSectionTicketsOnRedis(t *testing.T) {
 	t.Cleanup(func() { _ = redisCache.Close() })
 	ctx := context.Background()
 	const eventID = -42 // no real event has it: the keys can't clash with real ones
-	forgotten, kept := sectionTicketsCacheKey(eventID, 1), sectionTicketsCacheKey(eventID, 2)
-	t.Cleanup(func() { _ = redisCache.Delete(context.Background(), forgotten, kept) })
-	for _, key := range []string{forgotten, kept} {
-		if err := redisCache.Set(ctx, key, []byte("[]"), sectionTicketsCacheTTL); err != nil {
-			t.Fatal(err)
+	t.Cleanup(func() {
+		_ = redisCache.Delete(context.Background(), sectionTicketsCacheKey(eventID, 1), sectionTicketsCacheKey(eventID, 2))
+	})
+	store := &fakeStore{tickets: []SectionTicket{{TicketID: 7, SeatID: 1, ReleaseID: 2, Status: "available"}}}
+	cached := NewCachedStore(store, redisCache)
+	read := func(section int64) {
+		t.Helper()
+		if tk, err := cached.SectionTickets(ctx, eventID, section); err != nil || len(tk) != 1 || tk[0].TicketID != 7 {
+			t.Fatalf("SectionTickets(%d): %+v, %v", section, tk, err)
 		}
+	}
+	for _, section := range []int64{1, 2, 1, 2} {
+		read(section)
+	}
+	if n := store.calls["SectionTickets"]; n != 2 {
+		t.Fatalf("%d database reads for two sections read twice; want 2 (then the cache)", n)
 	}
 
 	if err := NewSectionTicketsForgetter(redisCache).ForgetSectionTickets(ctx, eventID, []int64{1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := redisCache.Get(ctx, forgotten); err != nil || found {
-		t.Errorf("forgotten section: found %v, %v; want gone", found, err)
+	read(1)
+	if n := store.calls["SectionTickets"]; n != 3 {
+		t.Errorf("%d database reads after the clear; want 3 (the cleared section read again)", n)
 	}
-	if _, found, err := redisCache.Get(ctx, kept); err != nil || !found {
-		t.Errorf("other section: found %v, %v; want kept", found, err)
+	read(2)
+	if n := store.calls["SectionTickets"]; n != 3 {
+		t.Errorf("%d database reads; want still 3 (the other section kept)", n)
 	}
 }

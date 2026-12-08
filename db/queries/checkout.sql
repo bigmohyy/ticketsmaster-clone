@@ -20,8 +20,9 @@ FOR UPDATE;
 
 -- name: LockHold :one
 -- LockHold locks one of the fan's holds by ID (another fan's is not found,
--- so it is never locked): PATCH, DELETE and the worker take this lock
--- before touching a hold's tickets. past_expiry is by Postgres's clock.
+-- so it is never locked): PATCH and DELETE take this lock before touching
+-- a hold's tickets (the expiry worker, acting for no fan, uses
+-- LockHoldForExpiry). past_expiry is by Postgres's clock.
 SELECT
   hold_id,
   event_id,
@@ -44,7 +45,10 @@ FOR UPDATE;
 -- LockHoldForExpiry is LockHold for the expiry worker, which acts for no
 -- fan. It finds the hold only while it is still active and past its
 -- expiry, re-checked after the lock: a PATCH or DELETE that ended it
--- meanwhile leaves nothing to do.
+-- meanwhile leaves nothing to do. SKIP LOCKED (decided 2026-12-08): a hold
+-- another transaction has locked (a PATCH, a DELETE, a payment) is not
+-- found either, instead of making the worker wait for it; the next run
+-- tries it again.
 SELECT
   hold_id,
   event_id
@@ -54,7 +58,7 @@ WHERE
   hold_id = sqlc.arg (hold_id)
   AND hold_status = 'active'
   AND expires_at <= now()
-FOR UPDATE;
+FOR UPDATE SKIP LOCKED;
 
 -- name: CreateHold :one
 -- CreateHold starts an active hold lasting duration_ms from now, rush when
@@ -354,18 +358,27 @@ WHERE
 
 -- name: ListExpiredHolds :many
 -- ListExpiredHolds returns up to batch_size active holds past their expiry
--- (by Postgres's clock), oldest first, for the expiry worker
--- (holds_active_expires_at_idx). It locks nothing: the worker locks and
--- re-checks each one (LockHoldForExpiry).
+-- (by Postgres's clock), oldest first, after (after_expires_at,
+-- after_hold_id): the expiry worker pages through the due holds once per
+-- run, so a hold it skipped (locked by another transaction) or that failed
+-- is not listed again in the same run (holds_active_expires_at_idx). It
+-- locks nothing: the worker locks and re-checks each one
+-- (LockHoldForExpiry).
 SELECT
-  hold_id
+  hold_id,
+  expires_at
 FROM
   holds
 WHERE
   hold_status = 'active'
   AND expires_at <= now()
+  AND (expires_at, hold_id) > (
+    sqlc.arg (after_expires_at)::timestamptz,
+    sqlc.arg (after_hold_id)::bigint
+  )
 ORDER BY
-  expires_at
+  expires_at,
+  hold_id
 LIMIT
   sqlc.arg (batch_size);
 

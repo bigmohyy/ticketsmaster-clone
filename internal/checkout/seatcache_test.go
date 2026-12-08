@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // seatClear is one ForgetSectionTickets call.
@@ -183,4 +186,85 @@ func TestSeatForgetterSendsOnlyChanges(t *testing.T) {
 		t.Errorf("cleared %v; want nothing for no tickets", got)
 	}
 	newSeatForgetter(nil).forget(context.Background(), 1, []ticketInSection{{TicketID: 1, SectionID: 1}}) // must not panic
+}
+
+// commitWitness is a SeatCache that, when asked to clear, reads the
+// statuses of tickets from another connection (the pool): only what has
+// committed is visible there.
+type commitWitness struct {
+	pool    *pgxpool.Pool
+	tickets []int64
+
+	mu       sync.Mutex
+	statuses [][]string // one read per clear
+}
+
+func (w *commitWitness) ForgetSectionTickets(ctx context.Context, _ int64, _ []int64) error {
+	rows, err := w.pool.Query(ctx, `SELECT ticket_status FROM tickets WHERE ticket_id = ANY($1) ORDER BY ticket_id`, w.tickets)
+	if err != nil {
+		return err
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.statuses = append(w.statuses, got)
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *commitWitness) take() [][]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	got := w.statuses
+	w.statuses = nil
+	return got
+}
+
+// Every clear runs after its change has committed (4.7): a clear inside
+// the transaction would let a reader refill the cache with the old
+// statuses before the commit, for the full 60 s. Seen from another
+// connection at the moment of the clear, POST's tickets are already held,
+// PATCH's added one held and its removed one free, DELETE's free, and the
+// worker's expired hold's free.
+func TestSeatClearsHappenAfterTheCommit(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedFixture(t, pool, 3)
+	w := &commitWitness{pool: pool, tickets: f.tickets}
+	s := newSeatService(t, pool, w)
+	fan := f.user(t, pool, "fan")
+	check := func(step string, want ...string) {
+		t.Helper()
+		got := w.take()
+		if len(got) != 1 || !slices.Equal(got[0], want) {
+			t.Errorf("%s: statuses at the clear %v; want one clear seeing %v", step, got, want)
+		}
+	}
+
+	h, err := s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("POST", "held", "available", "available")
+	if _, err := s.UpdateHold(ctx, UpdateHoldInput{UserID: fan, HoldID: h.ID, Add: f.tickets[1:2], Remove: f.tickets[:1]}); err != nil {
+		t.Fatal(err)
+	}
+	check("PATCH", "available", "held", "available")
+	if err := s.ReleaseHold(ctx, fan, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	check("DELETE", "available", "available", "available")
+
+	h, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[2:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("POST again", "available", "available", "held")
+	pastExpiry(t, pool, h.ID)
+	if _, _, err := NewExpirer(NewRepository(pool), w).expire(ctx, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	check("the worker's expiry", "available", "available", "available")
 }

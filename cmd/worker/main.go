@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -99,7 +100,7 @@ func run() error {
 	// holds expired: a nil interface without Redis (nothing to clear).
 	var seatCache checkout.SeatCache
 	if cfg.RedisURL == "" {
-		logger.Warn("REDIS_URL not set: cache warming is off")
+		logger.Warn("REDIS_URL not set: cache warming is off, and expired holds' seat caches won't be cleared")
 	} else {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -177,12 +178,23 @@ type holdExpirer interface {
 // the run then failed, so the count is never lost; errors are returned,
 // and the runner logs them at ERROR. After a failure it retries in
 // holdExpiryRetry.
+//
+// A backlog is not a failure (decided 2026-12-08): a run that reached its
+// time limit (holdExpiryTimeout) after expiring holds was busy, not stuck,
+// so it logs a Warn and the next run starts after ExpiryMinWait (1 s), not
+// an ERROR and holdExpiryRetry. A run that reached it without expiring
+// anything has a hung query: an error, as before.
 func expireHolds(ctx context.Context, expirer holdExpirer) (time.Duration, error) {
 	start := time.Now()
 	result, err := expirer.ExpireDue(ctx)
 	if result.Expired > 0 {
 		slog.InfoContext(ctx, "expired holds", "job", "hold-expiry", "expired", result.Expired,
 			"tickets", result.Tickets, "failed", result.Failed, "duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
+	}
+	if err != nil && result.Expired > 0 && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		slog.WarnContext(ctx, "hold expiry backlog: the run reached its time limit with holds still due; the next run starts in 1 s",
+			"job", "hold-expiry", "expired", result.Expired, "failed", result.Failed, "time_limit", holdExpiryTimeout.String())
+		return checkout.ExpiryMinWait, nil
 	}
 	if err != nil {
 		return holdExpiryRetry, err

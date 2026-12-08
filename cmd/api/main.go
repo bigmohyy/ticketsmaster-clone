@@ -196,12 +196,6 @@ func run() error {
 	// second instead: see catalog.EventMicroCache.)
 	catalogRepo := catalog.NewRepository(pool)
 	var seatMap catalog.Store = catalogRepo
-	// The event page's data, kept in this server's memory for a second
-	// (decided 2026-11-27, after review): its five queries run about once a
-	// second per event, however many fans load the page. Expired entries
-	// are swept every minute.
-	eventCache := catalog.NewEventMicroCache(catalogRepo, catalog.EventMicroCacheTTL, time.Now)
-	go eventCache.RunCleanup(ctx, time.Minute)
 
 	// cachePinger stays a nil interface when there is no Redis. Assigning a
 	// nil *cache.Redis to it would make it non-nil (an interface holding a
@@ -210,6 +204,8 @@ func run() error {
 	// sessionCache follows the same rule: a nil interface without Redis,
 	// never a nil *cache.Redis (see auth.NewSessions).
 	var sessionCache auth.SessionCache
+	// rushCache too: without Redis, rush's time rule decides alone.
+	var rushCache checkout.RushCache
 	if cfg.RedisURL != "" {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -234,7 +230,25 @@ func run() error {
 		seatMap = catalog.NewCachedStore(catalogRepo, redisCache)
 		cachePinger = redisCache
 		sessionCache = redisCache
+		rushCache = redisCache
 	}
+
+	// Holds: their length (rush or not) is also on the event page, below.
+	holds, err := checkout.NewService(checkout.NewRepository(pool), rushCache, checkout.HoldPolicy{
+		Duration: cfg.Holds.Duration, RushDuration: cfg.Holds.RushDuration,
+		RushRate: cfg.Holds.RushRate, RushPeriod: cfg.Holds.RushPeriod,
+	})
+	if err != nil {
+		return err
+	}
+
+	// The event page's data, kept in this server's memory for a second
+	// (decided 2026-11-27, after review): its five queries run about once a
+	// second per event, however many fans load the page. The hold terms
+	// (rush, and so the hold length) are added in the same load (decided
+	// 2026-12-05). Expired entries are swept every minute.
+	eventCache := catalog.NewEventMicroCache(catalog.WithHoldTerms(catalogRepo, holds), catalog.EventMicroCacheTTL, time.Now)
+	go eventCache.RunCleanup(ctx, time.Minute)
 
 	// Fan auth: sessions in Postgres with the cache Redis in front, password
 	// hashing capped at PASSWORD_HASH_CONCURRENCY, and the login lockout.
@@ -263,11 +277,6 @@ func run() error {
 		// that hashed nothing are refunded (decided 2026-11-29, after
 		// review): each costs two argon2 hashes.
 		auth.PasswordChangeLimit{Changes: passwordChanges, Checks: passwordChecks, Rule: cfg.RateLimit.PasswordChange})
-	if err != nil {
-		return err
-	}
-
-	holds, err := checkout.NewService(checkout.NewRepository(pool), checkout.HoldPolicy{Duration: cfg.Holds.Duration})
 	if err != nil {
 		return err
 	}

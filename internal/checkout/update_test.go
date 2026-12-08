@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -284,7 +285,7 @@ func TestHoldsUsePostgresClock(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, tx, 3)
 	fan := f.user(t, tx, "fan")
-	s, err := NewService(NewRepository(tx), HoldPolicy{Duration: time.Second})
+	s, err := NewService(NewRepository(tx), nil, HoldPolicy{Duration: time.Second, RushDuration: time.Second / 2, RushRate: 100, RushPeriod: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -811,9 +812,9 @@ func TestUpdateHoldEventMovedToAnotherLayout(t *testing.T) {
 	}
 }
 
-// expirePastHold answers from the hold's state as it is when it runs
-// (LockHoldForExpiry finds only a hold still active and past its expiry):
-// the PATCH finds the hold past its expiry under the lock (made so at
+// expirePastHold answers from the hold's state as it is when it runs (it
+// locks the hold with LockHold and re-checks it, decided 2026-12-05): the
+// PATCH finds the hold past its expiry under the lock (made so at
 // beforeLock), and before expirePastHold locks it, a payment converts it
 // (at beforeExpire). 410 hold_converted, and the hold stays converted.
 func TestExpirePastHoldAnswersTheStateItFinds(t *testing.T) {
@@ -835,6 +836,39 @@ func TestExpirePastHoldAnswersTheStateItFinds(t *testing.T) {
 	wantCode(t, err, "hold_converted")
 	if status, _ := holdStatus(t, pool, id); status != "converted" {
 		t.Errorf("the hold is %s; want converted, untouched", status)
+	}
+}
+
+// The re-run is done once only: when every run finds the hold extended
+// (past its expiry at beforeLock, extended again at beforeExpire, each
+// time), the PATCH runs exactly twice, then answers an internal error (not
+// an apperr: a 500, logged) rather than looping.
+func TestUpdateHoldRerunsOnlyOnce(t *testing.T) {
+	pool := testPool(t)
+	f := committedFixture(t, pool, 2)
+	fan := f.user(t, pool, "fan")
+	id := rawHold(t, pool, fan, f.eventID, testDuration, f.tickets[0])
+	s := newTestService(t, pool)
+	var runs atomic.Int32
+	s.setHooks(testHooks{
+		beforeLock: func() {
+			runs.Add(1)
+			exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, id)
+		},
+		beforeExpire: func() {
+			exec(t, pool, `UPDATE holds SET expires_at = now() + interval '10 minutes' WHERE hold_id = $1`, id)
+		},
+	})
+
+	_, err := s.UpdateHold(context.Background(), UpdateHoldInput{UserID: fan, HoldID: id, Add: f.tickets[1:]})
+	if _, isAppErr := apperr.As(err); err == nil || isAppErr || !errors.Is(err, errNoLongerPastExpiry) {
+		t.Errorf("err = %v; want an internal error wrapping errNoLongerPastExpiry", err)
+	}
+	if n := runs.Load(); n != 2 {
+		t.Errorf("%d runs; want exactly 2", n)
+	}
+	if got := heldBy(t, pool, id); !slices.Equal(got, f.tickets[:1]) {
+		t.Errorf("the hold has %v; want %v, unchanged", got, f.tickets[:1])
 	}
 }
 

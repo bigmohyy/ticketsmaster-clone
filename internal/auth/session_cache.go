@@ -7,6 +7,8 @@ import (
 	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
 // SessionCache stores bytes for a limited time. *cache.Redis implements it
@@ -83,12 +85,12 @@ type cachedSessionStore struct {
 	// readFailures and writeFailures log failed cache reads and writes at
 	// most every 10 s: while Redis is down, every request with a cookie
 	// fails the same way.
-	readFailures, writeFailures *throttledLog
+	readFailures, writeFailures *logging.Throttled
 }
 
 func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStore {
 	return &cachedSessionStore{next: next, cache: c,
-		readFailures: newThrottledLog(throttledLogEvery), writeFailures: newThrottledLog(throttledLogEvery)}
+		readFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), writeFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 }
 
 // get returns the cached session if there is one; else it reads it from
@@ -121,7 +123,7 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID i
 	case readFailed:
 		// No key in the log, here or in err (cache.Redis leaves keys out of
 		// its errors): it contains the token's hash.
-		c.readFailures.warn(ctx, "session cache read failed, using the database", "error", err)
+		c.readFailures.Warn(ctx, "session cache read failed, using the database", "error", err)
 	case found && string(b) == deletedMarker:
 		return Session{}, ErrNoSession
 	case found:
@@ -163,7 +165,7 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID i
 // logged and ignored: Postgres has the truth, so it only costs speed.
 func (c *cachedSessionStore) fill(ctx context.Context, key string, value []byte, ttl time.Duration) {
 	if _, err := c.cache.SetNX(ctx, key, value, ttl); err != nil {
-		c.writeFailures.warn(ctx, "session cache write failed", "error", err)
+		c.writeFailures.Warn(ctx, "session cache write failed", "error", err)
 	}
 }
 

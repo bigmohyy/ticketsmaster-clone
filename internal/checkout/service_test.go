@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strconv"
@@ -57,9 +58,20 @@ func testTx(t *testing.T) pgx.Tx {
 	return tx
 }
 
+// testPolicy is the tests' hold policy: holds last testDuration, rush
+// ones testRushDuration. The rush period is a minute, so the fixtures'
+// windows, opened an hour ago, never put an event in rush; rush tests open
+// a window of their own just now.
+var testPolicy = HoldPolicy{Duration: testDuration, RushDuration: testRushDuration, RushRate: 100, RushPeriod: time.Minute}
+
+// testRushDuration is the tests' rush hold length.
+const testRushDuration = 4 * time.Minute
+
+// newTestService is a holds service on conn, without a cache (rush's time
+// rule alone).
 func newTestService(t *testing.T, conn Conn) *Service {
 	t.Helper()
-	s, err := NewService(NewRepository(conn), HoldPolicy{Duration: testDuration})
+	s, err := NewService(NewRepository(conn), nil, testPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +89,7 @@ type fixture struct {
 func newFixture(t *testing.T, conn db.DBTX, seats int) fixture {
 	t.Helper()
 	ctx := context.Background()
-	tag := "chk" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	tag := "chk" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
 	_, err := conn.Exec(ctx, fmt.Sprintf(`
 INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('%[1]s', '%[1]s@org.example', 'x');
 INSERT INTO cities (city_name, country) VALUES ('%[1]s', 'Testland');
@@ -168,7 +180,7 @@ func (f fixture) moveToRelease(t *testing.T, conn db.DBTX, tickets []int64, wind
 	ctx := context.Background()
 	var releaseID int64
 	err := conn.QueryRow(ctx, `INSERT INTO releases (event_id, release_name, price) VALUES ($1, $2, 80.00) RETURNING release_id`,
-		f.eventID, "R"+strconv.FormatInt(time.Now().UnixNano(), 36)).Scan(&releaseID)
+		f.eventID, "R"+strconv.FormatInt(time.Now().UnixNano(), 36)+strconv.FormatUint(rand.Uint64(), 36)).Scan(&releaseID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +288,7 @@ func rawHold(t *testing.T, conn Conn, userID, eventID int64, d time.Duration, ti
 	t.Helper()
 	ctx := context.Background()
 	repo := NewRepository(conn)
-	id, _, err := repo.createHold(ctx, userID, eventID, d)
+	id, _, _, err := repo.createHold(ctx, userID, eventID, d, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -813,6 +825,74 @@ func TestDoubleSubmitAnswersHoldExists(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A double submit whose first POST rolls back (decided 2026-12-05,
+// regression): the first POST has inserted its hold, uncommitted, and
+// waits in its claim for a ticket another session locks; the second POST
+// of the same fan waits on the unique index behind it. The other session
+// then sells that ticket and commits: the first POST's claim finds it
+// taken (409 tickets_unavailable) and rolls back its hold, and the second
+// carries on as if alone, its hold made (201).
+func TestDoubleSubmitFirstRollsBackSecondCarriesOn(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedFixture(t, pool, 2)
+	fan, buyer := f.user(t, pool, "fan"), f.user(t, pool, "buyer")
+	s := newTestService(t, pool)
+
+	blocker, pid := blockerTx(t, pool)
+	if _, err := blocker.Exec(ctx, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0]); err != nil {
+		t.Fatal(err)
+	}
+	var first, second error
+	var secondHold Hold
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, first = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:1]})
+	})
+	waitBlockedBy(t, pool, pid) // the first POST waits in its claim, its hold inserted
+	wg.Go(func() {
+		secondHold, second = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[1:]})
+	})
+	waitBlockedBehindBlocked(t, pool, pid) // the second waits on the unique index, behind the first
+
+	if _, err := blocker.Exec(ctx, `UPDATE tickets SET ticket_status = 'sold', owner_id = $1, barcode = 'b' || ticket_id WHERE ticket_id = $2`, buyer, f.tickets[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	wantCode(t, first, "tickets_unavailable")
+	if second != nil || secondHold.ID == 0 || len(secondHold.Tickets) != 1 || secondHold.Tickets[0].TicketID != f.tickets[1] {
+		t.Fatalf("second POST = %+v, %v; want its hold of ticket 1", secondHold, second)
+	}
+	var holds int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE user_id = $1`, fan).Scan(&holds); err != nil || holds != 1 {
+		t.Errorf("%d holds, %v; want only the second's", holds, err)
+	}
+}
+
+// waitBlockedBehindBlocked waits until some session waits for a session
+// that itself waits for pid (a chain: pid → one → another).
+func waitBlockedBehindBlocked(t *testing.T, pool *pgxpool.Pool, pid int) {
+	t.Helper()
+	for range 500 {
+		var chained bool
+		if err := pool.QueryRow(context.Background(), `
+SELECT EXISTS (
+  SELECT 1 FROM pg_stat_activity a, pg_stat_activity b
+  WHERE $1::int = ANY (pg_blocking_pids(a.pid)) AND a.pid = ANY (pg_blocking_pids(b.pid)))`, pid).Scan(&chained); err != nil {
+			t.Fatal(err)
+		}
+		if chained {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no session ever waited behind the blocked one")
 }
 
 // A ticket whose seat is no longer in the event's layout when POST claims

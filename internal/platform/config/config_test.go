@@ -26,7 +26,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
-		"HOLD_DURATION",
+		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -320,6 +320,8 @@ func TestLoadRequestTimeout(t *testing.T) {
 	}
 }
 
+// HOLD_DURATION's bounds, HOLD_DURATION_RUSH left to its default (the
+// shorter of 5m and HOLD_DURATION, so 1m alone is valid).
 func TestLoadHoldDuration(t *testing.T) {
 	for raw, want := range map[string]time.Duration{"": 10 * time.Minute, "1m": time.Minute, "1h": time.Hour, "15m": 15 * time.Minute} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
@@ -336,6 +338,58 @@ func TestLoadHoldDuration(t *testing.T) {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION") {
 			t.Errorf("HOLD_DURATION=%s: err = %v, want a HOLD_DURATION error", raw, err)
+		}
+	}
+}
+
+// The rush settings: their defaults (the rush length the shorter of 5m
+// and HOLD_DURATION), and the bounds (a rush hold at least a minute and no
+// longer than a normal one, an error naming both; a positive rate; a
+// period of at most a day).
+func TestLoadHoldRush(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := cfg.Holds; h.RushDuration != 5*time.Minute || h.RushRate != 100 || h.RushPeriod != time.Hour {
+		t.Errorf("defaults = %+v; want 5m, 100, 1h", h)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "2m"})
+	if cfg, err := Load(); err != nil || cfg.Holds.RushDuration != 2*time.Minute {
+		t.Errorf("HOLD_DURATION=2m alone: rush %s, %v; want 2m (the shorter)", cfg.Holds.RushDuration, err)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "20m", "HOLD_DURATION_RUSH": "20m", "HOLD_RUSH_RATE": "1", "HOLD_RUSH_PERIOD": "24h"})
+	if cfg, err := Load(); err != nil || cfg.Holds.RushDuration != 20*time.Minute || cfg.Holds.RushRate != 1 || cfg.Holds.RushPeriod != 24*time.Hour {
+		t.Errorf("the widest valid settings (rush as long as normal): %+v, %v", cfg.Holds, err)
+	}
+
+	// An invalid HOLD_DURATION is reported as itself only: the rush default
+	// stays 5m, not derived from it.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "30s"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION must be") || strings.Contains(err.Error(), "HOLD_DURATION_RUSH") {
+		t.Errorf("HOLD_DURATION=30s: %v; want only HOLD_DURATION's error", err)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "5m", "HOLD_DURATION_RUSH": "6m"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION_RUSH (6m0s)") || !strings.Contains(err.Error(), "HOLD_DURATION (5m0s)") {
+		t.Errorf("a rush hold longer than a normal one: %v; want an error naming both", err)
+	}
+
+	for _, vars := range []map[string]string{
+		{"HOLD_DURATION_RUSH": "11m"}, // longer than the default 10m
+		{"HOLD_DURATION_RUSH": "59s"},
+		{"HOLD_DURATION_RUSH": "soon"},
+		{"HOLD_RUSH_RATE": "0"},
+		{"HOLD_RUSH_RATE": "many"},
+		{"HOLD_RUSH_PERIOD": "0s"},
+		{"HOLD_RUSH_PERIOD": "25h"},
+	} {
+		vars["DATABASE_URL"] = validURL
+		setEnv(t, vars)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_") {
+			t.Errorf("%v: err = %v, want a HOLD_ error", vars, err)
 		}
 	}
 }

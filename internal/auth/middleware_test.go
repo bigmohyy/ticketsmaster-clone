@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
@@ -259,6 +260,8 @@ func TestLoadSessionLookupError(t *testing.T) {
 	mt := newMiddlewareTest(t)
 	fan := mt.signup(t, uniqueEmail("down"))
 	mt.sessions.store = downStore{mt.repo}
+	clock := time.Now()
+	mt.mw.lookupFailures = logging.NewThrottled(logging.ThrottleEvery, func() time.Time { return clock })
 
 	rec, s := mt.load(request(fan.Token))
 	if !s.reached || s.loggedIn || !s.lookupFailed {
@@ -275,8 +278,7 @@ func TestLoadSessionLookupError(t *testing.T) {
 	if n := strings.Count(logs.String(), "session lookup failed"); n != 1 {
 		t.Errorf("%d warnings for 6 failures within 10 s, want 1", n)
 	}
-	later := time.Now().Add(throttledLogEvery)
-	mt.mw.lookupFailures.now = func() time.Time { return later }
+	clock = clock.Add(logging.ThrottleEvery)
 	mt.load(request(fan.Token))
 	if text := logs.String(); strings.Count(text, "session lookup failed") != 2 || !strings.Contains(text, "skipped=5") {
 		t.Errorf("log %q, want a second warning after 10 s, with skipped=5", text)

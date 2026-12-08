@@ -188,19 +188,20 @@ func (r *Repository) activeHoldID(ctx context.Context, userID, eventID int64) (i
 	return id, true, nil
 }
 
-// createHold starts an active hold lasting d from Postgres's now(). A fan
-// who already has an active hold for the event gets errActiveHoldExists;
-// the transaction is then aborted and must be rolled back.
-func (r *Repository) createHold(ctx context.Context, userID, eventID int64, d time.Duration) (id int64, expiresAt time.Time, err error) {
-	row, err := r.q.CreateHold(ctx, db.CreateHoldParams{UserID: userID, EventID: eventID, DurationMs: d.Milliseconds()})
+// createHold starts an active hold lasting d from Postgres's now(), a rush
+// hold when rush, and returns its ID, expires_at and created_at. A fan who
+// already has an active hold for the event gets errActiveHoldExists; the
+// transaction is then aborted and must be rolled back.
+func (r *Repository) createHold(ctx context.Context, userID, eventID int64, d time.Duration, rush bool) (id int64, expiresAt, createdAt time.Time, err error) {
+	row, err := r.q.CreateHold(ctx, db.CreateHoldParams{UserID: userID, EventID: eventID, DurationMs: d.Milliseconds(), Rush: rush})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "holds_one_active_per_user_event_idx" {
-		return 0, time.Time{}, errActiveHoldExists
+		return 0, time.Time{}, time.Time{}, errActiveHoldExists
 	}
 	if err != nil {
-		return 0, time.Time{}, fmt.Errorf("create hold: %w", err)
+		return 0, time.Time{}, time.Time{}, fmt.Errorf("create hold: %w", err)
 	}
-	return row.HoldID, row.ExpiresAt, nil
+	return row.HoldID, row.ExpiresAt, row.CreatedAt, nil
 }
 
 // ticketInSection is a ticket a hold claimed or freed, with its section:
@@ -315,6 +316,7 @@ type holdState struct {
 	EventID    int64
 	Status     string
 	ExpiresAt  time.Time
+	Rush       bool
 	PastExpiry bool // active and past expires_at, by Postgres's clock
 }
 
@@ -328,7 +330,7 @@ func (r *Repository) lockHold(ctx context.Context, holdID, userID int64) (holdSt
 	if err != nil {
 		return holdState{}, false, fmt.Errorf("lock hold: %w", err)
 	}
-	return holdState{ID: row.HoldID, EventID: row.EventID, Status: row.HoldStatus, ExpiresAt: row.ExpiresAt, PastExpiry: row.PastExpiry}, true, nil
+	return holdState{ID: row.HoldID, EventID: row.EventID, Status: row.HoldStatus, ExpiresAt: row.ExpiresAt, Rush: row.Rush, PastExpiry: row.PastExpiry}, true, nil
 }
 
 // hold reads one of the fan's holds without a lock, ok false when it
@@ -341,7 +343,17 @@ func (r *Repository) hold(ctx context.Context, holdID, userID int64) (holdState,
 	if err != nil {
 		return holdState{}, false, fmt.Errorf("get hold: %w", err)
 	}
-	return holdState{ID: row.HoldID, EventID: row.EventID, Status: row.HoldStatus, ExpiresAt: row.ExpiresAt, PastExpiry: row.PastExpiry}, true, nil
+	return holdState{ID: row.HoldID, EventID: row.EventID, Status: row.HoldStatus, ExpiresAt: row.ExpiresAt, Rush: row.Rush, PastExpiry: row.PastExpiry}, true, nil
+}
+
+// eventInRushPeriod is rush's time rule: whether a sale window of the
+// event opened less than period ago, by Postgres's clock.
+func (r *Repository) eventInRushPeriod(ctx context.Context, eventID int64, period time.Duration) (bool, error) {
+	in, err := r.q.EventInRushPeriod(ctx, db.EventInRushPeriodParams{EventID: eventID, PeriodMs: period.Milliseconds()})
+	if err != nil {
+		return false, fmt.Errorf("rush time rule: %w", err)
+	}
+	return in, nil
 }
 
 // holdTicketIDs returns the IDs of the hold's tickets, sorted.

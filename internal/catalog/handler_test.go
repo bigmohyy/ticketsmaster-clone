@@ -57,8 +57,9 @@ func TestGetEventResponse(t *testing.T) {
 		},
 		Performers: []Performer{{ID: 1, Name: "Band"}},
 		// No matches: must still be sent as [], not null.
-		Releases: []ReleaseStock{stock(1, 12950, 3)},
-		Windows:  []SaleWindow{public(1, days(-1), days(30))},
+		Releases:  []ReleaseStock{stock(1, 12950, 3)},
+		Windows:   []SaleWindow{public(1, days(-1), days(30))},
+		HoldTerms: &HoldTerms{Rush: true, Duration: 5 * time.Minute},
 	}}
 
 	rec := serve(t, f, "/events/1")
@@ -81,10 +82,25 @@ func TestGetEventResponse(t *testing.T) {
 		"max_price":   float64(12950),
 		"presale_at":  nil,
 		"starts_at":   "2027-01-30T00:30:00Z",
+		// How a hold created now would be (4.2).
+		"rush":                  true,
+		"hold_duration_seconds": float64(300),
 	}
 	for key, value := range want {
 		if body[key] != value {
 			t.Errorf("%s = %#v, want %#v", key, body[key], value)
+		}
+	}
+	// Unknown terms (the lookup failed) go out as null.
+	f.data.HoldTerms = nil
+	rec = serve(t, f, "/events/1")
+	var unknown map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &unknown); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("unknown terms: %d, %v", rec.Code, err)
+	}
+	for _, key := range []string{"rush", "hold_duration_seconds"} {
+		if v, ok := unknown[key]; !ok || v != nil {
+			t.Errorf("unknown terms: %s = %#v (present %v); want null", key, v, ok)
 		}
 	}
 	if matches, ok := body["matches"].([]any); !ok || len(matches) != 0 {

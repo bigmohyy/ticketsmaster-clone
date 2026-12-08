@@ -6,6 +6,7 @@ package auth
 
 import (
 	"errors"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"testing"
@@ -42,7 +43,7 @@ func testTx(t *testing.T) pgx.Tx {
 func createDBUser(t *testing.T, tx pgx.Tx) int64 {
 	t.Helper()
 	u, err := db.New(tx).CreateUser(ctx, db.CreateUserParams{
-		Email:        "sessions-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
+		Email:        "sessions-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + "@test.invalid",
 		PasswordHash: "stored-hash", FirstName: "Session", LastName: "Test",
 	})
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
 // Currency is the currency of every price. USD only for now, like the
@@ -45,13 +46,26 @@ var (
 type HoldPolicy struct {
 	// Duration is how long a hold lasts (HOLD_DURATION).
 	Duration time.Duration
+	// RushDuration is how long a hold created in rush lasts, at most
+	// Duration (HOLD_DURATION_RUSH; see rush.go).
+	RushDuration time.Duration
+	// RushRate is how many distinct fans creating a hold for one event
+	// within a minute turn rush on (HOLD_RUSH_RATE).
+	RushRate int
+	// RushPeriod is the time rule: an event with a window opened less than
+	// this ago is in rush (HOLD_RUSH_PERIOD).
+	RushPeriod time.Duration
 }
 
 // Service runs the holds' business rules.
 type Service struct {
 	repo   *Repository
+	cache  RushCache // nil without Redis: rush's time rule alone
 	policy HoldPolicy
-	hooks  testHooks // its functions are unset in production
+	// The cache's failures, each kind logged at most once per 10 s on its
+	// own, so one kind failing doesn't hide another (decided 2026-12-08).
+	rushReadFailures, rushCountFailures, rushWriteFailures *logging.Throttled
+	hooks                                                  testHooks // its functions are unset in production
 }
 
 // testHooks are points in UpdateHold and CreateHold where a test can make
@@ -80,15 +94,25 @@ func (testHooks) run(hook func()) {
 	}
 }
 
-// NewService returns a holds service. Every hold lasts policy.Duration.
-func NewService(repo *Repository, policy HoldPolicy) (*Service, error) {
+// NewService returns a holds service. A hold lasts policy.Duration, or
+// policy.RushDuration when its event is in rush (rush.go). cache is the
+// cache Redis, or nil (a nil interface, never a nil *cache.Redis) without
+// one: rush's time rule then decides alone.
+func NewService(repo *Repository, cache RushCache, policy HoldPolicy) (*Service, error) {
 	if repo == nil {
 		return nil, errors.New("checkout: a repository is required")
 	}
-	if policy.Duration <= 0 {
-		return nil, errors.New("checkout: the hold duration must be more than 0")
+	if policy.Duration <= 0 || policy.RushDuration <= 0 || policy.RushDuration > policy.Duration {
+		return nil, errors.New("checkout: hold durations must be more than 0, the rush one no longer")
 	}
-	return &Service{repo: repo, policy: policy}, nil
+	if policy.RushRate < 1 || policy.RushPeriod <= 0 {
+		return nil, errors.New("checkout: the rush rate must be at least 1 and the rush period more than 0")
+	}
+	return &Service{repo: repo, cache: cache, policy: policy,
+		rushReadFailures:  logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		rushCountFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		rushWriteFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
+	}, nil
 }
 
 // Hold is a fan's hold as the API shows it.
@@ -97,6 +121,7 @@ type Hold struct {
 	EventID   int64
 	Status    string
 	ExpiresAt time.Time
+	Rush      bool         // created in rush, so it lasts the rush length
 	Tickets   []HoldTicket // sorted by ticket ID
 }
 
@@ -151,15 +176,20 @@ type CreateHoldInput struct {
 //     after (a double submit of the same fan waits on the unique index
 //     while the first POST finishes, at most REQUEST_TIMEOUT, then gets
 //     409 hold_exists naming it), re-reads the open windows and the code
-//     (4) and recounts (5), so the checks before it may only refuse (a change another session committed before these reads
-//     is seen; only time passing is judged at the transaction's start,
-//     Postgres's now(), like every hold time); then it claims the
+//     (4) and recounts (5), so the checks before it may only refuse (a
+//     change another session committed before these reads is seen; only
+//     time passing is judged at the transaction's start, Postgres's now(),
+//     like every hold time); then it claims the
 //     tickets, each only while still in the release whose windows were
 //     checked and with a seat in the event's layout, all or nothing: any
 //     ticket taken or moved → 409 tickets_unavailable, listed.
 //
-// Anti-spinning, the presale lockout, rush and the cache come in later
-// build steps (4.11).
+// Between 5 and 6, the hold's length is chosen (rush.go): the rush length
+// when the event is in rush, fixed then. After 6 commits, the fan counts
+// toward the event's rush (distinct fans who created a hold this minute).
+//
+// Anti-spinning, the presale lockout and the cache come in later build
+// steps (4.11).
 func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, error) {
 	ids := slices.Sorted(slices.Values(in.TicketIDs))
 
@@ -199,7 +229,17 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 		return Hold{}, errTicketLimitExceeded
 	}
 
-	return s.claim(ctx, in, ids, tickets)
+	rush, err := s.inRush(ctx, in.EventID)
+	if err != nil {
+		return Hold{}, err
+	}
+	hold, createdAt, err := s.claim(ctx, in, ids, tickets, rush)
+	if err != nil {
+		return Hold{}, err
+	}
+	// Only a hold that committed counts toward rush (decided 2026-12-06).
+	s.countForRush(ctx, in.EventID, in.UserID, createdAt)
+	return hold, nil
 }
 
 // checkEventForNewHold checks the event of a new hold for n tickets: it
@@ -341,12 +381,12 @@ func normalizePresaleCode(code string) string {
 }
 
 // claim re-checks the event, the windows and the ticket limit, then
-// creates the hold and claims the tickets (ids, sorted by ID; tickets as
-// requestedTickets read them), in one transaction: all or nothing.
-func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, tickets []requestedTicket) (Hold, error) {
+// creates the hold (a rush hold when rush) and claims the tickets (ids,
+// sorted by ID; tickets as requestedTickets read them), in one
+// transaction: all or nothing. createdAt is the hold's created_at.
+func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, tickets []requestedTicket, rush bool) (hold Hold, createdAt time.Time, err error) {
 	userID, eventID := in.UserID, in.EventID
-	var hold Hold
-	err := s.inTx(ctx, func(tx *Repository) error {
+	err = s.inTx(ctx, func(tx *Repository) error {
 		s.hooks.run(s.hooks.beforeCreate)
 		event, ok, err := tx.eventForHold(ctx, eventID)
 		if err != nil {
@@ -360,7 +400,7 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		// unique index until the first finishes (at most REQUEST_TIMEOUT),
 		// then gets 409 hold_exists naming that hold, not a refusal
 		// counted or checked alongside the first one.
-		holdID, expiresAt, err := tx.createHold(ctx, userID, eventID, s.policy.Duration)
+		holdID, expiresAt, created, err := tx.createHold(ctx, userID, eventID, s.holdLength(rush), rush)
 		if err != nil {
 			return err
 		}
@@ -388,7 +428,8 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		if err != nil {
 			return err
 		}
-		hold = Hold{ID: holdID, EventID: eventID, Status: statusActive, ExpiresAt: expiresAt, Tickets: tickets}
+		hold = Hold{ID: holdID, EventID: eventID, Status: statusActive, ExpiresAt: expiresAt, Rush: rush, Tickets: tickets}
+		createdAt = created
 		return nil
 	})
 	if errors.Is(err, errActiveHoldExists) {
@@ -396,18 +437,18 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		// transaction committed after our stale-hold check).
 		id, ok, lookupErr := s.repo.activeHoldID(ctx, userID, eventID)
 		if lookupErr != nil {
-			return Hold{}, lookupErr
+			return Hold{}, time.Time{}, lookupErr
 		}
 		if !ok {
 			// That hold ended again meanwhile: rare; the fan retries.
-			return Hold{}, errHoldExists
+			return Hold{}, time.Time{}, errHoldExists
 		}
-		return Hold{}, errHoldExists.WithDetails(map[string]any{"hold_id": id})
+		return Hold{}, time.Time{}, errHoldExists.WithDetails(map[string]any{"hold_id": id})
 	}
 	if err != nil {
-		return Hold{}, err
+		return Hold{}, time.Time{}, err
 	}
-	return hold, nil
+	return hold, createdAt, nil
 }
 
 // GetHold returns one of the fan's holds (GET /holds/{hold_id}): 404 when
@@ -433,7 +474,7 @@ func (s *Service) GetHold(ctx context.Context, userID, holdID int64) (Hold, erro
 		if err != nil {
 			return err
 		}
-		hold = Hold{ID: h.ID, EventID: h.EventID, Status: h.Status, ExpiresAt: h.ExpiresAt, Tickets: tickets}
+		hold = Hold{ID: h.ID, EventID: h.EventID, Status: h.Status, ExpiresAt: h.ExpiresAt, Rush: h.Rush, Tickets: tickets}
 		return nil
 	})
 	return hold, err

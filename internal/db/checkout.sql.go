@@ -217,12 +217,13 @@ func (q *Queries) CountTicketsTowardLimit(ctx context.Context, arg CountTicketsT
 
 const createHold = `-- name: CreateHold :one
 INSERT INTO
-  holds (user_id, event_id, expires_at)
+  holds (user_id, event_id, expires_at, rush)
 VALUES
   (
     $1,
     $2,
-    now() + $3::bigint * interval '1 millisecond'
+    now() + $3::bigint * interval '1 millisecond',
+    $4
   )
 RETURNING
   hold_id,
@@ -234,6 +235,7 @@ type CreateHoldParams struct {
 	UserID     int64
 	EventID    int64
 	DurationMs int64
+	Rush       bool
 }
 
 type CreateHoldRow struct {
@@ -242,12 +244,18 @@ type CreateHoldRow struct {
 	CreatedAt time.Time
 }
 
-// CreateHold starts an active hold lasting duration_ms from now. The
-// unique index holds_one_active_per_user_event_idx refuses a second active
-// hold for the same fan and event: a racing POST gets a unique violation,
+// CreateHold starts an active hold lasting duration_ms from now, rush when
+// it was created in rush (its length is then the rush one). The unique
+// index holds_one_active_per_user_event_idx refuses a second active hold
+// for the same fan and event: a racing POST gets a unique violation,
 // answered 409 hold_exists. Its length is fixed here, in Postgres.
 func (q *Queries) CreateHold(ctx context.Context, arg CreateHoldParams) (CreateHoldRow, error) {
-	row := q.db.QueryRow(ctx, createHold, arg.UserID, arg.EventID, arg.DurationMs)
+	row := q.db.QueryRow(ctx, createHold,
+		arg.UserID,
+		arg.EventID,
+		arg.DurationMs,
+		arg.Rush,
+	)
 	var i CreateHoldRow
 	err := row.Scan(&i.HoldID, &i.ExpiresAt, &i.CreatedAt)
 	return i, err
@@ -278,6 +286,40 @@ func (q *Queries) EndHold(ctx context.Context, arg EndHoldParams) (int64, error)
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const eventInRushPeriod = `-- name: EventInRushPeriod :one
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      releases r
+      JOIN release_windows w ON w.release_id = r.release_id
+    WHERE
+      r.event_id = $1
+      AND w.starts_at <= now()
+      AND w.starts_at > now() - $2::bigint * interval '1 millisecond'
+  )::boolean AS in_period
+`
+
+type EventInRushPeriodParams struct {
+	EventID  int64
+	PeriodMs int64
+}
+
+// EventInRushPeriod is rush's time rule (Step 4 design 4.2): whether any
+// sale window of the event, public or presale, opened less than period_ms
+// ago (starts_at <= now() < starts_at + period), by Postgres's clock like
+// every hold time. The same rule for a new hold and for the event page
+// (decided 2026-12-05): the event's windows, not only the held tickets'.
+// A window that has already closed still counts during its period: the
+// rush it started is not over because a short presale ended.
+func (q *Queries) EventInRushPeriod(ctx context.Context, arg EventInRushPeriodParams) (bool, error) {
+	row := q.db.QueryRow(ctx, eventInRushPeriod, arg.EventID, arg.PeriodMs)
+	var in_period bool
+	err := row.Scan(&in_period)
+	return in_period, err
 }
 
 const freeAllHoldTickets = `-- name: FreeAllHoldTickets :many
@@ -463,6 +505,7 @@ SELECT
   event_id,
   hold_status,
   expires_at,
+  rush,
   (
     hold_status = 'active'
     AND expires_at <= now()
@@ -484,6 +527,7 @@ type GetHoldRow struct {
 	EventID    int64
 	HoldStatus string
 	ExpiresAt  time.Time
+	Rush       bool
 	PastExpiry bool
 }
 
@@ -499,6 +543,7 @@ func (q *Queries) GetHold(ctx context.Context, arg GetHoldParams) (GetHoldRow, e
 		&i.EventID,
 		&i.HoldStatus,
 		&i.ExpiresAt,
+		&i.Rush,
 		&i.PastExpiry,
 	)
 	return i, err
@@ -718,6 +763,7 @@ SELECT
   hold_status,
   expires_at,
   ended_at,
+  rush,
   (
     hold_status = 'active'
     AND expires_at <= now()
@@ -741,6 +787,7 @@ type LockHoldRow struct {
 	HoldStatus string
 	ExpiresAt  time.Time
 	EndedAt    *time.Time
+	Rush       bool
 	PastExpiry bool
 }
 
@@ -756,6 +803,7 @@ func (q *Queries) LockHold(ctx context.Context, arg LockHoldParams) (LockHoldRow
 		&i.HoldStatus,
 		&i.ExpiresAt,
 		&i.EndedAt,
+		&i.Rush,
 		&i.PastExpiry,
 	)
 	return i, err

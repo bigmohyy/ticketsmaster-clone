@@ -81,6 +81,7 @@ type Hold struct {
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	EndedAt    *time.Time
+	Rush       bool
 }
 
 type Layout struct {

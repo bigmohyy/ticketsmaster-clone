@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"sync"
@@ -35,7 +36,7 @@ type holdFixture struct {
 func createHoldFixture(t *testing.T, conn db.DBTX, seats int) holdFixture {
 	t.Helper()
 	ctx := context.Background()
-	tag := "hold" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	tag := "hold" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
 	_, err := conn.Exec(ctx, fmt.Sprintf(`
 INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('%[1]s', '%[1]s@org.example', 'x');
 INSERT INTO cities (city_name, country) VALUES ('%[1]s', 'Testland');

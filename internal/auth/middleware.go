@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
@@ -31,16 +32,16 @@ type Middleware struct {
 	sessions *Sessions
 	// lookupFailures logs failed lookups at most every 10 s: during an
 	// outage, every request with a cookie fails the same way.
-	lookupFailures *throttledLog
+	lookupFailures *logging.Throttled
 	// overReadCap logs requests refused by the read cap at most every 10 s:
 	// someone replaying tokens while the cache is down sends many.
-	overReadCap *throttledLog
+	overReadCap *logging.Throttled
 }
 
 // NewMiddleware returns the session middleware.
 func NewMiddleware(sessions *Sessions) *Middleware {
 	return &Middleware{sessions: sessions,
-		lookupFailures: newThrottledLog(throttledLogEvery), overReadCap: newThrottledLog(throttledLogEvery)}
+		lookupFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), overReadCap: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 }
 
 // LoadSession finds the session the request's cookie leads to and puts the
@@ -109,13 +110,13 @@ func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 		case errors.Is(err, ErrNoSession):
 			next.ServeHTTP(w, r)
 		case errors.As(err, &overCap):
-			m.overReadCap.warn(r.Context(), "session reads over the per-user cap; the request goes on as anonymous",
+			m.overReadCap.Warn(r.Context(), "session reads over the per-user cap; the request goes on as anonymous",
 				"rule", sessionReadsRule, "user_id", overCap.userID)
 			ctx := context.WithValue(r.Context(), overReadCapKey, overCap.retryAfter)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		case err != nil:
 			if r.Context().Err() == nil { // not just the client going away
-				m.lookupFailures.warn(r.Context(), "session lookup failed; the request goes on as anonymous", "error", err)
+				m.lookupFailures.Warn(r.Context(), "session lookup failed; the request goes on as anonymous", "error", err)
 			}
 			ctx := context.WithValue(r.Context(), lookupFailedKey, true)
 			next.ServeHTTP(w, r.WithContext(ctx))

@@ -3,6 +3,7 @@ package cache_test
 import (
 	"context"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -96,7 +97,7 @@ func TestRedisSetGetAndExpiry(t *testing.T) {
 	c := newTestRedis(t)
 	ctx := context.Background()
 	// A unique key, so parallel or repeated runs never see each other's data.
-	key := "test:cache:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	key := "test:cache:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
 
 	if _, found, err := c.Get(ctx, key); err != nil || found {
 		t.Fatalf("Get before Set: found=%v err=%v, want a miss", found, err)
@@ -119,7 +120,7 @@ func TestRedisSetGetAndExpiry(t *testing.T) {
 func TestRedisSetManyStoresEveryKey(t *testing.T) {
 	c := newTestRedis(t)
 	ctx := context.Background()
-	prefix := "test:cache:many:" + strconv.FormatInt(time.Now().UnixNano(), 10) + ":"
+	prefix := "test:cache:many:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + ":"
 	values := map[string][]byte{prefix + "a": []byte("1"), prefix + "b": []byte("2"), prefix + "c": []byte("3")}
 
 	if err := c.SetMany(ctx, values, time.Minute); err != nil {
@@ -191,7 +192,8 @@ func TestStuckRedisCallsStopAtTheirOwnDeadline(t *testing.T) {
 func TestRedisTTL(t *testing.T) {
 	c := newTestRedis(t)
 	ctx := context.Background()
-	key := "test:cache:ttl:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	key := "test:cache:ttl:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
+	t.Cleanup(func() { _ = c.Delete(context.Background(), key) })
 
 	if _, found, err := c.TTL(ctx, key); err != nil || found {
 		t.Fatalf("TTL of a missing key: found=%v err=%v, want not found", found, err)
@@ -208,7 +210,7 @@ func TestRedisTTL(t *testing.T) {
 func TestRedisDelete(t *testing.T) {
 	c := newTestRedis(t)
 	ctx := context.Background()
-	prefix := "test:cache:delete:" + strconv.FormatInt(time.Now().UnixNano(), 10) + ":"
+	prefix := "test:cache:delete:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + ":"
 	a, b, missing := prefix+"a", prefix+"b", prefix+"never-set"
 	for _, key := range []string{a, b} {
 		if err := c.Set(ctx, key, []byte("v"), time.Minute); err != nil {
@@ -247,6 +249,10 @@ func TestRedisErrorsNameNoKey(t *testing.T) {
 		"SetNX":   func() error { _, err := c.SetNX(ctx, key, []byte("v"), time.Minute); return err },
 		"Delete":  func() error { return c.Delete(ctx, key) },
 		"TTL":     func() error { _, _, err := c.TTL(ctx, key); return err },
+		"CountDistinct": func() error {
+			_, _, _, err := c.CountDistinct(ctx, key, "1", time.Minute, key+":flag")
+			return err
+		},
 	}
 	for name, call := range calls {
 		err := call()
@@ -260,11 +266,43 @@ func TestRedisErrorsNameNoKey(t *testing.T) {
 	}
 }
 
+// CountDistinct counts each member once, gives a new key its expiry once
+// (a later add doesn't push it back), and reports the flag key's time
+// left: none while missing, about its TTL once set.
+func TestRedisCountDistinct(t *testing.T) {
+	c := newTestRedis(t)
+	ctx := context.Background()
+	key := "test:cache:distinct:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
+	flag := key + ":flag"
+	t.Cleanup(func() { _ = c.Delete(context.Background(), key, flag) })
+
+	if n, _, found, err := c.CountDistinct(ctx, key, "1", time.Minute, flag); err != nil || n != 1 || found {
+		t.Fatalf("first add = %d, %v, %v; want 1, no flag", n, found, err)
+	}
+	first, _, err := c.TTL(ctx, key)
+	if err != nil || first <= 0 || first > time.Minute {
+		t.Fatalf("TTL after the first add = %s, %v; want up to a minute", first, err)
+	}
+	time.Sleep(1100 * time.Millisecond) // TTL has whole seconds
+	if n, _, _, err := c.CountDistinct(ctx, key, "1", time.Minute, flag); err != nil || n != 1 {
+		t.Errorf("the same member again = %d, %v; want still 1", n, err)
+	}
+	if err := c.Set(ctx, flag, []byte("1"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n, left, found, err := c.CountDistinct(ctx, key, "2", time.Minute, flag); err != nil || n != 2 || !found || left <= 59*time.Second || left > time.Minute {
+		t.Fatalf("a second member = %d, %s, %v, %v; want 2, the flag with about a minute left", n, left, found, err)
+	}
+	if left, _, err := c.TTL(ctx, key); err != nil || left >= first {
+		t.Errorf("TTL after later adds = %s (first %s), %v; want it not pushed back", left, first, err)
+	}
+}
+
 // SetNX writes only into an empty key, and never overwrites.
 func TestRedisSetNX(t *testing.T) {
 	c := newTestRedis(t)
 	ctx := context.Background()
-	key := "test:cache:setnx:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	key := "test:cache:setnx:" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
 	t.Cleanup(func() { _ = c.Delete(context.Background(), key) })
 
 	if stored, err := c.SetNX(ctx, key, []byte("first"), time.Minute); err != nil || !stored {

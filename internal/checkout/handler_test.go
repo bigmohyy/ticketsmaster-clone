@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -118,7 +119,7 @@ func TestHoldEndpoints(t *testing.T) {
 		created.Tickets[0].TicketID != f.tickets[0] || created.Tickets[0].Price != 5000 || created.ExpiresAt.Location().String() != "UTC" {
 		t.Errorf("POST body = %s", rec.Body)
 	}
-	for _, key := range []string{`"hold_id":`, `"event_id":`, `"expires_at":"`, `"section":{"section_id":`, `"name":"S"`, `"row":"A"`, `"number":"1"`, `"price":5000`, `"release":{"release_id":`, `"type":"standard"`} {
+	for _, key := range []string{`"hold_id":`, `"event_id":`, `"expires_at":"`, `"rush":false`, `"section":{"section_id":`, `"name":"S"`, `"row":"A"`, `"number":"1"`, `"price":5000`, `"release":{"release_id":`, `"type":"standard"`} {
 		if !strings.Contains(rec.Body.String(), key) {
 			t.Errorf("POST body %s; want %s in it", rec.Body, key)
 		}
@@ -299,6 +300,37 @@ func TestHoldBodyLimit(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	if _, err := httpx.DecodeJSONMax[updateHoldRequest](httptest.NewRecorder(), req, maxBodyBytes); err != nil {
 		t.Errorf("the largest valid body (%d bytes): %v; want accepted", len(largest), err)
+	}
+}
+
+// A rush hold says so over HTTP: "rush": true in POST's 201 and in GET's
+// 200 (the event's window opened just now: the time rule).
+func TestHoldEndpointsSayRush(t *testing.T) {
+	tx := testTx(t)
+	f := newFixture(t, tx, 1)
+	f.openWindowAgo(t, tx, time.Second, time.Hour, "")
+	fan := f.user(t, tx, "fan")
+	h := NewHandler(newTestService(t, tx))
+	router := chi.NewRouter()
+	router.Post("/api/v1/holds", h.CreateHold)
+	router.Get("/api/v1/holds/{hold_id}", h.GetHold)
+	send := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req = req.WithContext(reqctx.WithUserID(req.Context(), fan))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := send(http.MethodPost, "/api/v1/holds", `{"event_id":`+strconv.FormatInt(f.eventID, 10)+`,"ticket_ids":[`+strconv.FormatInt(f.tickets[0], 10)+`]}`)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"rush":true`) {
+		t.Fatalf("POST: %d %s; want 201 with \"rush\":true", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodGet, rec.Header().Get("Location"), ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rush":true`) {
+		t.Errorf("GET: %d %s; want 200 with \"rush\":true", rec.Code, rec.Body)
 	}
 }
 

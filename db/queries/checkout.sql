@@ -28,6 +28,7 @@ SELECT
   hold_status,
   expires_at,
   ended_at,
+  rush,
   (
     hold_status = 'active'
     AND expires_at <= now()
@@ -56,17 +57,19 @@ WHERE
 FOR UPDATE;
 
 -- name: CreateHold :one
--- CreateHold starts an active hold lasting duration_ms from now. The
--- unique index holds_one_active_per_user_event_idx refuses a second active
--- hold for the same fan and event: a racing POST gets a unique violation,
+-- CreateHold starts an active hold lasting duration_ms from now, rush when
+-- it was created in rush (its length is then the rush one). The unique
+-- index holds_one_active_per_user_event_idx refuses a second active hold
+-- for the same fan and event: a racing POST gets a unique violation,
 -- answered 409 hold_exists. Its length is fixed here, in Postgres.
 INSERT INTO
-  holds (user_id, event_id, expires_at)
+  holds (user_id, event_id, expires_at, rush)
 VALUES
   (
     sqlc.arg (user_id),
     sqlc.arg (event_id),
-    now() + sqlc.arg (duration_ms)::bigint * interval '1 millisecond'
+    now() + sqlc.arg (duration_ms)::bigint * interval '1 millisecond',
+    sqlc.arg (rush)
   )
 RETURNING
   hold_id,
@@ -389,6 +392,27 @@ ORDER BY
 LIMIT
   1;
 
+-- name: EventInRushPeriod :one
+-- EventInRushPeriod is rush's time rule (Step 4 design 4.2): whether any
+-- sale window of the event, public or presale, opened less than period_ms
+-- ago (starts_at <= now() < starts_at + period), by Postgres's clock like
+-- every hold time. The same rule for a new hold and for the event page
+-- (decided 2026-12-05): the event's windows, not only the held tickets'.
+-- A window that has already closed still counts during its period: the
+-- rush it started is not over because a short presale ended.
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      releases r
+      JOIN release_windows w ON w.release_id = r.release_id
+    WHERE
+      r.event_id = sqlc.arg (event_id)
+      AND w.starts_at <= now()
+      AND w.starts_at > now() - sqlc.arg (period_ms)::bigint * interval '1 millisecond'
+  )::boolean AS in_period;
+
 -- name: GetEventForHold :one
 -- GetEventForHold returns what POST /holds checks about an event: its
 -- status (a draft is hidden like a missing event, a cancelled one is not on
@@ -411,6 +435,7 @@ SELECT
   event_id,
   hold_status,
   expires_at,
+  rush,
   (
     hold_status = 'active'
     AND expires_at <= now()

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
@@ -81,7 +82,7 @@ type readLimitedStore struct {
 	limiter ratelimit.Limiter
 	rule    ratelimit.Rule
 	// failures logs limiter failures at most every 10 s.
-	failures *throttledLog
+	failures *logging.Throttled
 }
 
 func newReadLimitedStore(next sessionStore, limit SessionReadLimit) (*readLimitedStore, error) {
@@ -94,7 +95,7 @@ func newReadLimitedStore(next sessionStore, limit SessionReadLimit) (*readLimite
 		return nil, fmt.Errorf("auth: the session read limit must allow at least 1 per positive duration, got %s", rule)
 	}
 	return &readLimitedStore{sessionStore: next, limiter: limit.Limiter, rule: rule,
-		failures: newThrottledLog(throttledLogEvery)}, nil
+		failures: logging.NewThrottled(logging.ThrottleEvery, time.Now)}, nil
 }
 
 // get counts one read for userID, then reads the session from next. Over
@@ -123,7 +124,7 @@ func (l *readLimitedStore) get(ctx context.Context, tokenHash []byte, userID int
 	}
 	switch {
 	case err != nil:
-		l.failures.warn(ctx, "session read limiter failed; reading the session anyway", "error", err)
+		l.failures.Warn(ctx, "session read limiter failed; reading the session anyway", "error", err)
 	case !res.Allowed:
 		return Session{}, &tooManyReadsError{userID: userID, retryAfter: res.RetryAfter}
 	}

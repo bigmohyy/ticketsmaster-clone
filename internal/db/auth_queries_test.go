@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strconv"
@@ -53,7 +54,7 @@ func testTxQueries(t *testing.T) *db.Queries {
 
 // testEmail is an address no real account uses (.invalid is reserved).
 func testEmail(name string) string {
-	return name + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid"
+	return name + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + "@test.invalid"
 }
 
 func createTestUser(t *testing.T, q *db.Queries, name string) db.CreateUserRow {
@@ -383,7 +384,7 @@ func TestCreateSessionWaitsForAPasswordChange(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
 	})
-	token := "change-race-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	token := "change-race-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
 
 	// The password change, not committed yet.
 	change, err := pool.Begin(ctx)
@@ -457,7 +458,7 @@ func TestDeleteExpiredSessionsSparesASessionExtendedMeanwhile(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
 	})
-	token := "slide-race-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	token := "slide-race-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
 	createTestSession(t, q, u.UserID, token, time.Minute, 2*time.Hour) // expires at base+1m
 
 	// A request extends the session to base+1h, in a transaction that is
@@ -634,7 +635,7 @@ func TestCreateSessionWaitsForChangeUserPassword(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE user_id = $1", u.UserID) // sessions cascade
 	})
-	token := "change-order-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	token := "change-order-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36)
 
 	change, err := pool.Begin(ctx)
 	if err != nil {

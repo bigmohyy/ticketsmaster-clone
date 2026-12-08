@@ -8,6 +8,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"strconv"
@@ -70,7 +71,7 @@ func (st serviceTest) attemptsSoFar(t *testing.T, email, client string) int {
 }
 
 func uniqueEmail(name string) string {
-	return name + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid"
+	return name + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + "@test.invalid"
 }
 
 func (st serviceTest) signup(t *testing.T, email string) LoggedIn {

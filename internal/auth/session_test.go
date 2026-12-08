@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
@@ -145,7 +146,7 @@ func (f *fakeStore) count(op string) int {
 func newTestSessions(store sessionStore, cache *fakeSessionCache, lifetime SessionLifetime) (*Sessions, *testClock) {
 	clock := &testClock{t: t0}
 	s := &Sessions{store: store, lifetime: lifetime, tokens: testTokens, now: clock.now,
-		slideFailures: newThrottledLog(throttledLogEvery), mismatches: newThrottledLog(throttledLogEvery)}
+		slideFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), mismatches: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 	if cache != nil {
 		cached := newCachedSessionStore(store, cache)
 		s.store, s.markDeleted = cached, cached.markDeleted

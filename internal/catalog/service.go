@@ -305,6 +305,7 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 		Event:      data.Event,
 		Performers: data.Performers,
 		Matches:    data.Matches,
+		HoldTerms:  data.HoldTerms,
 	}
 	page.OnSaleAt, page.PresaleAt = saleDates(data.Windows)
 	page.MinPriceCents, page.MaxPriceCents = priceRange(data.Releases, data.Windows, now)

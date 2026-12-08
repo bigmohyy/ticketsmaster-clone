@@ -185,6 +185,10 @@ type eventResponse struct {
 	Currency    string              `json:"currency"`
 	MinPrice    *int64              `json:"min_price"` // cents
 	MaxPrice    *int64              `json:"max_price"` // cents
+	// Rush and HoldDurationSeconds: how a hold created now would be (4.2);
+	// null when the lookup failed.
+	Rush                *bool `json:"rush"`
+	HoldDurationSeconds *int  `json:"hold_duration_seconds"`
 }
 
 type venueResponse struct {
@@ -249,6 +253,10 @@ func newEventResponse(p EventPage) eventResponse {
 		Currency:   Currency,
 		MinPrice:   p.MinPriceCents,
 		MaxPrice:   p.MaxPriceCents,
+	}
+	if p.HoldTerms != nil { // copies: the page's data is shared (micro-cache)
+		rush, seconds := p.HoldTerms.Rush, int(p.HoldTerms.Duration/time.Second)
+		resp.Rush, resp.HoldDurationSeconds = &rush, &seconds
 	}
 	for _, a := range p.Performers {
 		resp.Performers = append(resp.Performers, performerResponse{ArtistID: a.ID, Name: a.Name})

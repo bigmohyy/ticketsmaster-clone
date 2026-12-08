@@ -128,6 +128,40 @@ func (r *Redis) SetMany(ctx context.Context, values map[string][]byte, ttl time.
 	return nil
 }
 
+// CountDistinct adds member to the HyperLogLog at key and returns how
+// many distinct members it holds (PFCOUNT: an estimate within about 1%),
+// and how long flagKey has left before it expires (found false when there
+// is no such key; a key with no expiry counts as found, with the longest
+// possible time left), in one round trip. A key that didn't exist expires
+// after ttl (EXPIRE NX: later adds never push its expiry back, so it
+// covers a fixed window). The add and the expiry run in one MULTI/EXEC, so
+// a key is never left without its expiry.
+func (r *Redis) CountDistinct(ctx context.Context, key, member string, ttl time.Duration, flagKey string) (count int64, flagLeft time.Duration, flagFound bool, err error) {
+	ctx, cancel := withTimeout(ctx, opTimeout)
+	defer cancel()
+
+	var total *redis.IntCmd
+	var left *redis.DurationCmd
+	_, err = r.client.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.PFAdd(ctx, key, member)
+		p.ExpireNX(ctx, key, ttl)
+		total = p.PFCount(ctx, key)
+		left = p.PTTL(ctx, flagKey)
+		return nil
+	})
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("redis count distinct: %w", err)
+	}
+	switch d := left.Val(); d {
+	case -2: // no such key (go-redis returns Redis's -2 as is)
+		return total.Val(), 0, false, nil
+	case -1: // no expiry
+		return total.Val(), time.Duration(math.MaxInt64), true, nil
+	default:
+		return total.Val(), d, true, nil
+	}
+}
+
 // Delete removes keys, in one command (one round trip however many keys).
 // Keys that don't exist are fine: deleting is "make sure it is gone". The
 // error names how many keys, not which: a key can contain an identifier,

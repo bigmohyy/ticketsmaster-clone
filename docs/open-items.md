@@ -2,7 +2,7 @@
 
 One running list of everything still open: review findings not fixed yet, deferred work, and open design decisions. Updated every review round, so nothing gets dropped. Design questions themselves are argued in `docs/api-design.md` ("Open decisions"); this list only tracks them.
 
-Last updated: 2026-12-05 (step 4, build step 3: fifth review fixes done).
+Last updated: 2026-12-08 (step 4, build step 4: rush, third review fixes done; committing, then build step 5).
 
 ## Review findings, not fixed yet
 
@@ -19,12 +19,13 @@ Last updated: 2026-12-05 (step 4, build step 3: fifth review fixes done).
 | Measure `redis-limits`' real key rate and size it again | Phase 2, with k6 | Decision 8's ~215 MB assumed the global limit caps new keys at 1000/s; it runs after `ClientLimit`, so it doesn't (noted 2026-11-29). |
 | Alert when `redis-limits` nears its `maxmemory` | Phase 2 | Sized at 512mb (decision 8). The running dev container keeps 256mb until `docker compose up -d` recreates it. |
 | End-to-end test: `run()` refactor and a real-server test | Phase 2 | The owner writes the cases. |
-| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11); next: build step 4 (rush). |
+| Step 4: holds and their expiry job | In progress | The full plan, agreed 2026-12-03: `docs/api-design.md` "Step 4 design" (4.1-4.11). Build step 1 (migration, queries, race tests) ✓, build step 2 (`POST`, `GET`, `DELETE /holds`) ✓ (calls reviewed), build step 3 (`PATCH /holds`) ✓ after six review rounds, 2026-12-03 to 2026-12-05 (each listed in 4.11), build step 4 (rush) ✓ after three review rounds (2026-12-06 to 2026-12-08); next: build step 5 (the expiry worker and cache clearing). |
 | A test that freeing a hold's tickets never touches a sold ticket | Before step 5 | `FreeAllHoldTickets` and `FreeHoldTickets` free only `held` tickets; once conversion exists (the webhook marks tickets `sold`), prove a sold ticket keeps its owner and status when its old hold is freed or expired. |
 | Migrations on a large live table: the `NOT VALID` + `VALIDATE CONSTRAINT` and `CREATE INDEX CONCURRENTLY` pattern | Before production | `20261203120000_holds_ended_at` adds a CHECK and an index in one locking transaction: fine for dev. On a big `holds` table, add the constraint `NOT VALID` then validate it, and build the index `CONCURRENTLY` (outside a transaction: goose's `-- +goose NO TRANSACTION`). |
 | Payment checks the hold's expiry and the event under its lock | Step 5 | `POST /payments` locks the hold and, in the same transaction, **before** calling the provider: compares `expires_at` with `now()` (a PATCH that waited for the lock may have left a hold active past its expiry, 4.4 item 3), and re-checks the event's status (cancelled → refused; decided 2026-12-04, gap C). **It refuses to extend a hold already past its expiry**, checked under the hold's lock (decided 2026-12-05: an extension racing an expiry must lose; `expirePastHold` re-runs the PATCH when it finds one extended). |
 | Cancelling an event ends its active holds: a sweep, no event lock | Step 6 | Decided 2026-12-04 (gap C, option b): no lock on the event. POST and PATCH re-read the event in their transaction, but a cancel committing after that read isn't seen, so a hold can still be made or grown just after the cancel; and PATCH refuses only *adding* to a cancelled event (removing is allowed). So after the cancel commits, a sweep ends the event's active holds (each hold locked, ended, its tickets freed: hold row first, then tickets by ID), runs again later for stragglers, and the expiry worker ends anything left; payment refuses a cancelled event (step 5). |
 | Changing an event's layout keeps its tickets consistent | Step 6 | Decided 2026-12-05: changing `events.layout_id` is either refused for an event that has tickets, or moves the tickets to the new layout's seats in the same transaction. The claim already refuses a ticket whose seat isn't in the event's layout (409 `tickets_unavailable`), but nothing else should ever see that state. |
+| `TestRedisLockoutCountsAttempts` timed out once under full-suite load | Watch; Phase 2 CI | Seen once (2026-12-06), in a full `go test -race ./...` run with every package against Postgres and both Redis servers at once; it passed alone and on the next full run. If it recurs, give its Redis calls more time under `-race`, or run the Redis packages apart in CI. |
 | When an event goes back to draft, decide whether its active holds are released | Step 6 (organizer side) | Until then a fan's hold of a draft event still answers `GET` 200, deliberately; `POST` and `PATCH` answer 404 `event_not_found` (decided 2026-12-03). |
 | Organizer "high demand" flag per event, forcing rush holds from the first minute | Step 6 | Step 4 design 4.2. |
 | A challenge instead of 429 `hold_limit` past the anti-spinning limit | When Turnstile exists | Step 4 design 4.5. |
@@ -42,7 +43,40 @@ Last updated: 2026-12-05 (step 4, build step 3: fifth review fixes done).
 - **Unused since build step 7:** `sessionTokenHash` (D10), `Repository.DeleteOtherSessions` and its query `DeleteOtherUserSessions`, and the `UpdateUserPasswordHash` query (now only tests use it, to change a password behind the service's back). The password change ends every session and writes with `ChangeUserPassword`. **Decided 2026-11-28: kept for now** (for a later "log out my other devices"); revisit when that feature is planned.
 - Insurance and delivery method.
 
-## Closed in the last round (2026-12-05, step 4 build step 3, sixth review)
+## Closed in the last round (2026-12-08, step 4 build step 4, rush's third review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 11 of 11 mutations caught (the flag read warned after the request ended, the count's and the flag write's warnings skipped after it, no healing of a flag without an expiry, healing at exactly 30 minutes, a 28-minute threshold, the write warned on the read's throttle, `created_at` from the API's clock, `WithHoldTerms` skipping a deadline, logging a cancelled load, a deadline failing the page).
+
+- Call: the "request has ended" guard only on the flag's read; the count's and the flag write's failures always logged (`TestRushCountOutlivesTheRequest`, 4.2).
+- `countForRush` stays synchronous: the reply waits at most about 400 ms, only while the cache Redis is slow; documented as the decided trade-off (4.2, its comment).
+- `WithHoldTerms` logs every failure but a cancelled load; a lookup past the load's 5 s deadline serves null terms, kept a second, not a 503 (`TestWithHoldTermsLogsAllButCancel`, `TestHoldTermsPastTheLoadDeadline`).
+- `TestRushFlagRewrite` asserts the literal 30 and 29 minutes (at least a minute apart) and 29 m ± 1 s; a flag with more than 30 minutes left (no expiry) is rewritten.
+- `TestCreateHoldReturnsCreatedAt`; `TestRushFailuresThrottledPerKind` (the read and the write failing, the count working: one warning each).
+- Every `UnixNano` fixture name in the tests has a random part (`rand.Uint64`), so parallel runs can't collide.
+- Docs: 4.11 names `TestRushFlagRewrite`; CLAUDE.md's `cache/` line lists `CountDistinct`.
+
+## Closed earlier (2026-12-08, step 4 build step 4, rush's second review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 9 of 9 mutations caught (the flag rewritten only when missing, rewritten always, the count on the request's context, a warning after the request ended for the count and for the read, the minute from the API's clock, one throttle shared by two kinds, a failed lookup failing the page, the rush length compared with an invalid HOLD_DURATION).
+
+- Decision A: the rush state stays in the cache Redis, accepted (4.2): losing it costs only fairness; the time rule is the floor.
+- Decision (a): `CountDistinct` returns the flag's time left; the flag is rewritten when missing or under 29 minutes left (`TestRushFlagRewrite`).
+- The event page survives a failed rush lookup: `rush` and `hold_duration_seconds` null, logged once per 10 s (`TestWithHoldTerms`, `TestGetEventResponse`).
+- `countForRush` outlives the request (`context.WithoutCancel`, 1 s), no warning once the request has ended, the flag's read too (`TestRushCountOutlivesTheRequest`); the minute from the hold's `created_at`; one throttled log per kind of failure (`TestRushWithoutRedis`).
+- Config: the rush default and the length comparison only against a valid `HOLD_DURATION` (`TestLoadHoldRush`).
+- Tests: `TestHoldEndpointsSayRush`, `TestNewServiceChecksThePolicy`, `TestThrottledConcurrent`, the moved comment, `TestRedisTTL`'s cleanup.
+- Docs: 4.2, the event page's fields, the neutral `CountDistinct` comment, build step 8's `hold_duration_seconds > 0`.
+
+## Closed earlier (2026-12-06, step 4 build step 4, rush and its review)
+
+Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 9 of 9 mutations caught (counting before the commit, a fan counted twice, the flag only at the rate exactly, the flag always written, a cancelled event looked up, the rush default not the shorter, an equal rush length refused, a third run, the period's edge inclusive).
+
+- Rush built (4.2, 4.11 build step 4): the time rule over any window of the event, `holds.rush` (migration applied by the owner), the event page's terms in the micro-cache's load, Redis failures logged once per 10 s.
+- Review: a fan counts only after the claim commits, distinct fans per minute in a HyperLogLog (`TestRushFlagFromDemand`); the flag written whenever at or above the rate and missing (`TestRushFlagWriteRetried`, now part of `TestRushFlagRewrite`); `HOLD_DURATION_RUSH` ≤ `HOLD_DURATION`, default the shorter of 5m and it, an error naming both (`TestLoadHoldRush`); a cancelled event's terms not looked up (`TestWithHoldTerms`); the key `checkout:holdrate:v1:<event>-<minute>`; a table-driven `TestEventInRushPeriod`.
+- Build step 3: the re-run limit (`TestUpdateHoldRerunsOnlyOnce`), the PATCH claim's layout condition in the docs, the double-submit rollback regression (`TestDoubleSubmitFirstRollsBackSecondCarriesOn`), the stale `LockHoldForExpiry` comment in a test, this file's date.
+- The `TestRedisLockoutCountsAttempts` timeout noted above.
+
+## Closed earlier (2026-12-05, step 4 build step 3, sixth review)
 
 Evidence: `go vet` clean; every package passes under `-race` against Postgres and both Redis servers; 4 of 5 mutations caught (an extended hold expired anyway, no re-run, the hold created after the window re-check, the claim ignoring the layout with a seat of another event's layout); the fifth, `expirePastHold` without its ended check, is equivalent: an ended hold is never past its expiry, so the re-run answers the same 410 from its fresh read (the check saves that run).
 

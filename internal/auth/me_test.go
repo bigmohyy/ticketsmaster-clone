@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -414,7 +415,7 @@ func TestPasswordChangeOrderStopsARacingLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	racing := hashToken("racing-login-" + strconv.FormatInt(time.Now().UnixNano(), 10))
+	racing := hashToken("racing-login-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36))
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)

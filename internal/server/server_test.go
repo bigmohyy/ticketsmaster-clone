@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,7 +59,8 @@ func testDeps(db Pinger) Deps {
 	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
-	holds, err := checkout.NewService(checkout.NewRepository(nil), checkout.HoldPolicy{Duration: 10 * time.Minute})
+	holds, err := checkout.NewService(checkout.NewRepository(nil), nil,
+		checkout.HoldPolicy{Duration: 10 * time.Minute, RushDuration: 5 * time.Minute, RushRate: 100, RushPeriod: time.Hour})
 	if err != nil {
 		panic(err)
 	}
@@ -120,7 +122,7 @@ func withDB(t *testing.T, deps *Deps) (*auth.Service, pgx.Tx) {
 func signUp(t *testing.T, service *auth.Service) auth.LoggedIn {
 	t.Helper()
 	fan, err := service.Signup(context.Background(), auth.SignupInput{
-		Email:    "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@test.invalid",
+		Email:    "server-" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36) + "@test.invalid",
 		Password: "correct horse battery staple", FirstName: "Server", LastName: "Test",
 	}, "")
 	if err != nil {

@@ -60,6 +60,18 @@ type HoldsConfig struct {
 	// from Postgres's now() when it is created, and never moves. Between
 	// minHoldDuration and maxHoldDuration. (HOLD_DURATION, default 10m)
 	Duration time.Duration
+	// RushDuration is the length of a hold created while its event is in
+	// rush (Step 4 design 4.2): at least minHoldDuration, and at most
+	// Duration (decided 2026-12-06). (HOLD_DURATION_RUSH, default the
+	// shorter of 5m and HOLD_DURATION)
+	RushDuration time.Duration
+	// RushRate is how many distinct fans creating a hold for one event
+	// within a minute turn rush on for it. (HOLD_RUSH_RATE, default 100)
+	RushRate int
+	// RushPeriod is the time rule: an event with a sale window that opened
+	// less than this ago is in rush, whatever the demand. At most
+	// maxHoldRushPeriod. (HOLD_RUSH_PERIOD, default 1h)
+	RushPeriod time.Duration
 }
 
 // The bounds of HOLD_DURATION: under a minute, a fan can't finish paying;
@@ -68,6 +80,14 @@ const (
 	minHoldDuration = time.Minute
 	maxHoldDuration = time.Hour
 )
+
+// defaultHoldRushDuration is HOLD_DURATION_RUSH's default, unless
+// HOLD_DURATION is shorter.
+const defaultHoldRushDuration = 5 * time.Minute
+
+// maxHoldRushPeriod bounds HOLD_RUSH_PERIOD: a day of rush after every
+// window opens is already far more than a sale's first rush.
+const maxHoldRushPeriod = 24 * time.Hour
 
 // WriteTimeout is the HTTP server's limit for writing a response. main sets
 // it on the server; it lives here so REQUEST_TIMEOUT can be checked against
@@ -356,6 +376,27 @@ func Load() (Config, error) {
 	cfg.Holds.Duration = getDuration(&errs, "HOLD_DURATION", "10m")
 	if d := cfg.Holds.Duration; d != 0 && (d < minHoldDuration || d > maxHoldDuration) {
 		errs = append(errs, fmt.Errorf("HOLD_DURATION must be between %s and %s, got %s", minHoldDuration, maxHoldDuration, d))
+	}
+	// HOLD_DURATION_RUSH defaults to the shorter of 5m and HOLD_DURATION,
+	// so a short HOLD_DURATION alone is still a valid setting. Only a valid
+	// HOLD_DURATION counts (decided 2026-12-08): an invalid one is reported
+	// once, as itself, not again through the rush default or the
+	// comparison below.
+	holdDurationValid := cfg.Holds.Duration >= minHoldDuration && cfg.Holds.Duration <= maxHoldDuration
+	rushDefault := defaultHoldRushDuration
+	if d := cfg.Holds.Duration; holdDurationValid && d < rushDefault {
+		rushDefault = d
+	}
+	cfg.Holds.RushDuration = getDuration(&errs, "HOLD_DURATION_RUSH", rushDefault.String())
+	if d := cfg.Holds.RushDuration; d != 0 && d < minHoldDuration {
+		errs = append(errs, fmt.Errorf("HOLD_DURATION_RUSH must be at least %s, got %s", minHoldDuration, d))
+	} else if d != 0 && holdDurationValid && d > cfg.Holds.Duration {
+		errs = append(errs, fmt.Errorf("HOLD_DURATION_RUSH (%s) must not be longer than HOLD_DURATION (%s)", d, cfg.Holds.Duration))
+	}
+	cfg.Holds.RushRate = getPositiveInt(&errs, "HOLD_RUSH_RATE", 100)
+	cfg.Holds.RushPeriod = getDuration(&errs, "HOLD_RUSH_PERIOD", "1h")
+	if d := cfg.Holds.RushPeriod; d > maxHoldRushPeriod {
+		errs = append(errs, fmt.Errorf("HOLD_RUSH_PERIOD must be at most %s, got %s", maxHoldRushPeriod, d))
 	}
 
 	// REQUEST_TIMEOUT: optional, a duration like "10s".

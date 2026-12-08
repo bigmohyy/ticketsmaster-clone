@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
 // A session is what signup and login create: the cookie holds a signed
@@ -300,10 +301,10 @@ type Sessions struct {
 	now         func() time.Time
 	// slideFailures logs failed slides at most every 10 s: with Postgres
 	// down and Redis up, every request due for a slide fails alike.
-	slideFailures *throttledLog
+	slideFailures *logging.Throttled
 	// mismatches logs, at ERROR and at most every 10 s, sessions whose
 	// absolute expiry doesn't match their signed token (see Lookup).
-	mismatches *throttledLog
+	mismatches *logging.Throttled
 }
 
 // NewSessions returns sessions kept in repo, and cached in cache when it
@@ -334,7 +335,7 @@ func NewSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, l
 		return nil, err
 	}
 	s := &Sessions{store: limited, lifetime: lifetime, tokens: tokens, now: now,
-		slideFailures: newThrottledLog(throttledLogEvery), mismatches: newThrottledLog(throttledLogEvery)}
+		slideFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), mismatches: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 	if cache != nil {
 		cached := newCachedSessionStore(limited, cache)
 		s.store, s.markDeleted = cached, cached.markDeleted
@@ -440,7 +441,7 @@ func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
 		return Session{}, err
 	}
 	if session.UserID != claims.userID || !session.AbsoluteExpiresAt.Equal(claims.absoluteExpiresAt) {
-		s.mismatches.error(ctx, "session doesn't match its signed token; refused (a bug, or a leaked SESSION_TOKEN_SECRET)",
+		s.mismatches.Error(ctx, "session doesn't match its signed token; refused (a bug, or a leaked SESSION_TOKEN_SECRET)",
 			"token_user_id", claims.userID)
 		return Session{}, ErrNoSession
 	}
@@ -455,7 +456,7 @@ func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
 	case errors.Is(err, ErrNoSession):
 		return Session{}, ErrNoSession // deleted or expired a moment ago
 	case err != nil:
-		s.slideFailures.warn(ctx, "session slide failed; the session stays valid until its current expiry",
+		s.slideFailures.Warn(ctx, "session slide failed; the session stays valid until its current expiry",
 			"user_id", session.UserID, "error", err)
 		return session, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -265,7 +266,7 @@ func TestMemoryLockoutUnderConcurrency(t *testing.T) {
 // uniqueLockoutRule returns a rule no other run uses; its keys are deleted
 // when the test ends.
 func uniqueLockoutRule(t *testing.T, r *Redis, failures int, window time.Duration) LockoutRule {
-	rule := LockoutRule{Name: "test_" + t.Name() + "_" + strconv.FormatInt(time.Now().UnixNano(), 10), Failures: failures, Window: window}
+	rule := LockoutRule{Name: "test_" + t.Name() + "_" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36), Failures: failures, Window: window}
 	t.Cleanup(func() {
 		keys, err := r.client.Keys(context.Background(), "ratelimit:"+rule.Name+":*").Result()
 		if err == nil && len(keys) > 0 {

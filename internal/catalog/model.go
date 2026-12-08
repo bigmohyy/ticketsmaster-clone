@@ -25,6 +25,9 @@ type EventData struct {
 	Matches    []Match
 	Releases   []ReleaseStock
 	Windows    []SaleWindow
+	// HoldTerms is added by WithHoldTerms, not read by the repository; nil
+	// when unknown (the lookup failed).
+	HoldTerms *HoldTerms
 }
 
 // Event is the event row with its venue and categories.
@@ -330,4 +333,8 @@ type EventPage struct {
 	// when there are none (sold out, or sales ended).
 	MinPriceCents *int64
 	MaxPriceCents *int64
+
+	// HoldTerms says whether the event is in rush and how long a hold
+	// created now would last; nil when unknown.
+	HoldTerms *HoldTerms
 }

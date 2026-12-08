@@ -283,6 +283,7 @@ type holdResponse struct {
 	EventID   int64                `json:"event_id"`
 	Status    string               `json:"status"`
 	ExpiresAt time.Time            `json:"expires_at"`
+	Rush      bool                 `json:"rush"` // created in rush: the shorter length
 	Currency  string               `json:"currency"`
 	Total     int64                `json:"total"` // cents
 	Tickets   []holdTicketResponse `json:"tickets"`
@@ -314,6 +315,7 @@ func newHoldResponse(h Hold) holdResponse {
 		EventID:   h.EventID,
 		Status:    h.Status,
 		ExpiresAt: h.ExpiresAt.UTC(),
+		Rush:      h.Rush,
 		Currency:  Currency,
 		Total:     h.TotalCents(),
 		Tickets:   make([]holdTicketResponse, len(h.Tickets)),

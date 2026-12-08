@@ -82,9 +82,9 @@ type UpdateHoldInput struct {
 //     counted under the hold's lock, so concurrent changes can't pass it
 //     together; removing, and swaps that keep the size, never meet it;
 //  8. the added tickets are claimed, each only while still in the release
-//     whose windows were checked (any taken or moved → 409
-//     tickets_unavailable, listed, and the hold is unchanged), then the
-//     removed ones freed.
+//     whose windows were checked and with a seat in the event's layout
+//     (any taken, moved or outside the layout → 409 tickets_unavailable,
+//     listed, and the hold is unchanged), then the removed ones freed.
 //
 // 1-4 lock nothing, and may only refuse: the transaction decides. The
 // hold, the event and the tickets are read in one snapshot, as of one
@@ -265,7 +265,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		if err != nil {
 			return err
 		}
-		hold = Hold{ID: h.ID, EventID: h.EventID, Status: statusActive, ExpiresAt: h.ExpiresAt, Tickets: tickets}
+		hold = Hold{ID: h.ID, EventID: h.EventID, Status: statusActive, ExpiresAt: h.ExpiresAt, Rush: h.Rush, Tickets: tickets}
 		return nil
 	})
 	if errors.Is(err, errPastExpiry) {

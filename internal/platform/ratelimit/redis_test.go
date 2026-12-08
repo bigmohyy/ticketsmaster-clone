@@ -7,6 +7,7 @@ package ratelimit
 
 import (
 	"context"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -44,7 +45,7 @@ func newTestRedis(t *testing.T) (*Redis, *redis.Client) {
 // never share buckets, even when run again or in parallel. Its keys are
 // deleted when the test ends, so test runs leave nothing in the limits Redis.
 func uniqueRule(t *testing.T, client *redis.Client, limit int, per time.Duration) Rule {
-	rule := Rule{Name: "test_" + t.Name() + "_" + strconv.FormatInt(time.Now().UnixNano(), 10), Limit: limit, Per: per}
+	rule := Rule{Name: "test_" + t.Name() + "_" + strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.FormatUint(rand.Uint64(), 36), Limit: limit, Per: per}
 	t.Cleanup(func() {
 		keys, err := client.Keys(context.Background(), "ratelimit:"+rule.Name+":"+redisKeyVersion+":*").Result()
 		if err == nil && len(keys) > 0 {

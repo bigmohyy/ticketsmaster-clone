@@ -309,11 +309,7 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 	}
 	page.OnSaleAt, page.PresaleAt = saleDates(data.Windows)
 	page.SaleStatus = saleStatus(data.Event.Status, data.Releases, data.Windows, now)
-	if page.SaleStatus == SaleAllHeld {
-		page.MinPriceCents, page.MaxPriceCents = heldPriceRange(data.Releases, data.Windows, now)
-	} else {
-		page.MinPriceCents, page.MaxPriceCents = priceRange(data.Releases, data.Windows, now)
-	}
+	page.MinPriceCents, page.MaxPriceCents = priceRange(page.SaleStatus, data.Releases, data.Windows, now)
 	return page, nil
 }
 
@@ -370,46 +366,56 @@ func windowsByRelease(windows []SaleWindow, now time.Time) map[int64]windowState
 }
 
 // priceRange returns the lowest and highest price, in cents, of the tickets
-// a fan can still buy: available tickets in releases with a window open now
-// or later. Both are nil if there are none.
-func priceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time) (lowest, highest *int64) {
+// the event's sale status is about (decided 2026-12-09, second review;
+// Step 4 design 4.6), so the range always describes what the status says:
+//   - on_sale: available tickets in releases with a public window open now;
+//   - presale: available tickets in releases with only presale windows open
+//     now;
+//   - all_held: held tickets in releases with a public window open now, or,
+//     if there are none, held tickets in releases with a presale window open
+//     now;
+//   - not_yet_on_sale: available and held tickets in releases with a window
+//     opening later;
+//   - sold_out, sales_ended, cancelled: none.
+//
+// Both are nil if there are none.
+func priceRange(status SaleStatus, releases []ReleaseStock, windows []SaleWindow, now time.Time) (lowest, highest *int64) {
 	states := windowsByRelease(windows, now)
-	for _, r := range releases {
-		st := states[r.ID]
-		buyable := r.AvailableTickets > 0 && (st.publicOpen || st.presaleOpen || st.later)
-		if !buyable {
-			continue
+	span := func(counts func(r ReleaseStock, st windowState) bool) (lowest, highest *int64) {
+		for _, r := range releases {
+			if counts(r, states[r.ID]) {
+				lowest, highest = widen(lowest, highest, r.PriceCents)
+			}
 		}
-		price := r.PriceCents
-		if lowest == nil || price < *lowest {
-			lowest = &price
-		}
-		if highest == nil || price > *highest {
-			highest = &price
-		}
+		return lowest, highest
 	}
-	return lowest, highest
+	switch status {
+	case SaleOnSale:
+		return span(func(r ReleaseStock, st windowState) bool { return r.AvailableTickets > 0 && st.publicOpen })
+	case SalePresale:
+		return span(func(r ReleaseStock, st windowState) bool {
+			return r.AvailableTickets > 0 && st.presaleOpen && !st.publicOpen
+		})
+	case SaleAllHeld:
+		lowest, highest = span(func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.publicOpen })
+		if lowest == nil {
+			lowest, highest = span(func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.presaleOpen })
+		}
+		return lowest, highest
+	case SaleNotYetOnSale:
+		return span(func(r ReleaseStock, st windowState) bool { return r.AvailableTickets+r.HeldTickets > 0 && st.later })
+	default:
+		return nil, nil
+	}
 }
 
-// heldPriceRange is the price range of an all_held event (decided
-// 2026-12-09, after review): the lowest and highest price of the held
-// tickets in releases with a window open now, the tickets a fan waiting for
-// a hold to end could get. Tickets opening later don't count: the status
-// says to wait for these. Both are nil if there are none.
-func heldPriceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time) (lowest, highest *int64) {
-	states := windowsByRelease(windows, now)
-	for _, r := range releases {
-		st := states[r.ID]
-		if r.HeldTickets == 0 || !(st.publicOpen || st.presaleOpen) {
-			continue
-		}
-		price := r.PriceCents
-		if lowest == nil || price < *lowest {
-			lowest = &price
-		}
-		if highest == nil || price > *highest {
-			highest = &price
-		}
+// widen returns the range lowest..highest stretched to include price.
+func widen(lowest, highest *int64, price int64) (*int64, *int64) {
+	if lowest == nil || price < *lowest {
+		lowest = &price
+	}
+	if highest == nil || price > *highest {
+		highest = &price
 	}
 	return lowest, highest
 }
@@ -426,11 +432,14 @@ func heldPriceRange(releases []ReleaseStock, windows []SaleWindow, now time.Time
 //  5. a window opening later has tickets, available or held →
 //     not_yet_on_sale;
 //  6. a window is open now, with nothing left in it → sold_out;
-//  7. otherwise (every window closed, or none) → sales_ended.
+//  7. otherwise: not_yet_on_sale if the event has no sale windows at all
+//     (published before its sale was scheduled; its sale dates are null),
+//     else sales_ended (every window has closed).
 //
 // Tickets in releases whose windows have all closed never decide the
 // status, and neither do releases with no windows at all (seats held back,
-// like a production hold).
+// like a production hold). Refusing to publish an event whose releases have
+// no windows is planned for the organizer side (open-items, Phase 1 step 6).
 func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindow, now time.Time) SaleStatus {
 	if eventStatus == "cancelled" {
 		return SaleCancelled
@@ -465,6 +474,8 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 		return SaleNotYetOnSale
 	case anyOpen:
 		return SaleSoldOut
+	case len(windows) == 0:
+		return SaleNotYetOnSale
 	default:
 		return SaleEnded
 	}

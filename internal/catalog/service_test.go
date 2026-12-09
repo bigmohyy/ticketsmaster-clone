@@ -171,9 +171,21 @@ func TestSaleStatus(t *testing.T) {
 			windows:  []SaleWindow{public(1, days(-1), days(5)), presale(2, days(-1), days(5))},
 			want:     SalePresale,
 		},
+		// An event published with no sale windows at all (decided 2026-12-09,
+		// second review): its sale isn't scheduled yet, not over.
 		{
 			name:     "no windows at all",
 			releases: []ReleaseStock{stock(1, 1000, 3)},
+			want:     SaleNotYetOnSale,
+		},
+		{
+			name: "no windows and no releases",
+			want: SaleNotYetOnSale,
+		},
+		{
+			name:     "a held-back release and a closed one: the sale is over",
+			releases: []ReleaseStock{stock(1, 1000, 3), stock(2, 1000, 3)},
+			windows:  []SaleWindow{public(2, days(-10), days(-1))},
 			want:     SaleEnded,
 		},
 		{
@@ -203,41 +215,124 @@ func TestSaleStatus(t *testing.T) {
 	}
 }
 
-func TestPriceRangeCountsOnlyBuyableTickets(t *testing.T) {
-	releases := []ReleaseStock{
-		stock(1, 45000, 5), // presale open now: counts
-		stock(2, 19900, 4), // public open now: counts
-		stock(3, 12950, 8), // opens later: counts
-		stock(4, 9900, 2),  // no windows (held back): doesn't count
-		stock(5, 99900, 0), // open but sold out: doesn't count
-		stock(6, 5000, 3),  // windows closed: doesn't count
+// The price range follows the sale status (decided 2026-12-09, second
+// review): it covers the tickets the status is about, and nothing else.
+// Each case also checks that saleStatus gives the status it is priced for.
+func TestPriceRangeFollowsTheStatus(t *testing.T) {
+	held := func(id, price, n int64) ReleaseStock { return ReleaseStock{ID: id, PriceCents: price, HeldTickets: n} }
+	tests := []struct {
+		name     string
+		releases []ReleaseStock
+		windows  []SaleWindow
+		status   SaleStatus
+		min, max any // an int64, or "nil"
+	}{
+		{
+			name: "on_sale: available tickets in public windows open now only",
+			releases: []ReleaseStock{
+				stock(1, 19900, 4), // public open: counts
+				stock(2, 24900, 2), // public open: counts
+				stock(3, 45000, 5), // presale open: doesn't
+				stock(4, 9900, 8),  // opens later: doesn't
+				held(5, 1000, 3),   // public open, only held: doesn't
+				stock(6, 5000, 3),  // closed: doesn't
+				stock(7, 500, 2),   // no window: doesn't
+			},
+			windows: []SaleWindow{
+				public(1, days(-1), days(5)), public(2, days(-1), days(5)), presale(3, days(-1), days(5)),
+				public(4, days(3), days(9)), public(5, days(-1), days(5)), public(6, days(-9), days(-1)),
+			},
+			status: SaleOnSale, min: int64(19900), max: int64(24900),
+		},
+		{
+			name: "presale: available tickets in releases with only presale windows open",
+			releases: []ReleaseStock{
+				stock(1, 45000, 5), // presale open: counts
+				stock(2, 30000, 1), // presale open: counts
+				stock(3, 9900, 8),  // opens later: doesn't
+				held(4, 1000, 2),   // presale open, only held: doesn't
+				held(5, 800, 2),    // public and presale open, only held: doesn't
+			},
+			windows: []SaleWindow{
+				presale(1, days(-1), days(5)), presale(2, days(-1), days(5)), public(3, days(3), days(9)),
+				presale(4, days(-1), days(5)), presale(5, days(-1), days(5)), public(5, days(-1), days(5)),
+			},
+			status: SalePresale, min: int64(30000), max: int64(45000),
+		},
+		{
+			// The reviewer's case: VIP held in its presale, Standard held in
+			// its public sale. A fan waiting without a code can get only the
+			// Standard ones.
+			name:     "all_held: held tickets in public windows first",
+			releases: []ReleaseStock{held(1, 45000, 2), held(2, 19900, 1), stock(3, 9900, 8)},
+			windows:  []SaleWindow{presale(1, days(-1), days(5)), public(2, days(-1), days(5)), public(3, days(3), days(9))},
+			status:   SaleAllHeld, min: int64(19900), max: int64(19900),
+		},
+		{
+			name:     "all_held: held tickets in presale windows when no public window holds any",
+			releases: []ReleaseStock{held(1, 45000, 2), held(2, 30000, 1), stock(3, 1000, 0), held(4, 500, 3)},
+			windows: []SaleWindow{
+				presale(1, days(-1), days(5)), presale(2, days(-1), days(5)), public(3, days(-1), days(5)), public(4, days(-9), days(-1)),
+			},
+			status: SaleAllHeld, min: int64(30000), max: int64(45000),
+		},
+		{
+			// The reviewer's case: only held tickets, in a release opening
+			// later. The price is still shown.
+			name:     "not_yet_on_sale with only held tickets",
+			releases: []ReleaseStock{held(1, 12950, 3)},
+			windows:  []SaleWindow{public(1, days(2), days(5))},
+			status:   SaleNotYetOnSale, min: int64(12950), max: int64(12950),
+		},
+		{
+			name: "not_yet_on_sale: available and held tickets in windows opening later",
+			releases: []ReleaseStock{
+				stock(1, 12950, 3), // later: counts
+				held(2, 45000, 1),  // later, presale: counts
+				stock(3, 1000, 0),  // open, empty: doesn't
+				stock(4, 500, 3),   // closed: doesn't
+				stock(5, 99900, 0), // later, nothing in it: doesn't
+			},
+			windows: []SaleWindow{
+				public(1, days(2), days(5)), presale(2, days(1), days(2)), public(3, days(-1), days(5)),
+				public(4, days(-9), days(-1)), public(5, days(2), days(5)),
+			},
+			status: SaleNotYetOnSale, min: int64(12950), max: int64(45000),
+		},
+		{
+			name:     "not_yet_on_sale with no windows at all",
+			releases: []ReleaseStock{stock(1, 1000, 3)},
+			status:   SaleNotYetOnSale, min: "nil", max: "nil",
+		},
+		{
+			name:     "sold_out: none, not even a closed release's leftovers",
+			releases: []ReleaseStock{stock(1, 1000, 0), stock(2, 500, 3)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-9), days(-1))},
+			status:   SaleSoldOut, min: "nil", max: "nil",
+		},
+		{
+			name:     "sales_ended: none",
+			releases: []ReleaseStock{stock(1, 1000, 3), held(2, 500, 1)},
+			windows:  []SaleWindow{public(1, days(-9), days(-1)), public(2, days(-9), days(-1))},
+			status:   SaleEnded, min: "nil", max: "nil",
+		},
 	}
-	windows := []SaleWindow{
-		presale(1, days(-2), days(5)),
-		public(2, days(-1), days(90)),
-		public(3, days(7), days(90)),
-		public(5, days(-1), days(90)),
-		public(6, days(-10), days(-1)),
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := saleStatus("published", tt.releases, tt.windows, now); got != tt.status {
+				t.Fatalf("saleStatus = %q, want %q", got, tt.status)
+			}
+			lowest, highest := priceRange(tt.status, tt.releases, tt.windows, now)
+			if deref(lowest) != tt.min || deref(highest) != tt.max {
+				t.Errorf("range = %v to %v, want %v to %v", deref(lowest), deref(highest), tt.min, tt.max)
+			}
+		})
 	}
 
-	lowest, highest := priceRange(releases, windows, now)
-
-	if lowest == nil || *lowest != 12950 {
-		t.Errorf("lowest = %v, want 12950", deref(lowest))
-	}
-	if highest == nil || *highest != 45000 {
-		t.Errorf("highest = %v, want 45000", deref(highest))
-	}
-}
-
-func TestPriceRangeNilWhenNothingBuyable(t *testing.T) {
-	lowest, highest := priceRange(
-		[]ReleaseStock{stock(1, 1000, 0)},
-		[]SaleWindow{public(1, days(-1), days(5))},
-		now,
-	)
-	if lowest != nil || highest != nil {
-		t.Errorf("range = %v..%v, want nil..nil", deref(lowest), deref(highest))
+	// A cancelled event has no price range, whatever is on sale.
+	releases, windows := []ReleaseStock{stock(1, 1000, 3)}, []SaleWindow{public(1, days(-1), days(5))}
+	if lowest, highest := priceRange(SaleCancelled, releases, windows, now); lowest != nil || highest != nil {
+		t.Errorf("cancelled: range = %v to %v, want nil to nil", deref(lowest), deref(highest))
 	}
 }
 
@@ -323,14 +418,16 @@ func TestEventPageComputesSaleFields(t *testing.T) {
 	}
 }
 
-// An all_held event's price range is its held tickets' in releases with
-// a window open now (decided 2026-12-09, after review): not the available
-// tickets of a release opening later, nor the held ones of a closed or
-// later release. An event that isn't all_held keeps the usual range.
+// An all_held event's price range is its held tickets' in releases with a
+// public window open now (decided 2026-12-09, second review): not the held
+// VIP tickets of a presale (a fan without the code can't get them), nor the
+// available tickets of a release opening later, nor the held ones of a
+// closed or later release. An on_sale event's range is its available
+// tickets in public windows open now.
 func TestEventPageAllHeldPriceRange(t *testing.T) {
 	releases := []ReleaseStock{
-		{ID: 1, PriceCents: 45000, HeldTickets: 2}, // presale open now: counts
-		{ID: 2, PriceCents: 19900, HeldTickets: 1}, // public open now: counts
+		{ID: 1, PriceCents: 45000, HeldTickets: 2}, // VIP presale open now: doesn't (a public window holds some)
+		{ID: 2, PriceCents: 19900, HeldTickets: 1}, // Standard, public open now: counts
 		{ID: 3, PriceCents: 9900, HeldTickets: 4},  // window closed: doesn't
 		{ID: 4, PriceCents: 99900, HeldTickets: 1}, // opens later: doesn't
 		{ID: 5, PriceCents: 5000, HeldTickets: 3},  // no window: doesn't
@@ -346,17 +443,38 @@ func TestEventPageAllHeldPriceRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.SaleStatus != SaleAllHeld || deref(page.MinPriceCents) != int64(19900) || deref(page.MaxPriceCents) != int64(45000) {
-		t.Errorf("all_held: %q, %v to %v; want all_held, 19900 to 45000", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
+	if page.SaleStatus != SaleAllHeld || deref(page.MinPriceCents) != int64(19900) || deref(page.MaxPriceCents) != int64(19900) {
+		t.Errorf("all_held: %q, %v to %v; want all_held, 19900 to 19900", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
 	}
 
-	// With a ticket available now, on_sale and the usual range (available
-	// tickets now or later), held ones left out.
+	// With a ticket available in a public window now: on_sale, priced by
+	// that ticket alone (held ones and later releases left out).
 	releases[6] = stock(7, 1000, 1)
-	page, _ = newTestService(fakeEvents{data: EventData{Event: Event{ID: 1, Status: "published"}, Releases: releases, Windows: windows}}).
+	page, err = newTestService(fakeEvents{data: EventData{Event: Event{ID: 1, Status: "published"}, Releases: releases, Windows: windows}}).
 		EventPage(context.Background(), 1)
-	if page.SaleStatus != SaleOnSale || deref(page.MinPriceCents) != int64(1000) || deref(page.MaxPriceCents) != int64(12950) {
-		t.Errorf("on_sale: %q, %v to %v; want on_sale, 1000 to 12950", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.SaleStatus != SaleOnSale || deref(page.MinPriceCents) != int64(1000) || deref(page.MaxPriceCents) != int64(1000) {
+		t.Errorf("on_sale: %q, %v to %v; want on_sale, 1000 to 1000", page.SaleStatus, deref(page.MinPriceCents), deref(page.MaxPriceCents))
+	}
+}
+
+// A published event with no sale windows at all is not_yet_on_sale, with
+// null sale dates and prices (decided 2026-12-09, second review): its sale
+// isn't scheduled yet, not over.
+func TestEventPageWithNoSaleWindows(t *testing.T) {
+	page, err := newTestService(fakeEvents{data: EventData{
+		Event:    Event{ID: 1, Status: "published"},
+		Releases: []ReleaseStock{stock(1, 19900, 4)},
+	}}).EventPage(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.SaleStatus != SaleNotYetOnSale || page.OnSaleAt != nil || page.PresaleAt != nil ||
+		page.MinPriceCents != nil || page.MaxPriceCents != nil {
+		t.Errorf("no windows: %q, on sale %v, presale %v, prices %v to %v; want not_yet_on_sale and every date and price null",
+			page.SaleStatus, page.OnSaleAt, page.PresaleAt, deref(page.MinPriceCents), deref(page.MaxPriceCents))
 	}
 }
 

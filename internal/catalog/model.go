@@ -314,9 +314,9 @@ const (
 	SaleOnSale       SaleStatus = "on_sale"         // a public window open now has available tickets
 	SalePresale      SaleStatus = "presale"         // a presale (code) window open now has available tickets
 	SaleAllHeld      SaleStatus = "all_held"        // a window open now has held tickets, none available: they come back if a hold ends unpaid
-	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has tickets, available or held
+	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has tickets, available or held; or no window at all yet
 	SaleSoldOut      SaleStatus = "sold_out"        // a window is open now, with nothing left in it
-	SaleEnded        SaleStatus = "sales_ended"     // every window has closed (or there is none)
+	SaleEnded        SaleStatus = "sales_ended"     // every window has closed
 )
 
 // EventPage is the event as a fan sees it: the stored data plus the values
@@ -333,11 +333,12 @@ type EventPage struct {
 	// PresaleAt is the earliest presale window. Nil if there is none.
 	PresaleAt *time.Time
 
-	// MinPriceCents and MaxPriceCents cover tickets a fan can still buy:
-	// available tickets in releases with a window open now or later. When
-	// the event is all_held, the held tickets in releases with a window open
-	// now instead (heldPriceRange). Nil when there are none (sold out, or
-	// sales ended).
+	// MinPriceCents and MaxPriceCents cover the tickets SaleStatus is about
+	// (priceRange): on_sale, the available tickets in public windows open
+	// now; presale, those in releases with only presale windows open;
+	// all_held, the held tickets in open windows (public first);
+	// not_yet_on_sale, the tickets in windows opening later. Nil when there
+	// are none, and always for sold_out, sales_ended and cancelled.
 	MinPriceCents *int64
 	MaxPriceCents *int64
 

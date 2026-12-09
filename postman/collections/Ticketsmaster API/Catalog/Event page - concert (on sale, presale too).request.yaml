@@ -25,10 +25,10 @@ scripts:
           pm.expect(e.matches).to.eql([]);
       });
       pm.test('on sale now', () => pm.expect(e.sale_status).to.eql('on_sale'));
-      pm.test('price range in cents, held-back tier excluded', () => {
+      pm.test('price range in cents: on_sale covers only the public sale open now (Floor Reserved)', () => {
           pm.expect(e.currency).to.eql('USD');
-          pm.expect(e.min_price).to.eql(12950);
-          pm.expect(e.max_price).to.eql(45000);
+          pm.expect(e.min_price).to.eql(19900);
+          pm.expect(e.max_price).to.eql(19900);
       });
       pm.test('presale started before the public sale, both in the past', () => {
           const presale = new Date(e.presale_at), onSale = new Date(e.on_sale_at);

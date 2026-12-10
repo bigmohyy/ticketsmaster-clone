@@ -111,7 +111,8 @@ type ExpiryResult struct {
 // failed) loses its count, whether the run finished or not (decided
 // 2026-12-10, after review). A run that listed every due hold also forgets
 // the holds it never saw (no longer due); one that stopped early keeps the
-// counts of the holds it didn't reach.
+// counts of the holds it didn't reach. A run that listed every due hold
+// is complete even if a hold failed (its last batch came back short).
 func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error) {
 	var (
 		after    expiryCursor
@@ -177,11 +178,14 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 				result.Tickets += freed
 			}
 		}
+		// A short batch means every due hold was listed, even when one of
+		// them failed (the third review of build step 7, 2026-12-10): the
+		// holds no longer due are forgotten, not kept by the failure.
+		complete = len(due) < int(e.batchSize)
 		if firstErr != nil {
 			return result, fmt.Errorf("hold expiry (%d failed, %d expired): %w", result.Failed, result.Expired, firstErr)
 		}
-		if len(due) < int(e.batchSize) {
-			complete = true
+		if complete {
 			return result, nil
 		}
 		after = due[len(due)-1]

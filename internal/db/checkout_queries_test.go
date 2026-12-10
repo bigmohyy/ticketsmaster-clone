@@ -56,8 +56,8 @@ INSERT INTO events (org_id, venue_id, layout_id, subcategory_id, event_name, eve
   FROM organizations o, layouts l, subcategories sc
   WHERE o.org_name = '%[1]s' AND l.layout_name = '%[1]s' AND sc.subcategory_name = '%[1]s';
 INSERT INTO releases (event_id, release_name, price) SELECT event_id, 'Standard', 50.00 FROM events WHERE event_name = '%[1]s';
-INSERT INTO release_windows (release_id, starts_at, ends_at)
-  SELECT r.release_id, now() - interval '1 hour', now() + interval '1 day'
+INSERT INTO release_windows (release_id, event_id, starts_at, ends_at)
+  SELECT r.release_id, r.event_id, now() - interval '1 hour', now() + interval '1 day'
   FROM releases r JOIN events e USING (event_id) WHERE e.event_name = '%[1]s';
 INSERT INTO tickets (event_id, seat_id, release_id)
   SELECT e.event_id, st.seat_id, r.release_id
@@ -478,10 +478,10 @@ func TestOpenWindowsForReleases(t *testing.T) {
 	q := db.New(tx)
 	ctx := context.Background()
 	f := createHoldFixture(t, tx, 1)
-	if _, err := tx.Exec(ctx, `INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code) VALUES
-		($1, now() - interval '1 hour', now() + interval '1 hour', 'SECRET'),
-		($1, now() - interval '2 hours', now() - interval '1 hour', 'OLD'),
-		($1, now() + interval '1 hour', now() + interval '2 hours', 'LATER')`, f.releaseID); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code) VALUES
+		($1, $2, now() - interval '1 hour', now() + interval '1 hour', 'SECRET'),
+		($1, $2, now() - interval '2 hours', now() - interval '1 hour', 'OLD'),
+		($1, $2, now() + interval '1 hour', now() + interval '2 hours', 'LATER')`, f.releaseID, f.eventID); err != nil {
 		t.Fatal(err)
 	}
 	windows, err := q.OpenWindowsForReleases(ctx, []int64{f.releaseID})

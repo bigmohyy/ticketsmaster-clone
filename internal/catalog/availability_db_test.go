@@ -62,8 +62,8 @@ INSERT INTO releases (event_id, release_name, release_type, price)
     (VALUES ('Public', 'standard', 100.00), ('Presale', 'vip', 200.00), ('Later', 'standard', 50.00),
             ('Closed', 'standard', 60.00), ('Held', 'standard', 70.00), ('Both', 'vip', 300.00)) AS r (name, type, price)
   WHERE event_name = 'Avail Event';
-INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
-  SELECT r.release_id, w.starts::timestamptz, w.ends::timestamptz, w.code
+INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
+  SELECT r.release_id, r.event_id, w.starts::timestamptz, w.ends::timestamptz, w.code
   FROM releases r JOIN events e USING (event_id),
     (VALUES ('Public',  '2029-05-01 00:00+00', '2029-06-01 00:00+00', NULL),
             ('Presale', '2029-05-01 00:00+00', '2029-05-10 00:00+00', 'CODE'),
@@ -71,7 +71,7 @@ INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
             ('Later',   '2029-05-20 00:00+00', '2029-06-01 00:00+00', NULL),
             ('Closed',  '2029-04-01 00:00+00', '2029-04-15 00:00+00', NULL),
             ('Both',    '2029-05-01 00:00+00', '2029-06-01 00:00+00', NULL),
-            ('Both',    '2029-04-25 00:00+00', '2029-05-10 00:00+00', 'CODE')) AS w (rel, starts, ends, code)
+            ('Both',    '2029-04-25 00:00+00', '2029-05-10 00:00+00', 'BOTH')) AS w (rel, starts, ends, code)
   WHERE e.event_name = 'Avail Event' AND r.release_name = w.rel;
 INSERT INTO tickets (event_id, seat_id, release_id)
   SELECT e.event_id, st.seat_id, r.release_id

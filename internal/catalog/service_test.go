@@ -98,10 +98,18 @@ func TestSaleStatus(t *testing.T) {
 			want:     SaleSoldOut,
 		},
 		{
-			name:     "an open window whose release has no tickets at all: open, nothing in it",
+			// The third review of build step 7 (2026-12-10): no tickets yet
+			// counts toward not_yet_on_sale, open now or later.
+			name:     "an open window whose release has no tickets at all yet",
 			releases: []ReleaseStock{stock(1, 1000, 0)},
 			windows:  []SaleWindow{public(1, days(-1), days(5))},
-			want:     SaleSoldOut,
+			want:     SaleNotYetOnSale,
+		},
+		{
+			name:     "a sold-out open release, and an open one with no tickets yet",
+			releases: []ReleaseStock{soldStock(1, 4), stock(2, 1000, 0)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), presale(2, days(-1), days(5))},
+			want:     SaleNotYetOnSale,
 		},
 		// The third review (2026-12-10): rules 5, 6 and 8 by what is sold.
 		{
@@ -166,7 +174,7 @@ func TestSaleStatus(t *testing.T) {
 		},
 		{
 			name:     "held tickets in a release whose windows have closed: freed, they can't be bought",
-			releases: []ReleaseStock{stock(1, 1000, 0), heldStock(2, 4)},
+			releases: []ReleaseStock{soldStock(1, 4), heldStock(2, 4)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
 			want:     SaleSoldOut,
 		},
@@ -184,7 +192,7 @@ func TestSaleStatus(t *testing.T) {
 		},
 		{
 			name:     "held tickets in a release with no windows (held back)",
-			releases: []ReleaseStock{stock(1, 1000, 0), heldStock(2, 2)},
+			releases: []ReleaseStock{soldStock(1, 4), heldStock(2, 2)},
 			windows:  []SaleWindow{public(1, days(-1), days(5))},
 			want:     SaleSoldOut,
 		},
@@ -353,20 +361,21 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 			status: SaleNotYetOnSale, min: int64(12950), max: int64(45000),
 		},
 		{
-			// Public first, like all_held (the third review, 2026-12-10).
-			name: "not_yet_on_sale: tickets in public windows opening later first",
+			// The releases the dates come from, public and presale (the third
+			// review of build step 7, 2026-12-10, replacing public first).
+			name: "not_yet_on_sale: tickets in public and presale windows opening later",
 			releases: []ReleaseStock{
-				stock(1, 45000, 3), // presale later: doesn't (a public later release has tickets)
+				stock(1, 45000, 3), // presale later: counts
 				stock(2, 19900, 2), // public later: counts
 				held(3, 24900, 1),  // presale and public later: counts
 			},
 			windows: []SaleWindow{
 				presale(1, days(1), days(3)), public(2, days(5), days(9)), presale(3, days(1), days(3)), public(3, days(5), days(9)),
 			},
-			status: SaleNotYetOnSale, min: int64(19900), max: int64(24900),
+			status: SaleNotYetOnSale, min: int64(19900), max: int64(45000),
 		},
 		{
-			name:     "not_yet_on_sale: presale windows opening later when no public one has tickets",
+			name:     "not_yet_on_sale: presale windows opening later, a release with no tickets yet left out",
 			releases: []ReleaseStock{stock(1, 45000, 3), stock(2, 30000, 1), stock(3, 1000, 0)},
 			windows:  []SaleWindow{presale(1, days(1), days(3)), presale(2, days(1), days(3)), public(3, days(5), days(9))},
 			status:   SaleNotYetOnSale, min: int64(30000), max: int64(45000),
@@ -411,29 +420,6 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 	releases, windows := []ReleaseStock{stock(1, 1000, 3)}, []SaleWindow{public(1, days(-1), days(5))}
 	if lowest, highest := priceRange(SaleCancelled, releases, windows, now); lowest != nil || highest != nil {
 		t.Errorf("cancelled: range = %v to %v, want nil to nil", deref(lowest), deref(highest))
-	}
-}
-
-func TestSaleDates(t *testing.T) {
-	onSale, pre := saleDates([]SaleWindow{
-		public(1, days(5), days(90)),
-		presale(1, days(-2), days(5)),
-		public(2, days(-1), days(90)), // earliest public, already started
-		presale(3, days(1), days(4)),
-	})
-	if onSale == nil || !onSale.Equal(days(-1)) {
-		t.Errorf("on_sale_at = %v, want %v", onSale, days(-1))
-	}
-	if pre == nil || !pre.Equal(days(-2)) {
-		t.Errorf("presale_at = %v, want %v", pre, days(-2))
-	}
-
-	onSale, pre = saleDates([]SaleWindow{public(1, days(1), days(2))})
-	if pre != nil {
-		t.Errorf("presale_at = %v, want nil when there is no presale", pre)
-	}
-	if onSale == nil {
-		t.Error("on_sale_at = nil, want the public window's start")
 	}
 }
 
@@ -564,80 +550,151 @@ func deref(p *int64) any {
 	return *p
 }
 
-// A not_yet_on_sale event's on_sale_at is the earliest public window that
-// hasn't started yet, not an earlier one that opened and closed (decided
-// 2026-12-10, the third review); with only a presale opening later, it is
-// null. Other statuses keep the earliest public window.
-func TestEventPageNotYetOnSaleDate(t *testing.T) {
-	page := func(windows ...SaleWindow) EventPage {
-		t.Helper()
-		p, err := newTestService(fakeEvents{data: EventData{
-			Event:    Event{ID: 1, Status: "published"},
-			Releases: []ReleaseStock{soldStock(1, 4), stock(2, 19900, 4), stock(3, 45000, 2)},
-			Windows:  windows,
-		}}).EventPage(context.Background(), 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p
+// The event page's dates follow the status (decided 2026-12-10, the third
+// review of build step 7): on_sale, the public window open now and no
+// presale date; presale, the presale open now and the next public start of
+// releases with tickets; all_held, as on_sale or presale for the held
+// tickets (Claude's call); not_yet_on_sale, the next presale and public
+// starts of releases with tickets (their price range too), or, only if
+// none, of releases with no tickets yet (no price); sold_out, sales_ended
+// and cancelled, none.
+func TestEventPageDatesFollowTheStatus(t *testing.T) {
+	held := func(id, price, n int64) ReleaseStock {
+		return ReleaseStock{ID: id, PriceCents: price, HeldTickets: n, TotalTickets: n}
 	}
-	when := func(p *time.Time) any {
+	soon := now.Add(time.Hour)
+	type want struct {
+		status              SaleStatus
+		onSaleAt, presaleAt *time.Time
+		min, max            any // int64, or "nil"
+	}
+	tests := []struct {
+		name      string
+		cancelled bool
+		releases  []ReleaseStock
+		windows   []SaleWindow
+		want      want
+	}{
+		{
+			// The seed's concert: the presale opened before the public sale.
+			name:     "on_sale: the public window open now, no presale date",
+			releases: []ReleaseStock{stock(1, 45000, 2), stock(2, 19900, 4), stock(3, 9900, 4)},
+			windows: []SaleWindow{
+				presale(1, days(-2), days(5)), public(1, days(5), days(9)), public(2, days(-1), days(9)), public(3, days(7), days(9)),
+			},
+			want: want{SaleOnSale, ptr(days(-1)), nil, int64(19900), int64(19900)},
+		},
+		{
+			name:     "on_sale: not a public window of a sold-out release that opened earlier",
+			releases: []ReleaseStock{soldStock(1, 4), stock(2, 19900, 4)},
+			windows:  []SaleWindow{public(1, days(-10), days(9)), public(2, days(-1), days(9))},
+			want:     want{SaleOnSale, ptr(days(-1)), nil, int64(19900), int64(19900)},
+		},
+		{
+			// The lead's case: presale_at was the earliest presale ever, one
+			// that had closed, not the one open now.
+			name:     "presale: the presale open now, not an earlier one; the next public start",
+			releases: []ReleaseStock{stock(1, 45000, 2), stock(2, 19900, 4)},
+			windows:  []SaleWindow{presale(1, days(-10), days(-5)), presale(1, days(-1), days(2)), public(2, days(3), days(9))},
+			want:     want{SalePresale, ptr(days(3)), ptr(days(-1)), int64(45000), int64(45000)},
+		},
+		{
+			name:     "presale: no next public start from a sold-out release",
+			releases: []ReleaseStock{stock(1, 45000, 2), soldStock(2, 4)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(2, days(3), days(9))},
+			want:     want{SalePresale, nil, ptr(days(-1)), int64(45000), int64(45000)},
+		},
+		{
+			name:     "all_held in a public window: like on_sale",
+			releases: []ReleaseStock{held(1, 19900, 2)},
+			windows:  []SaleWindow{presale(1, days(-3), days(-2)), public(1, days(-1), days(9))},
+			want:     want{SaleAllHeld, ptr(days(-1)), nil, int64(19900), int64(19900)},
+		},
+		{
+			name:     "all_held in a presale: like presale",
+			releases: []ReleaseStock{held(1, 45000, 2), stock(2, 19900, 4)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(2, days(3), days(9))},
+			want:     want{SaleAllHeld, ptr(days(3)), ptr(days(-1)), int64(45000), int64(45000)},
+		},
+		{
+			// The reviewer's case: R1 has no tickets yet and opens in 2
+			// days, R2 has tickets at $199 and opens in 5: dates and price
+			// both from R2.
+			name:     "not_yet_on_sale: R1 with no tickets yet, R2 with tickets",
+			releases: []ReleaseStock{stock(1, 9900, 0), stock(2, 19900, 4)},
+			windows:  []SaleWindow{public(1, days(2), days(9)), public(2, days(5), days(9))},
+			want:     want{SaleNotYetOnSale, ptr(days(5)), nil, int64(19900), int64(19900)},
+		},
+		{
+			name:     "not_yet_on_sale: the next presale and public starts of releases with tickets",
+			releases: []ReleaseStock{stock(1, 45000, 2), held(2, 19900, 1), soldStock(3, 4)},
+			windows: []SaleWindow{
+				public(1, days(-10), days(-5)), presale(1, days(1), days(2)), public(2, days(3), days(9)), presale(3, soon, days(9)), public(3, days(2), days(9)),
+			},
+			want: want{SaleNotYetOnSale, ptr(days(3)), ptr(days(1)), int64(19900), int64(45000)},
+		},
+		{
+			name:     "not_yet_on_sale: only releases with no tickets yet, their dates, no price",
+			releases: []ReleaseStock{stock(1, 9900, 0), stock(2, 45000, 0), soldStock(3, 4)},
+			windows:  []SaleWindow{public(1, days(4), days(9)), presale(2, days(2), days(3)), public(3, days(1), days(9))},
+			want:     want{SaleNotYetOnSale, ptr(days(4)), ptr(days(2)), "nil", "nil"},
+		},
+		{
+			name:     "not_yet_on_sale: no tickets yet in a window open now, no date",
+			releases: []ReleaseStock{stock(1, 9900, 0)},
+			windows:  []SaleWindow{public(1, days(-1), days(9))},
+			want:     want{SaleNotYetOnSale, nil, nil, "nil", "nil"},
+		},
+		{
+			// It showed the later public window; nothing is left to buy there.
+			name:     "sold_out with a public window still to come: no dates",
+			releases: []ReleaseStock{soldStock(1, 4)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(1, days(5), days(10))},
+			want:     want{SaleSoldOut, nil, nil, "nil", "nil"},
+		},
+		{
+			name:     "sales_ended: no dates",
+			releases: []ReleaseStock{stock(1, 19900, 4)},
+			windows:  []SaleWindow{presale(1, days(-10), days(-8)), public(1, days(-7), days(-1))},
+			want:     want{SaleEnded, nil, nil, "nil", "nil"},
+		},
+		{
+			name:      "cancelled: no dates",
+			cancelled: true,
+			releases:  []ReleaseStock{stock(1, 19900, 4)},
+			windows:   []SaleWindow{public(1, days(-1), days(9)), presale(1, days(2), days(3))},
+			want:      want{SaleCancelled, nil, nil, "nil", "nil"},
+		},
+		{
+			name:     "no windows at all: no dates",
+			releases: []ReleaseStock{stock(1, 19900, 4)},
+			want:     want{SaleNotYetOnSale, nil, nil, "nil", "nil"},
+		},
+	}
+	when := func(p *time.Time) string {
 		if p == nil {
 			return "nil"
 		}
-		return *p
+		return p.String()
 	}
-
-	p := page(public(1, days(-10), days(-5)), public(2, days(3), days(9)), public(2, days(7), days(9)), presale(3, days(1), days(2)))
-	if p.SaleStatus != SaleNotYetOnSale || p.OnSaleAt == nil || !p.OnSaleAt.Equal(days(3)) {
-		t.Errorf("not_yet_on_sale: %q, on_sale_at %v; want the next public window, %v", p.SaleStatus, when(p.OnSaleAt), days(3))
-	}
-	if p.PresaleAt == nil || !p.PresaleAt.Equal(days(1)) {
-		t.Errorf("presale_at %v; want %v", when(p.PresaleAt), days(1))
-	}
-
-	p = page(public(1, days(-10), days(-5)), presale(3, days(1), days(2)))
-	if p.SaleStatus != SaleNotYetOnSale || p.OnSaleAt != nil {
-		t.Errorf("only a presale later: %q, on_sale_at %v; want not_yet_on_sale, nil", p.SaleStatus, when(p.OnSaleAt))
-	}
-
-	p = page(public(1, days(-10), days(-5)), public(2, days(-1), days(9)), public(3, days(3), days(9)))
-	if p.SaleStatus != SaleOnSale || p.OnSaleAt == nil || !p.OnSaleAt.Equal(days(-10)) {
-		t.Errorf("on_sale: %q, on_sale_at %v; want the earliest public window, %v", p.SaleStatus, when(p.OnSaleAt), days(-10))
-	}
-}
-
-// on_sale_at for not_yet_on_sale counts only the public windows of
-// releases rule 5 counts: with tickets available or held, or none yet
-// (decided 2026-12-10, after the review of build step 7). R1, sold out,
-// has a public window opening in 2 days, R2, with tickets, one in 5 days:
-// the fan can buy in 5 days, not 2. A release with no tickets yet counts.
-func TestEventPageOnSaleAtSkipsSoldOutReleases(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		releases []ReleaseStock
-		want     *time.Time
-	}{
-		{"R1 sold out, R2 with tickets", []ReleaseStock{soldStock(1, 4), stock(2, 19900, 4)}, ptr(days(5))},
-		{"R1 with no tickets yet", []ReleaseStock{stock(1, 19900, 0), stock(2, 19900, 4)}, ptr(days(2))},
-		{"R1 held", []ReleaseStock{heldStock(1, 2), stock(2, 19900, 4)}, ptr(days(2))},
-		{"R2 sold out too, R3 a presale", []ReleaseStock{soldStock(1, 4), soldStock(2, 4), stock(3, 45000, 2)}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	same := func(a, b *time.Time) bool { return (a == nil) == (b == nil) && (a == nil || a.Equal(*b)) }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status := "published"
+			if tt.cancelled {
+				status = "cancelled"
+			}
 			p, err := newTestService(fakeEvents{data: EventData{
-				Event:    Event{ID: 1, Status: "published"},
-				Releases: tc.releases,
-				Windows:  []SaleWindow{public(1, days(2), days(9)), public(2, days(5), days(9)), presale(3, days(1), days(2))},
+				Event: Event{ID: 1, Status: status}, Releases: tt.releases, Windows: tt.windows,
 			}}).EventPage(context.Background(), 1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := "nil"
-			if p.OnSaleAt != nil {
-				got = p.OnSaleAt.String()
-			}
-			if p.SaleStatus != SaleNotYetOnSale || (p.OnSaleAt == nil) != (tc.want == nil) || (tc.want != nil && !p.OnSaleAt.Equal(*tc.want)) {
-				t.Errorf("%q, on_sale_at %s; want not_yet_on_sale, %v", p.SaleStatus, got, tc.want)
+			if p.SaleStatus != tt.want.status || !same(p.OnSaleAt, tt.want.onSaleAt) || !same(p.PresaleAt, tt.want.presaleAt) ||
+				deref(p.MinPriceCents) != tt.want.min || deref(p.MaxPriceCents) != tt.want.max {
+				t.Errorf("%q, on_sale_at %s, presale_at %s, prices %v to %v; want %q, %s, %s, %v to %v",
+					p.SaleStatus, when(p.OnSaleAt), when(p.PresaleAt), deref(p.MinPriceCents), deref(p.MaxPriceCents),
+					tt.want.status, when(tt.want.onSaleAt), when(tt.want.presaleAt), tt.want.min, tt.want.max)
 			}
 		})
 	}

@@ -234,9 +234,12 @@ ORDER BY e.event_id, v.price DESC, v.release_name; -- stable IDs, as for events
 
 -- Windows open at 10:00 New York time. A window without an end day closes
 -- when the event starts. Production Hold and Night 2 get no windows.
-INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
+-- A presale code belongs to one release of its event: no two releases of an
+-- event share one (the database refuses it, decided 2026-12-10).
+INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
 SELECT
   r.release_id,
+  r.event_id,
   pg_temp.ny(v.opens_in_days, '10:00'),
   COALESCE(pg_temp.ny(v.closes_in_days, '10:00'), e.starts_at),
   v.presale_code

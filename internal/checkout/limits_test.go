@@ -72,15 +72,22 @@ func TestCreateHoldSpinLimit(t *testing.T) {
 		t.Errorf("another event: %v; want a hold", err)
 	}
 
-	// The window: ended 50 minutes ago at the oldest, one more may start in
-	// 10; and only the five most recent decide.
-	exec(t, tx, `UPDATE holds SET ended_at = now() - interval '50 minutes' WHERE user_id = $1 AND event_id = $2`, fan, f.eventID)
+	// The window, the five spread over the hour (the third review of build
+	// step 7, 2026-12-10: all at one time, the oldest, the newest and the
+	// limit-th most recent looked the same): ended 10, 20, 30, 40 and 50
+	// minutes ago, one more may start in 10, when the oldest leaves the hour.
+	exec(t, tx, `UPDATE holds h SET ended_at = now() - r.n * interval '10 minutes'
+		FROM (SELECT hold_id, row_number() OVER (ORDER BY hold_id) AS n FROM holds WHERE user_id = $1 AND event_id = $2) r
+		WHERE h.hold_id = r.hold_id`, fan, f.eventID)
 	wantRetryAfter(t, wantCode(t, post(), "hold_limit"), 10*time.Minute)
-	endedHolds(t, tx, fan, f.eventID, 1, "expired", 20*time.Minute) // 6 counted: the 5th newest is 50 minutes old
-	wantRetryAfter(t, wantCode(t, post(), "hold_limit"), 10*time.Minute)
-	exec(t, tx, `UPDATE holds SET ended_at = now() - interval '61 minutes' WHERE user_id = $1 AND event_id = $2 AND ended_at < now() - interval '30 minutes'`, fan, f.eventID)
+	// A sixth, 5 minutes ago: the five most recent are 5 to 40 minutes old,
+	// so the wait is 20 minutes (the oldest would say 10, the newest 55).
+	endedHolds(t, tx, fan, f.eventID, 1, "expired", 5*time.Minute)
+	wantRetryAfter(t, wantCode(t, post(), "hold_limit"), 20*time.Minute)
+	// The 40 and 50 minute ones out of the hour: 4 left, a hold may start.
+	exec(t, tx, `UPDATE holds SET ended_at = now() - interval '61 minutes' WHERE user_id = $1 AND event_id = $2 AND ended_at < now() - interval '35 minutes'`, fan, f.eventID)
 	if err := post(); err != nil {
-		t.Errorf("the five old ones out of the hour, one left: %v; want a hold", err)
+		t.Errorf("4 left in the hour: %v; want a hold", err)
 	}
 }
 
@@ -454,6 +461,85 @@ func TestPresaleLockoutFailsClosed(t *testing.T) {
 			t.Errorf("code %q: an apperr (%v); want a 500", code, err)
 		}
 	}
+}
+
+// A store failing on the second presale release's count fails the request
+// (500) after giving back the first release's attempt, already counted:
+// the fan isn't charged for a request that compared nothing (the third
+// review of build step 7, 2026-12-10).
+func TestPresaleStoreFailureRefundsTheCountedKeys(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 2)
+	vip := f.moveToRelease(t, tx, f.tickets[:1], "presale:SECRET")
+	fanClub := f.moveToRelease(t, tx, f.tickets[1:], "presale:OTHER")
+	down := errors.New("limits store down")
+	store := &flakyLockout{Lockout: newPresaleStore(), err: down}
+	s, err := NewService(NewRepository(tx), nil, nil, store, testPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fan := f.user(t, tx, "fan")
+	_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:1], PresaleCode: "WRONG"})
+	wantCode(t, err, "wrong_presale_code")
+
+	store.failAttempt = itoa(fan) + ":" + itoa(f.eventID) + ":" + itoa(fanClub)
+	_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets, PresaleCode: "WRONG"})
+	if _, ok := apperr.As(err); ok || !errors.Is(err, down) {
+		t.Fatalf("the second key failing: %v; want the store's error, a 500", err)
+	}
+	if n := presaleCount(t, store, s, fan, f.eventID, vip); n != 1 {
+		t.Errorf("VIP's count after the request failed on the fan club's: %d; want 1, its attempt given back", n)
+	}
+}
+
+// A right code whose reset fails gives its attempt back instead (the third
+// review of build step 7, 2026-12-10): 2 wrong, then the right code with
+// the reset failing → the hold is made and the count stays 2, never 3.
+func TestPresaleResetFailureGivesTheAttemptBack(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	presale := f.moveToRelease(t, tx, f.tickets, "presale:SECRET")
+	store := &flakyLockout{Lockout: newPresaleStore(), err: errors.New("reset failed"), failReset: true}
+	s, err := NewService(NewRepository(tx), nil, nil, store, testPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fan := f.user(t, tx, "fan")
+	for range 2 {
+		_, err := s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets, PresaleCode: "WRONG"})
+		wantCode(t, err, "wrong_presale_code")
+	}
+	if _, err := s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets, PresaleCode: "SECRET"}); err != nil {
+		t.Fatalf("the right code with the reset failing: %v; want a hold", err)
+	}
+	if n := presaleCount(t, store, s, fan, f.eventID, presale); n != 2 {
+		t.Errorf("count %d after the right code with a failed reset; want 2: its attempt given back", n)
+	}
+}
+
+// flakyLockout is a lockout store whose Attempt fails for one key
+// (failAttempt), and whose Reset fails when failReset is set, with err.
+type flakyLockout struct {
+	ratelimit.Lockout
+	err         error
+	failAttempt string
+	failReset   bool
+}
+
+func (l *flakyLockout) Attempt(ctx context.Context, rule ratelimit.LockoutRule, key string) (ratelimit.Attempt, error) {
+	if key == l.failAttempt {
+		return ratelimit.Attempt{}, l.err
+	}
+	return l.Lockout.Attempt(ctx, rule, key)
+}
+
+func (l *flakyLockout) Reset(ctx context.Context, rule ratelimit.LockoutRule, key string) error {
+	if l.failReset {
+		return l.err
+	}
+	return l.Lockout.Reset(ctx, rule, key)
 }
 
 // failingLockout is a lockout store whose every call fails.

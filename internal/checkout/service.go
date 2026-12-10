@@ -391,6 +391,12 @@ type presaleFan struct {
 	userID, eventID int64
 }
 
+// key is the fan's lockout key for one presale release of the event:
+// <user>:<event>:<release>.
+func (f presaleFan) key(releaseID int64) string {
+	return strconv.FormatInt(f.userID, 10) + ":" + strconv.FormatInt(f.eventID, 10) + ":" + strconv.FormatInt(releaseID, 10)
+}
+
 // checkOnSale checks that every ticket's release has a sale window open
 // now. Where a release's open windows are all presales, the code must
 // match one of them; a code sent for a release with a public window open
@@ -518,7 +524,9 @@ func compareCodes(code string, presales []presaleRelease) error {
 //     back (Lockout.Refund: nothing was compared);
 //   - the code matches every release → each count is reset (Lockout.Reset),
 //     like a right password: a fan with a few typos isn't left near the
-//     limit, and two right codes at once can't leave them locked;
+//     limit, and two right codes at once can't leave them locked; a reset
+//     that fails gives the attempt back instead (Lockout.Refund), so the
+//     count is never left higher than the request found it;
 //   - it matches none → a failure for each, kept (403, or 429 on reaching
 //     the limit);
 //   - it matches some but not all (two presales with different codes) →
@@ -526,14 +534,15 @@ func compareCodes(code string, presales []presaleRelease) error {
 //     counted: the matched releases are reset, the others given back.
 //
 // A request without a code is not counted: 429 when one of its releases
-// is locked (Lockout.Peek), else 403 presale_code_required. Store errors
-// fail closed (500), like password_check: the store's fallback already
-// answers from memory while redis-limits is down, and a lockout silently
-// skipped protects nothing.
+// is locked (Lockout.Peek), else 403 presale_code_required. A store error
+// on a count fails the request (500), like password_check, after giving
+// back the attempts already counted in it; but a redis-limits outage never
+// gets here: the store's fallback (LockoutFallback) answers from memory
+// meanwhile, as for login, so only a bug in the store fails a request.
 func (s *Service) checkPresaleCode(ctx context.Context, fan presaleFan, code string, presales []presaleRelease) error {
 	keys := make([]string, len(presales))
 	for i, r := range presales {
-		keys[i] = strconv.FormatInt(fan.userID, 10) + ":" + strconv.FormatInt(fan.eventID, 10) + ":" + strconv.FormatInt(r.id, 10)
+		keys[i] = fan.key(r.id)
 	}
 	if normalizePresaleCode(code) == "" {
 		var lockedFor time.Duration
@@ -560,60 +569,71 @@ func (s *Service) checkPresaleCode(ctx context.Context, fan presaleFan, code str
 	for _, key := range keys {
 		a, err := s.presale.Attempt(ctx, s.presaleRule, key)
 		if err != nil {
-			s.refundPresale(settle, keys[:len(attempts)])
+			s.refundPresale(settle, fan, presales[:len(attempts)])
 			return fmt.Errorf("presale code lockout: %w", err)
 		}
 		attempts = append(attempts, a)
 	}
 	var lockedFor time.Duration
-	var notLocked []string
+	var notLocked []presaleRelease
 	for i, a := range attempts {
 		if a.Locked(s.presaleRule) {
 			lockedFor = max(lockedFor, a.ResetIn)
 		} else {
-			notLocked = append(notLocked, keys[i])
+			notLocked = append(notLocked, presales[i])
 		}
 	}
 	if lockedFor > 0 {
-		s.refundPresale(settle, notLocked)
+		s.refundPresale(settle, fan, notLocked)
 		return errPresaleCodeLocked(lockedFor)
 	}
 
 	unmatched := unmatchedReleases(code, presales)
 	if len(unmatched) == len(presales) { // matches none: a failure for each
-		for _, a := range attempts {
+		var lockedReleases []int64
+		for i, a := range attempts {
 			if a.Last(s.presaleRule) {
 				lockedFor = max(lockedFor, a.ResetIn)
+				lockedReleases = append(lockedReleases, presales[i].id)
 			}
 		}
 		if lockedFor > 0 {
 			slog.WarnContext(ctx, "presale code locked after repeated wrong codes",
-				"event_id", fan.eventID, "locked_for", lockedFor.String())
+				"event_id", fan.eventID, "release_ids", lockedReleases, "locked_for", lockedFor.String())
 			return errPresaleCodeLocked(lockedFor)
 		}
 		return errWrongPresaleCode
 	}
-	var refund []string
-	for i, r := range presales {
+	// The matched releases are reset; a reset that fails gives the attempt
+	// back instead, so a right code never leaves the count higher than it
+	// found it. The unmatched ones (a partial match) are given back.
+	var refund []presaleRelease
+	for _, r := range presales {
 		if slices.Contains(unmatched, r.id) {
-			refund = append(refund, keys[i])
-		} else if err := s.presale.Reset(settle, s.presaleRule, keys[i]); err != nil {
-			slog.WarnContext(ctx, "presale code lockout reset failed", "error", err)
+			refund = append(refund, r)
+		} else if err := s.presale.Reset(settle, s.presaleRule, fan.key(r.id)); err != nil {
+			slog.WarnContext(ctx, "presale code lockout reset failed; giving the attempt back",
+				"event_id", fan.eventID, "release_id", r.id, "error", err)
+			refund = append(refund, r)
 		}
 	}
-	s.refundPresale(settle, refund)
+	s.refundPresale(settle, fan, refund)
 	if len(unmatched) > 0 {
 		return wrongCodeError(unmatched, presales)
 	}
 	return nil
 }
 
-// refundPresale gives back one attempt on each key; failures are logged
-// (the count stays one higher until its window ends).
-func (s *Service) refundPresale(ctx context.Context, keys []string) {
-	for _, key := range keys {
-		if err := s.presale.Refund(ctx, s.presaleRule, key); err != nil {
-			slog.WarnContext(ctx, "presale code lockout refund failed", "error", err)
+// refundPresale gives the fan back one attempt on each release (ctx is
+// the settling context, apart from the request's cancellation). Each is
+// tried even when an earlier one fails; a failure is logged with its event
+// and release (the count stays one higher until its window ends: nothing
+// else can undo it, and failing the request would not either).
+func (s *Service) refundPresale(ctx context.Context, fan presaleFan, releases []presaleRelease) {
+	for _, r := range releases {
+		if err := s.presale.Refund(ctx, s.presaleRule, fan.key(r.id)); err != nil {
+			slog.WarnContext(ctx, "presale code lockout refund failed",
+				"event_id", fan.eventID, "release_id", r.id, "error", err)
 		}
 	}
 }

@@ -465,7 +465,9 @@ func dueHolds(t *testing.T, pool *pgxpool.Pool, f fixture, n int) []int64 {
 // A hold whose transaction fails (here: a statement timing out while one
 // of its tickets is locked by another session) is counted and skipped: the other due holds are still expired,
 // and the run ends with an error naming the failure, for the next run to
-// try again.
+// try again. Its batch came back short, so the run listed every due hold:
+// it is complete, and forgets the skip count of a hold no longer due (the
+// third review of build step 7, 2026-12-10: the failure kept it).
 func TestExpirerSkipsAFailingHold(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -482,7 +484,12 @@ func TestExpirerSkipsAFailingHold(t *testing.T) {
 	// The statement's own timeout (57014), shorter than the worker's lock
 	// timeout, which would only skip the hold.
 	exec(t, tx, `SET LOCAL statement_timeout = '200ms'`)
-	result, err := NewExpirer(NewRepository(tx), nil).ExpireDue(ctx)
+	e := NewExpirer(NewRepository(tx), nil)
+	e.skips = map[int64]int{-1: 3} // a hold skipped before, no longer due
+	result, err := e.ExpireDue(ctx)
+	if _, kept := e.skips[-1]; kept {
+		t.Errorf("after a run that listed every due hold, one failing: %v; want the stale count forgotten", e.skips)
+	}
 	if err == nil || result.Failed < 1 || !strings.Contains(fmt.Sprint(err), fmt.Sprintf("expire hold %d", holds[0])) {
 		t.Errorf("ExpireDue: %+v, %v; want an error naming hold %d", result, err, holds[0])
 	}

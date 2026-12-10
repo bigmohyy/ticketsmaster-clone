@@ -91,12 +91,12 @@ INSERT INTO releases (event_id, release_name, release_type, price)
   FROM events, (VALUES ('Standard', 'standard', 129.50), ('VIP', 'vip', 450.00),
                        ('Empty', 'standard', 10.00)) AS r (name, type, price)
   WHERE event_name = 'Repo Test Event';
-INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
-  SELECT r.release_id, '2029-06-01 10:00+00', '2030-01-01 20:00+00', NULL
+INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
+  SELECT r.release_id, r.event_id, '2029-06-01 10:00+00', '2030-01-01 20:00+00', NULL
   FROM releases r JOIN events e USING (event_id)
   WHERE e.event_name = 'Repo Test Event' AND r.release_name = 'Standard';
-INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
-  SELECT r.release_id, '2029-05-01 10:00+00', '2029-05-08 10:00+00', 'SECRET'
+INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
+  SELECT r.release_id, r.event_id, '2029-05-01 10:00+00', '2029-05-08 10:00+00', 'SECRET'
   FROM releases r JOIN events e USING (event_id)
   WHERE e.event_name = 'Repo Test Event' AND r.release_name = 'VIP';
 INSERT INTO tickets (event_id, seat_id, release_id)
@@ -450,7 +450,7 @@ func TestEventDataNotFound(t *testing.T) {
 // couldn't be bought). Every ticket sold during the window → sold_out. A
 // ticket whose seat is outside the event's layout counts for nothing, like
 // an available one (the stock query's layout condition): with only those,
-// the event is sold_out.
+// the release has no tickets yet, so the event is not_yet_on_sale.
 func TestEventPageAllHeld(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
@@ -520,8 +520,11 @@ func TestEventPageAllHeld(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("move the seats: %v", err)
 	}
-	if got := status(duringStandard); got != catalog.SaleSoldOut {
-		t.Errorf("only tickets outside the layout: %q; want sold_out (Standard's window open, nothing in it)", got)
+	// No ticket counts, so the release has none yet: not_yet_on_sale, open
+	// window or not (decided 2026-12-10, the third review of build step 7;
+	// it was sold_out).
+	if got := status(duringStandard); got != catalog.SaleNotYetOnSale {
+		t.Errorf("only tickets outside the layout: %q; want not_yet_on_sale (Standard's window open, no tickets in it)", got)
 	}
 }
 

@@ -150,6 +150,7 @@ type ReleaseWindow struct {
 	PresaleCode *string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+	EventID     int64
 }
 
 type Seat struct {

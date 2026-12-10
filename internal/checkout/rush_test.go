@@ -140,9 +140,9 @@ func (f fixture) openWindowAgo(t *testing.T, conn Conn, ago, closes time.Duratio
 	if code != "" {
 		presale = &code
 	}
-	exec(t, conn, `INSERT INTO release_windows (release_id, starts_at, ends_at, presale_code)
-		VALUES ($1, now() - $2::bigint * interval '1 millisecond', now() + $3::bigint * interval '1 millisecond', $4)`,
-		f.releaseID, ago.Milliseconds(), closes.Milliseconds(), presale)
+	exec(t, conn, `INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
+		VALUES ($1, $5, now() - $2::bigint * interval '1 millisecond', now() + $3::bigint * interval '1 millisecond', $4)`,
+		f.releaseID, ago.Milliseconds(), closes.Milliseconds(), presale, f.eventID)
 }
 
 // NewService's checks of the policy: a rush hold at most as long as a

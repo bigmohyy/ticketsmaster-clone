@@ -319,7 +319,7 @@ const (
 	SaleOnSale       SaleStatus = "on_sale"         // a public window open now has available tickets
 	SalePresale      SaleStatus = "presale"         // only presale (code) windows open now have available tickets
 	SaleAllHeld      SaleStatus = "all_held"        // a window open now has held tickets, none available: they come back if a hold ends unpaid
-	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has available or held tickets, or its release has none yet; or no window at all
+	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has available or held tickets, or a window open now or later has a release with none yet; or no window at all
 	SaleSoldOut      SaleStatus = "sold_out"        // a window is open now or opens later, and its releases' tickets are all sold
 	SaleEnded        SaleStatus = "sales_ended"     // every window has closed
 )
@@ -332,18 +332,18 @@ type EventPage struct {
 	Matches    []Match
 
 	SaleStatus SaleStatus
-	// OnSaleAt is when the public sale opens (or opened): the earliest
-	// public window; for a not_yet_on_sale event, the earliest public window
-	// that hasn't started yet (decided 2026-12-10). Nil if there is none.
-	OnSaleAt *time.Time
-	// PresaleAt is the earliest presale window. Nil if there is none.
+	// OnSaleAt and PresaleAt follow SaleStatus (saleDates, decided
+	// 2026-12-10): the public sale and the presale the status is about,
+	// open now or next; both nil for sold_out, sales_ended and cancelled,
+	// and wherever no window qualifies.
+	OnSaleAt  *time.Time
 	PresaleAt *time.Time
 
 	// MinPriceCents and MaxPriceCents cover the tickets SaleStatus is about
 	// (priceRange): on_sale, the available tickets in public windows open
 	// now; presale, those in releases with presale windows open; all_held,
 	// the held tickets in open windows (public first); not_yet_on_sale, the
-	// tickets in windows opening later (public first). Nil when there are
+	// tickets in windows opening later, public or presale. Nil when there are
 	// none, and always for sold_out, sales_ended and cancelled.
 	MinPriceCents *int64
 	MaxPriceCents *int64

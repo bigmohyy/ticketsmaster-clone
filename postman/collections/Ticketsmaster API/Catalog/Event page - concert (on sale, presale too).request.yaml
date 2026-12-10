@@ -30,10 +30,9 @@ scripts:
           pm.expect(e.min_price).to.eql(19900);
           pm.expect(e.max_price).to.eql(19900);
       });
-      pm.test('presale started before the public sale, both in the past', () => {
-          const presale = new Date(e.presale_at), onSale = new Date(e.on_sale_at);
-          pm.expect(presale.getTime()).to.be.below(onSale.getTime());
-          pm.expect(onSale.getTime()).to.be.below(Date.now());
+      pm.test('dates follow the status: on_sale_at the public window open now, no presale date', () => {
+          pm.expect(new Date(e.on_sale_at).getTime()).to.be.below(Date.now());
+          pm.expect(e.presale_at).to.eql(null);
       });
       pm.test('times are UTC', () => pm.expect(e.starts_at).to.match(/Z$/));
       pm.test('anonymous: limited per IP (600)', () => {

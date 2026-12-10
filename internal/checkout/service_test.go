@@ -88,8 +88,19 @@ type fixture struct {
 
 func newFixture(t *testing.T, conn db.DBTX, seats int) fixture {
 	t.Helper()
+	return newFixtureTagged(t, conn, newFixtureTag(), seats)
+}
+
+// newFixtureTag returns a name no other fixture has, even in a parallel
+// run: every row of a fixture is found by it.
+func newFixtureTag() string {
+	return "chk" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
+}
+
+// newFixtureTagged is newFixture with its tag chosen by the caller.
+func newFixtureTagged(t *testing.T, conn db.DBTX, tag string, seats int) fixture {
+	t.Helper()
 	ctx := context.Background()
-	tag := "chk" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
 	_, err := conn.Exec(ctx, fmt.Sprintf(`
 INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('%[1]s', '%[1]s@org.example', 'x');
 INSERT INTO cities (city_name, country) VALUES ('%[1]s', 'Testland');
@@ -137,27 +148,33 @@ INSERT INTO tickets (event_id, seat_id, release_id)
 }
 
 // committedFixture is newFixture on the pool, deleted when the test ends
-// with its holds and users.
+// with its holds and users. The cleanup is registered before anything is
+// created, and finds every row by the fixture's tag, never by an ID read
+// later: a fixture that fails halfway (its IDs never read), or a test
+// failing right after it, still leaves nothing behind (found in review,
+// 2026-12-10: the cleanup used to be registered only once newFixture had
+// returned). Only a test binary that dies (go test's -timeout panic, a
+// crash) skips every cleanup; those rows carry the "chk" prefix.
 func committedFixture(t *testing.T, pool *pgxpool.Pool, seats int) fixture {
 	t.Helper()
-	f := newFixture(t, pool, seats)
+	tag := newFixtureTag()
 	t.Cleanup(func() {
 		_, err := pool.Exec(context.Background(), fmt.Sprintf(`
-DELETE FROM tickets WHERE event_id = %[2]d;
-DELETE FROM holds WHERE event_id = %[2]d;
+DELETE FROM tickets WHERE event_id IN (SELECT event_id FROM events WHERE event_name = '%[1]s');
+DELETE FROM holds WHERE event_id IN (SELECT event_id FROM events WHERE event_name = '%[1]s');
 DELETE FROM users WHERE email LIKE '%[1]s-%%';
-DELETE FROM events WHERE event_id = %[2]d;
+DELETE FROM events WHERE event_name = '%[1]s';
 DELETE FROM layouts WHERE layout_name IN ('%[1]s', '%[1]s-moved'); -- with moveToNewLayout's
 DELETE FROM venues WHERE venue_name = '%[1]s';
 DELETE FROM cities WHERE city_name = '%[1]s';
 DELETE FROM subcategories WHERE subcategory_name = '%[1]s';
 DELETE FROM categories WHERE category_name = '%[1]s';
-DELETE FROM organizations WHERE org_name = '%[1]s';`, f.tag, f.eventID))
+DELETE FROM organizations WHERE org_name = '%[1]s';`, tag))
 		if err != nil {
 			t.Errorf("fixture cleanup: %v", err)
 		}
 	})
-	return f
+	return newFixtureTagged(t, pool, tag, seats)
 }
 
 // user creates a fan the committed fixture's cleanup deletes.

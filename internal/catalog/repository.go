@@ -141,6 +141,7 @@ func eventData(ctx context.Context, q *db.Queries, eventID int64) (EventData, er
 			PriceCents:       s.PriceCents,
 			AvailableTickets: s.AvailableTickets,
 			HeldTickets:      s.HeldTickets,
+			TotalTickets:     s.TotalTickets,
 		})
 	}
 	return data, nil

@@ -309,6 +309,11 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 	}
 	page.OnSaleAt, page.PresaleAt = saleDates(data.Windows)
 	page.SaleStatus = saleStatus(data.Event.Status, data.Releases, data.Windows, now)
+	if page.SaleStatus == SaleNotYetOnSale {
+		// When the public sale opens next, not when an earlier one opened
+		// (decided 2026-12-10, the third review).
+		page.OnSaleAt = nextPublicStart(data.Windows, now)
+	}
 	page.MinPriceCents, page.MaxPriceCents = priceRange(page.SaleStatus, data.Releases, data.Windows, now)
 	return page, nil
 }
@@ -331,13 +336,29 @@ func saleDates(windows []SaleWindow) (onSaleAt, presaleAt *time.Time) {
 	return onSaleAt, presaleAt
 }
 
+// nextPublicStart returns the start of the earliest public window that
+// hasn't started at time now, or nil if there is none: a not_yet_on_sale
+// event's on_sale_at.
+func nextPublicStart(windows []SaleWindow, now time.Time) *time.Time {
+	var next *time.Time
+	for _, w := range windows {
+		start := w.StartsAt
+		if !w.IsPresale && now.Before(start) && (next == nil || start.Before(*next)) {
+			next = &start
+		}
+	}
+	return next
+}
+
 // windowState says where a set of windows stands at one moment.
 type windowState struct {
-	publicOpen  bool      // a public window is open now
-	presaleOpen bool      // a presale window is open now
-	later       bool      // a window opens later
-	nextStart   time.Time // when the earliest later window opens (if later)
-	any         bool      // the release has at least one window, at any time
+	publicOpen   bool      // a public window is open now
+	presaleOpen  bool      // a presale window is open now
+	later        bool      // a window opens later
+	publicLater  bool      // a public window opens later
+	presaleLater bool      // a presale window opens later
+	nextStart    time.Time // when the earliest later window opens (if later)
+	any          bool      // the release has at least one window, at any time
 }
 
 // windowsByRelease groups the windows' state per release at time now.
@@ -353,6 +374,11 @@ func windowsByRelease(windows []SaleWindow, now time.Time) map[int64]windowState
 				st.nextStart = w.StartsAt
 			}
 			st.later = true
+			if w.IsPresale {
+				st.presaleLater = true
+			} else {
+				st.publicLater = true
+			}
 		case now.Before(w.EndsAt): // started, not ended: open now
 			if w.IsPresale {
 				st.presaleOpen = true
@@ -366,19 +392,22 @@ func windowsByRelease(windows []SaleWindow, now time.Time) map[int64]windowState
 }
 
 // priceRange returns the lowest and highest price, in cents, of the tickets
-// the event's sale status is about (decided 2026-12-09, second review;
-// Step 4 design 4.6), so the range always describes what the status says:
+// the event's sale status is about (decided 2026-12-09, second review, and
+// 2026-12-10, the third; Step 4 design 4.6), so the range always describes
+// what the status says:
 //   - on_sale: available tickets in releases with a public window open now;
-//   - presale: available tickets in releases with only presale windows open
-//     now;
+//   - presale: available tickets in releases with a presale window open now
+//     (none with a public window open now has any: that would be on_sale);
 //   - all_held: held tickets in releases with a public window open now, or,
 //     if there are none, held tickets in releases with a presale window open
 //     now;
-//   - not_yet_on_sale: available and held tickets in releases with a window
-//     opening later;
+//   - not_yet_on_sale: available and held tickets in releases with a public
+//     window opening later, or, if there are none, in releases with a
+//     presale window opening later;
 //   - sold_out, sales_ended, cancelled: none.
 //
-// Both are nil if there are none.
+// Both are nil if there are none (a not_yet_on_sale event whose releases
+// have no tickets yet, or no windows at all).
 func priceRange(status SaleStatus, releases []ReleaseStock, windows []SaleWindow, now time.Time) (lowest, highest *int64) {
 	states := windowsByRelease(windows, now)
 	span := func(counts func(r ReleaseStock, st windowState) bool) (lowest, highest *int64) {
@@ -389,21 +418,33 @@ func priceRange(status SaleStatus, releases []ReleaseStock, windows []SaleWindow
 		}
 		return lowest, highest
 	}
+	// publicFirst is the range of the releases public says count, or, if
+	// they have none, of those presale says count.
+	publicFirst := func(public, presale func(r ReleaseStock, st windowState) bool) (lowest, highest *int64) {
+		if lowest, highest = span(public); lowest == nil {
+			lowest, highest = span(presale)
+		}
+		return lowest, highest
+	}
 	switch status {
 	case SaleOnSale:
 		return span(func(r ReleaseStock, st windowState) bool { return r.AvailableTickets > 0 && st.publicOpen })
 	case SalePresale:
-		return span(func(r ReleaseStock, st windowState) bool {
-			return r.AvailableTickets > 0 && st.presaleOpen && !st.publicOpen
-		})
+		return span(func(r ReleaseStock, st windowState) bool { return r.AvailableTickets > 0 && st.presaleOpen })
 	case SaleAllHeld:
-		lowest, highest = span(func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.publicOpen })
-		if lowest == nil {
-			lowest, highest = span(func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.presaleOpen })
-		}
-		return lowest, highest
+		return publicFirst(
+			func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.publicOpen },
+			func(r ReleaseStock, st windowState) bool { return r.HeldTickets > 0 && st.presaleOpen },
+		)
 	case SaleNotYetOnSale:
-		return span(func(r ReleaseStock, st windowState) bool { return r.AvailableTickets+r.HeldTickets > 0 && st.later })
+		return publicFirst(
+			func(r ReleaseStock, st windowState) bool {
+				return r.AvailableTickets+r.HeldTickets > 0 && st.publicLater
+			},
+			func(r ReleaseStock, st windowState) bool {
+				return r.AvailableTickets+r.HeldTickets > 0 && st.presaleLater
+			},
+		)
 	default:
 		return nil, nil
 	}
@@ -420,21 +461,27 @@ func widen(lowest, highest *int64, price int64) (*int64, *int64) {
 	return lowest, highest
 }
 
-// saleStatus decides the event's sale status at time now, by the tickets
-// a fan can buy now or later (decided 2026-12-09, after review; Step 4
-// design 4.6). The first rule that holds wins, in the order of the
-// SaleStatus constants:
+// saleStatus decides the event's sale status at time now (decided
+// 2026-12-10, the third review; Step 4 design 4.6). The first rule that
+// holds wins, in the order of the SaleStatus constants:
 //  1. the event is cancelled → cancelled;
 //  2. a public window open now has available tickets → on_sale;
-//  3. a presale window open now has available tickets → presale;
+//  3. only presale windows open now have available tickets → presale;
 //  4. a window open now has held tickets → all_held (a hold ending unpaid
 //     frees them while they can be bought);
-//  5. a window opening later has tickets, available or held →
-//     not_yet_on_sale;
-//  6. a window is open now, with nothing left in it → sold_out;
-//  7. otherwise: not_yet_on_sale if the event has no sale windows at all
-//     (published before its sale was scheduled; its sale dates are null),
-//     else sales_ended (every window has closed).
+//  5. a window opening later has available or held tickets, or its release
+//     has no tickets at all yet → not_yet_on_sale;
+//  6. a window is open now or opens later, and its releases' tickets are all
+//     sold → sold_out;
+//  7. no windows at all → not_yet_on_sale (published before its sale was
+//     scheduled; its sale dates are null);
+//  8. every window has closed → sales_ended.
+//
+// Rule 6 needs no count of sold tickets: a release with a window open now
+// or later that reaches it has nothing available or held (rules 2 to 5),
+// and has tickets if its window opens later (rule 5), so all its tickets
+// are sold. A release with a window open now and no tickets at all counts
+// as sold out too (open, with nothing in it).
 //
 // Tickets in releases whose windows have all closed never decide the
 // status, and neither do releases with no windows at all (seats held back,
@@ -446,11 +493,11 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 	}
 
 	states := windowsByRelease(windows, now)
-	var publicAvailable, presaleAvailable, openHeld, laterTickets, anyOpen bool
+	var publicAvailable, presaleAvailable, openHeld, laterUnsold, openOrLater bool
 	for _, r := range releases {
 		st := states[r.ID]
 		open := st.publicOpen || st.presaleOpen
-		anyOpen = anyOpen || open
+		openOrLater = openOrLater || open || st.later
 		if r.AvailableTickets > 0 {
 			publicAvailable = publicAvailable || st.publicOpen
 			presaleAvailable = presaleAvailable || st.presaleOpen
@@ -458,8 +505,8 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 		if r.HeldTickets > 0 && open {
 			openHeld = true
 		}
-		if r.AvailableTickets+r.HeldTickets > 0 && st.later {
-			laterTickets = true
+		if st.later && (r.AvailableTickets+r.HeldTickets > 0 || r.TotalTickets == 0) {
+			laterUnsold = true
 		}
 	}
 
@@ -470,9 +517,9 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 		return SalePresale
 	case openHeld:
 		return SaleAllHeld
-	case laterTickets:
+	case laterUnsold:
 		return SaleNotYetOnSale
-	case anyOpen:
+	case openOrLater:
 		return SaleSoldOut
 	case len(windows) == 0:
 		return SaleNotYetOnSale

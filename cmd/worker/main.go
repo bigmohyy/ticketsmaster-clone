@@ -195,7 +195,8 @@ type holdExpirer interface {
 // review): both are errors, as before, the latter's naming the first
 // failure.
 //
-// Holds skipped for the lock timeout are counted in the Info line, not an
+// Holds skipped because they are locked (the hold's row, NOWAIT, or its
+// tickets past the lock timeout) are counted in the Info line, not an
 // error (decided 2026-12-08, after review): a run that reached its time
 // limit having only skipped holds is not hung either (a Warn, and
 // holdExpirySkippedWait); a finished run whose only due holds were skipped
@@ -210,14 +211,14 @@ func expireHolds(ctx context.Context, expirer holdExpirer) (time.Duration, error
 			"duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
 	}
 	if len(result.Stuck) > 0 {
-		slog.WarnContext(ctx, "hold expiry keeps skipping holds whose tickets another transaction keeps locked",
+		slog.WarnContext(ctx, "hold expiry keeps skipping holds another transaction keeps locked (the hold or its tickets)",
 			"job", "hold-expiry", "hold_ids", result.Stuck, "runs_in_a_row", checkout.ExpirySkipWarnAfter)
 	}
 	onlySkipped := result.Expired == 0 && result.Failed == 0 && result.Skipped > 0
 	if err != nil && result.Failed == 0 && (result.Expired > 0 || onlySkipped) &&
 		errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		if onlySkipped {
-			slog.WarnContext(ctx, "hold expiry: the run reached its time limit skipping holds whose tickets stay locked; the next run starts in 5 s",
+			slog.WarnContext(ctx, "hold expiry: the run reached its time limit skipping locked holds; the next run starts in 5 s",
 				"job", "hold-expiry", "skipped", result.Skipped, "time_limit", holdExpiryTimeout.String())
 			return holdExpirySkippedWait, nil
 		}

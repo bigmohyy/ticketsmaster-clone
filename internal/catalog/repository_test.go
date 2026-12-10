@@ -155,16 +155,17 @@ func TestEventDataReadsEverything(t *testing.T) {
 		t.Errorf("matches = %+v", data.Matches)
 	}
 
-	// Releases come back in release_id order: Standard, VIP, Empty.
-	wantStock := []struct{ price, left, held int64 }{{12950, 2, 1}, {45000, 0, 0}, {1000, 0, 0}}
+	// Releases come back in release_id order: Standard, VIP, Empty (no
+	// tickets at all: a total of 0).
+	wantStock := []struct{ price, left, held, total int64 }{{12950, 2, 1, 3}, {45000, 0, 0, 0}, {1000, 0, 0, 0}}
 	if len(data.Releases) != len(wantStock) {
 		t.Fatalf("releases = %+v, want %d", data.Releases, len(wantStock))
 	}
 	for i, want := range wantStock {
 		got := data.Releases[i]
-		if got.PriceCents != want.price || got.AvailableTickets != want.left || got.HeldTickets != want.held {
-			t.Errorf("release %d = %d cents, %d left, %d held; want %d cents, %d left, %d held",
-				i, got.PriceCents, got.AvailableTickets, got.HeldTickets, want.price, want.left, want.held)
+		if got.PriceCents != want.price || got.AvailableTickets != want.left || got.HeldTickets != want.held || got.TotalTickets != want.total {
+			t.Errorf("release %d = %d cents, %d left, %d held, %d in all; want %d cents, %d left, %d held, %d in all",
+				i, got.PriceCents, got.AvailableTickets, got.HeldTickets, got.TotalTickets, want.price, want.left, want.held, want.total)
 		}
 	}
 
@@ -209,8 +210,8 @@ func TestEventStockCountsOnlySeatsInTheLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EventData: %v", err)
 	}
-	if got := data.Releases[0].AvailableTickets; got != 3 {
-		t.Errorf("Standard has %d available, want 3: the ticket outside the layout must not count", got)
+	if got := data.Releases[0]; got.AvailableTickets != 3 || got.TotalTickets != 3 {
+		t.Errorf("Standard has %d available, %d in all; want 3 and 3: the ticket outside the layout must not count", got.AvailableTickets, got.TotalTickets)
 	}
 }
 
@@ -442,13 +443,14 @@ func TestEventDataNotFound(t *testing.T) {
 }
 
 // The event page says all_held, end to end on the real schema (decided
-// 2026-12-09, Step 4 design 4.6): every Standard ticket held, none left
-// anywhere, during Standard's public window → all_held, priced by the held
-// Standard tickets; the same once every window has closed → sales_ended
-// (freed, they couldn't be bought). A held
+// 2026-12-09, Step 4 design 4.6): two Standard tickets held and the third
+// sold, none left anywhere, during Standard's public window → all_held,
+// priced by the held Standard tickets (the sold one counts for nothing);
+// the same once every window has closed → sales_ended (freed, they
+// couldn't be bought). Every ticket sold during the window → sold_out. A
 // ticket whose seat is outside the event's layout counts for nothing, like
-// an available one (the stock query's layout condition): with only that
-// one held, the event is sold_out.
+// an available one (the stock query's layout condition): with only those,
+// the event is sold_out.
 func TestEventPageAllHeld(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
@@ -464,6 +466,19 @@ func TestEventPageAllHeld(t *testing.T) {
 		holdID, eventID); err != nil {
 		t.Fatalf("hold every ticket: %v", err)
 	}
+	// sell marks tickets sold to the hold's fan: every one when all, else
+	// only the highest ID.
+	sell := func(all bool) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, `
+			UPDATE tickets SET ticket_status = 'sold', hold_id = NULL, held_price = NULL,
+			       owner_id = (SELECT user_id FROM holds WHERE hold_id = $1), barcode = 'repo-' || ticket_id
+			WHERE event_id = $2 AND ($3 OR ticket_id = (SELECT max(ticket_id) FROM tickets WHERE event_id = $2))`,
+			holdID, eventID, all); err != nil {
+			t.Fatalf("sell: %v", err)
+		}
+	}
+	sell(false)
 	page := func(at time.Time) catalog.EventPage {
 		t.Helper()
 		page, err := serviceAt(tx, at).EventPage(ctx, eventID)
@@ -481,11 +496,21 @@ func TestEventPageAllHeld(t *testing.T) {
 			p.SaleStatus, p.MinPriceCents, p.MaxPriceCents)
 	}
 	if got := status(afterEveryWindow); got != catalog.SaleEnded {
-		t.Errorf("every ticket held, every window closed: %q; want sales_ended", got)
+		t.Errorf("every ticket held or sold, every window closed: %q; want sales_ended", got)
+	}
+	sell(true)
+	if p := page(duringStandard); p.SaleStatus != catalog.SaleSoldOut || p.MinPriceCents != nil || p.MaxPriceCents != nil {
+		t.Errorf("every ticket sold, Standard's window open: %q, prices %v to %v; want sold_out, no prices", p.SaleStatus, p.MinPriceCents, p.MaxPriceCents)
+	}
+	// Back to two held and one sold for the layout case.
+	if _, err := tx.Exec(ctx, `
+		UPDATE tickets SET ticket_status = 'held', held_price = 129.50, hold_id = $1, owner_id = NULL, barcode = NULL
+		WHERE event_id = $2 AND ticket_id < (SELECT max(ticket_id) FROM tickets WHERE event_id = $2)`, holdID, eventID); err != nil {
+		t.Fatalf("hold two again: %v", err)
 	}
 
-	// Move every held ticket's seat outside the event's layout: they no
-	// longer count, held or not.
+	// Move every ticket's seat outside the event's layout: they no longer
+	// count, held, sold or not.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO layouts (venue_id, layout_name, image_path)
 		  SELECT venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
@@ -496,7 +521,7 @@ func TestEventPageAllHeld(t *testing.T) {
 		t.Fatalf("move the seats: %v", err)
 	}
 	if got := status(duringStandard); got != catalog.SaleSoldOut {
-		t.Errorf("only tickets outside the layout held: %q; want sold_out", got)
+		t.Errorf("only tickets outside the layout: %q; want sold_out (Standard's window open, nothing in it)", got)
 	}
 }
 

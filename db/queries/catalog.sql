@@ -64,16 +64,18 @@ ORDER BY
 
 -- name: ListEventReleaseStock :many
 -- ListEventReleaseStock returns each of the event's releases with its price
--- in cents, how many of its tickets are still 'available', and how many are
--- 'held' (in a fan's hold: they come back if it ends unpaid). The event
--- page's sale status and price range come from these counts and the
--- windows, in Go (catalog.saleStatus, Step 4 design 4.6); the first rule
--- that holds wins: 1. cancelled; 2. a public window open now has available
--- tickets → on_sale; 3. a presale window open now has available tickets →
+-- in cents, how many of its tickets are still 'available', how many are
+-- 'held' (in a fan's hold: they come back if it ends unpaid), and how many
+-- it has in all (0: none created yet). The event page's sale status and
+-- price range come from these counts and the windows, in Go
+-- (catalog.saleStatus, Step 4 design 4.6); the first rule that holds wins:
+-- 1. cancelled; 2. a public window open now has available tickets →
+-- on_sale; 3. only presale windows open now have available tickets →
 -- presale; 4. a window open now has held tickets → all_held; 5. a window
--- opening later has tickets, available or held → not_yet_on_sale; 6. a
--- window is open now with nothing left → sold_out; 7. otherwise
--- not_yet_on_sale if the event has no windows at all, else sales_ended.
+-- opening later has available or held tickets, or its release has no
+-- tickets at all yet → not_yet_on_sale; 6. a window is open now or opens
+-- later, and its releases' tickets are all sold → sold_out; 7. no windows at
+-- all → not_yet_on_sale; 8. every window has closed → sales_ended.
 -- The LEFT JOINs keep releases with no tickets at all (they count 0).
 --
 -- A ticket counts only if its seat is in the event's layout, the condition
@@ -95,7 +97,11 @@ SELECT
     WHERE
       t.ticket_status = 'held'
       AND sec.layout_id = e.layout_id
-  ) AS held_tickets
+  ) AS held_tickets,
+  count(t.ticket_id) FILTER (
+    WHERE
+      sec.layout_id = e.layout_id
+  ) AS total_tickets
 FROM
   releases r
   JOIN events e ON e.event_id = r.event_id

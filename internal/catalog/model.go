@@ -87,6 +87,10 @@ type ReleaseStock struct {
 	// HeldTickets are in fans' holds: they become available again if a hold
 	// ends unpaid (all_held, Step 4 design 4.6). Never shown as a number.
 	HeldTickets int64
+	// TotalTickets counts every ticket of the release, sold ones included:
+	// 0 means none has been created yet (the release's sale is still being
+	// set up), which saleStatus reads as not_yet_on_sale, not sold_out.
+	TotalTickets int64
 }
 
 // SaleWindow is a period when a release is on sale. A presale window needs
@@ -308,14 +312,15 @@ type TicketList struct {
 type SaleStatus string
 
 // The sale statuses, in order of precedence: the first that applies wins
-// (saleStatus; decided 2026-12-09, after review).
+// (saleStatus; decided 2026-12-10, the third review). not_yet_on_sale is
+// also the status of an event with no windows at all (rule 7).
 const (
 	SaleCancelled    SaleStatus = "cancelled"       // the event is cancelled
 	SaleOnSale       SaleStatus = "on_sale"         // a public window open now has available tickets
-	SalePresale      SaleStatus = "presale"         // a presale (code) window open now has available tickets
+	SalePresale      SaleStatus = "presale"         // only presale (code) windows open now have available tickets
 	SaleAllHeld      SaleStatus = "all_held"        // a window open now has held tickets, none available: they come back if a hold ends unpaid
-	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has tickets, available or held; or no window at all yet
-	SaleSoldOut      SaleStatus = "sold_out"        // a window is open now, with nothing left in it
+	SaleNotYetOnSale SaleStatus = "not_yet_on_sale" // a window opening later has available or held tickets, or its release has none yet; or no window at all
+	SaleSoldOut      SaleStatus = "sold_out"        // a window is open now or opens later, and its releases' tickets are all sold
 	SaleEnded        SaleStatus = "sales_ended"     // every window has closed
 )
 
@@ -328,17 +333,18 @@ type EventPage struct {
 
 	SaleStatus SaleStatus
 	// OnSaleAt is when the public sale opens (or opened): the earliest
-	// public window. Nil if the event has no public window.
+	// public window; for a not_yet_on_sale event, the earliest public window
+	// that hasn't started yet (decided 2026-12-10). Nil if there is none.
 	OnSaleAt *time.Time
 	// PresaleAt is the earliest presale window. Nil if there is none.
 	PresaleAt *time.Time
 
 	// MinPriceCents and MaxPriceCents cover the tickets SaleStatus is about
 	// (priceRange): on_sale, the available tickets in public windows open
-	// now; presale, those in releases with only presale windows open;
-	// all_held, the held tickets in open windows (public first);
-	// not_yet_on_sale, the tickets in windows opening later. Nil when there
-	// are none, and always for sold_out, sales_ended and cancelled.
+	// now; presale, those in releases with presale windows open; all_held,
+	// the held tickets in open windows (public first); not_yet_on_sale, the
+	// tickets in windows opening later (public first). Nil when there are
+	// none, and always for sold_out, sales_ended and cancelled.
 	MinPriceCents *int64
 	MaxPriceCents *int64
 

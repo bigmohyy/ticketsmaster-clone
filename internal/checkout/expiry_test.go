@@ -122,12 +122,13 @@ func TestExpirerRechecksUnderTheLock(t *testing.T) {
 }
 
 // A hold another transaction has locked (a PATCH, a DELETE, a payment) is
-// skipped, never waited for (SKIP LOCKED, decided 2026-12-08): the other
-// due holds are expired at once, the run ends without an error, and the
-// next run, once the lock is gone, expires it. No lock_timeout: waiting
-// would hang until the test's own deadline. Batches of 1: the locked hold,
-// the oldest, isn't listed again in the run (it would come back first
-// forever).
+// skipped, never waited for (NOWAIT, decided 2026-12-10, replacing SKIP
+// LOCKED): counted in Skipped, the other due holds expired at once, the
+// run ends without an error, and the next run, once the lock is gone,
+// expires it. The test's run has no time limit of its own but 10 s, and
+// must take well under the lock timeout's 500 ms per hold: the hold's row
+// is not waited for at all. Batches of 1: the locked hold, the oldest,
+// isn't listed again in the run (it would come back first forever).
 func TestExpirerSkipsALockedHold(t *testing.T) {
 	for _, batch := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("batches of %d", batch), func(t *testing.T) {
@@ -149,8 +150,8 @@ func TestExpirerSkipsALockedHold(t *testing.T) {
 			defer cancel()
 			start := time.Now()
 			result, err := e.ExpireDue(runCtx)
-			if took := time.Since(start); err != nil || result.Failed != 0 || took > 3*time.Second {
-				t.Fatalf("ExpireDue with a locked hold: %+v, %v, after %s; want no error, no waiting", result, err, took)
+			if took := time.Since(start); err != nil || result.Failed != 0 || result.Skipped < 1 || took > 400*time.Millisecond {
+				t.Fatalf("ExpireDue with a locked hold: %+v, %v, after %s; want it skipped, no error, no waiting", result, err, took)
 			}
 			if st, _ := holdStatus(t, tx, holds[0]); st != statusActive {
 				t.Errorf("the locked hold is %s; want still active", st)
@@ -209,11 +210,20 @@ func TestExpirerSkipsAHoldPastTheLockTimeout(t *testing.T) {
 	}
 }
 
-// A hold skipped run after run (its tickets locked by a stuck transaction)
-// is reported once, by the ExpirySkipWarnAfter-th run in a row that
-// skipped it, in Stuck (decided 2026-12-08); and forgotten once a run
-// expires it.
+// A hold skipped run after run (its tickets, or its own row, locked by a
+// stuck transaction) is reported once, by the ExpirySkipWarnAfter-th run in
+// a row that skipped it, in Stuck (decided 2026-12-08; the row since NOWAIT,
+// 2026-12-10: with SKIP LOCKED a locked row was never reported); and
+// forgotten once a run expires it.
 func TestExpirerReportsAHoldSkippedRunAfterRun(t *testing.T) {
+	for _, locked := range []string{"its tickets", "its row"} {
+		t.Run(locked, func(t *testing.T) {
+			testHoldSkippedRunAfterRun(t, locked == "its row")
+		})
+	}
+}
+
+func testHoldSkippedRunAfterRun(t *testing.T, lockRow bool) {
 	pool := testPool(t)
 	ctx := context.Background()
 	f := committedFixture(t, pool, 1)
@@ -223,7 +233,11 @@ func TestExpirerReportsAHoldSkippedRunAfterRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = blocker.Rollback(ctx) }()
-	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
+	if lockRow {
+		exec(t, blocker, `SELECT 1 FROM holds WHERE hold_id = $1 FOR UPDATE`, holds[0])
+	} else {
+		exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
+	}
 
 	tx := testTx(t)
 	e := NewExpirer(NewRepository(tx), nil)

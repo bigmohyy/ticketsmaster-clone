@@ -45,10 +45,12 @@ FOR UPDATE;
 -- LockHoldForExpiry is LockHold for the expiry worker, which acts for no
 -- fan. It finds the hold only while it is still active and past its
 -- expiry, re-checked after the lock: a PATCH or DELETE that ended it
--- meanwhile leaves nothing to do. SKIP LOCKED (decided 2026-12-08): a hold
--- another transaction has locked (a PATCH, a DELETE, a payment) is not
--- found either, instead of making the worker wait for it; the next run
--- tries it again.
+-- meanwhile leaves nothing to do. NOWAIT (decided 2026-12-10, replacing
+-- SKIP LOCKED): a hold another transaction has locked (a PATCH, a DELETE,
+-- a payment) fails at once with lock_not_available (55P03), never waited
+-- for; the worker counts it as skipped, like a lock timeout, and the next
+-- run tries it again. Unlike SKIP LOCKED, which made a locked hold look
+-- like one with nothing to do, a hold locked run after run is reported.
 SELECT
   hold_id,
   event_id
@@ -58,7 +60,7 @@ WHERE
   hold_id = sqlc.arg (hold_id)
   AND hold_status = 'active'
   AND expires_at <= now()
-FOR UPDATE SKIP LOCKED;
+FOR UPDATE NOWAIT;
 
 -- name: CreateHold :one
 -- CreateHold starts an active hold lasting duration_ms from now, rush when

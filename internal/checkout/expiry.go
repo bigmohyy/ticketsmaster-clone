@@ -33,25 +33,29 @@ const expiryBatchSize = 1000
 
 // expiryLockTimeout is how long one expiry transaction waits for a lock
 // (SET LOCAL lock_timeout; decided 2026-12-08, after review, 500 ms after
-// the second review). The hold row is never waited for (SKIP LOCKED); its
-// tickets can be, behind another transaction touching them. Every hold
-// transaction is short, so a wait this long means one is stuck: the hold
-// is skipped until the next run, not counted as a failure, and the run
-// goes on. It must be at least 1 ms (lockTimeoutSetting).
+// the second review). The hold row is never waited for (NOWAIT: a locked
+// one fails at once with the same lock_not_available); its tickets can be,
+// behind another transaction touching them. Every hold transaction is
+// short, so a wait this long means one is stuck: the hold is skipped until
+// the next run, not counted as a failure, and the run goes on. It must be
+// at least 1 ms (lockTimeoutSetting).
 const expiryLockTimeout = 500 * time.Millisecond
 
 // ExpirySkipWarnAfter is how many runs in a row may skip the same hold
-// (its tickets locked past the lock timeout) before it is reported, once,
-// in ExpiryResult.Stuck (decided 2026-12-08, after review): one skip is a
-// busy moment, the same hold skipped run after run is a stuck transaction
-// someone must look at.
+// (its row locked by another transaction, or its tickets locked past the
+// lock timeout) before it is reported, once, in ExpiryResult.Stuck
+// (decided 2026-12-08, after review): one skip is a busy moment, the same
+// hold skipped run after run is a stuck transaction someone must look at.
+// A run that stops before reaching the hold (the shutdown, its deadline)
+// neither counts nor breaks the series: "in a row" counts the runs that
+// tried it.
 const ExpirySkipWarnAfter = 5
 
 // Expirer expires holds past their expiry: the worker's hold-expiry job
 // (Step 4 design 4.8; Postgres only, the cache Redis only to clear seat
 // statuses). Each hold is expired in its own transaction, as the API does
-// it (expirePastHold): lock the hold (one another transaction has locked
-// is skipped until the next run), re-check that it is still active and
+// it (expirePastHold): lock the hold without waiting (one another
+// transaction has locked is skipped until the next run), re-check that it is still active and
 // past its expiry by Postgres's clock (a PATCH, DELETE or payment may have
 // ended or extended it since the listing), end it as expired, free its
 // tickets in ID order, commit; then its sections' cached seat statuses are
@@ -79,7 +83,7 @@ type ExpiryResult struct {
 	Expired int // holds expired, those of an unfinished run too
 	Tickets int // tickets they freed
 	Failed  int // holds whose transaction failed (left active for the next run)
-	Skipped int // holds left for the next run: a lock not granted within the lock timeout
+	Skipped int // holds left for the next run: the hold's row locked (NOWAIT), or a ticket's lock not granted within the lock timeout
 	// Stuck lists the holds this run skipped for the ExpirySkipWarnAfter-th
 	// run in a row: each is listed once, when it reaches that count.
 	Stuck []int64
@@ -88,10 +92,10 @@ type ExpiryResult struct {
 // ExpireDue expires every active hold past its expiry, in batches, once
 // each: the listing goes on after the last hold listed until it comes back
 // short, so a hold skipped or failed in this run isn't listed again in it.
-// A hold another transaction has locked is skipped (SKIP LOCKED, decided
-// 2026-12-08), never waited for, and tried again by the next run; so is
-// one whose tickets stay locked past the lock timeout (counted in Skipped,
-// not a failure). A hold that fails is counted and skipped, so one bad hold doesn't keep the
+// A hold another transaction has locked is skipped (NOWAIT, decided
+// 2026-12-10), never waited for, and tried again by the next run; so is
+// one whose tickets stay locked past the lock timeout. Both are counted in
+// Skipped, not as failures. A hold that fails is counted and skipped, so one bad hold doesn't keep the
 // others waiting; the run then ends, after that batch, with an error
 // naming the first failure (the job logs it at ERROR, decided 2026-11-30
 // for every job), and the next run tries it again. It stops between holds
@@ -173,9 +177,9 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 
 // expire expires one hold if it is still active and past its expiry once
 // locked, and says how many tickets it freed. A hold that ended or was
-// extended since the listing, or that another transaction has locked now,
-// is left alone (expired false). A lock its tickets wait for longer than
-// the lock timeout returns lock_not_available (isLockTimeout).
+// extended since the listing is left alone (expired false). A hold another
+// transaction has locked now (NOWAIT), or a lock its tickets wait for
+// longer than the lock timeout, returns lock_not_available (isLockTimeout).
 func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired bool, err error) {
 	var (
 		eventID int64
@@ -223,7 +227,8 @@ func lockTimeoutSetting(d time.Duration) (string, error) {
 }
 
 // isLockTimeout reports whether err is Postgres's lock_not_available: a
-// lock not granted within lock_timeout.
+// lock not granted within lock_timeout, or a row locked by another
+// transaction under NOWAIT.
 func isLockTimeout(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
@@ -268,7 +273,8 @@ type expiringHold struct {
 
 // lockHoldForExpiry locks a hold only while it is still active and past
 // its expiry, re-checked under the lock; ok is false otherwise (ended or
-// extended meanwhile: nothing to do).
+// extended meanwhile: nothing to do). A hold another transaction has
+// locked returns lock_not_available at once (NOWAIT).
 func (r *Repository) lockHoldForExpiry(ctx context.Context, holdID int64) (expiringHold, bool, error) {
 	row, err := r.q.LockHoldForExpiry(ctx, holdID)
 	if errors.Is(err, pgx.ErrNoRows) {

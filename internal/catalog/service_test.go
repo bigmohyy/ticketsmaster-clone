@@ -24,14 +24,20 @@ func presale(id int64, start, end time.Time) SaleWindow {
 	return SaleWindow{ReleaseID: id, StartsAt: start, EndsAt: end, IsPresale: true}
 }
 
-// stock builds a release with a price in cents and some tickets left.
+// stock builds a release with a price in cents and some tickets left, and
+// no others (left 0: a release with no tickets at all yet).
 func stock(id, priceCents, left int64) ReleaseStock {
-	return ReleaseStock{ID: id, PriceCents: priceCents, AvailableTickets: left}
+	return ReleaseStock{ID: id, PriceCents: priceCents, AvailableTickets: left, TotalTickets: left}
 }
 
 // heldStock is a release with nothing available and held tickets in holds.
 func heldStock(id, held int64) ReleaseStock {
-	return ReleaseStock{ID: id, PriceCents: 1000, HeldTickets: held}
+	return ReleaseStock{ID: id, PriceCents: 1000, HeldTickets: held, TotalTickets: held}
+}
+
+// soldStock is a release whose tickets are all sold.
+func soldStock(id, sold int64) ReleaseStock {
+	return ReleaseStock{ID: id, PriceCents: 1000, TotalTickets: sold}
 }
 
 func TestSaleStatus(t *testing.T) {
@@ -87,14 +93,51 @@ func TestSaleStatus(t *testing.T) {
 		},
 		{
 			name:     "nothing left in any release that was for sale",
-			releases: []ReleaseStock{stock(1, 1000, 0), stock(2, 2000, 0)},
+			releases: []ReleaseStock{soldStock(1, 4), soldStock(2, 2)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-1), days(5))},
 			want:     SaleSoldOut,
 		},
 		{
+			name:     "an open window whose release has no tickets at all: open, nothing in it",
+			releases: []ReleaseStock{stock(1, 1000, 0)},
+			windows:  []SaleWindow{public(1, days(-1), days(5))},
+			want:     SaleSoldOut,
+		},
+		// The third review (2026-12-10): rules 5, 6 and 8 by what is sold.
+		{
+			name:     "the presale sold everything, the public sale opens later",
+			releases: []ReleaseStock{soldStock(1, 4)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(1, days(5), days(10))},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "a later window whose release has every ticket sold",
+			releases: []ReleaseStock{soldStock(1, 4)},
+			windows:  []SaleWindow{public(1, days(5), days(10))},
+			want:     SaleSoldOut,
+		},
+		{
+			name:     "a later window whose release has no tickets yet",
+			releases: []ReleaseStock{stock(1, 1000, 0)},
+			windows:  []SaleWindow{public(1, days(5), days(10))},
+			want:     SaleNotYetOnSale,
+		},
+		{
+			name:     "a release sold out now, another with no tickets yet opening later",
+			releases: []ReleaseStock{soldStock(1, 4), stock(2, 1000, 0)},
+			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(3), days(10))},
+			want:     SaleNotYetOnSale,
+		},
+		{
+			name:     "every window has closed, everything sold",
+			releases: []ReleaseStock{soldStock(1, 4)},
+			windows:  []SaleWindow{public(1, days(-10), days(-1))},
+			want:     SaleEnded,
+		},
+		{
 			name: "held-back tickets (no windows) don't stop a sell-out",
 			releases: []ReleaseStock{
-				stock(1, 1000, 0), // sold out
+				soldStock(1, 4),   // sold out
 				stock(2, 1000, 2), // production hold: never on sale
 			},
 			windows: []SaleWindow{public(1, days(-1), days(5))},
@@ -161,7 +204,7 @@ func TestSaleStatus(t *testing.T) {
 		},
 		{
 			name:     "a closed release with leftovers, an open release empty",
-			releases: []ReleaseStock{stock(1, 1000, 0), stock(2, 1000, 3)},
+			releases: []ReleaseStock{soldStock(1, 2), stock(2, 1000, 3)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-10), days(-1))},
 			want:     SaleSoldOut,
 		},
@@ -219,7 +262,9 @@ func TestSaleStatus(t *testing.T) {
 // review): it covers the tickets the status is about, and nothing else.
 // Each case also checks that saleStatus gives the status it is priced for.
 func TestPriceRangeFollowsTheStatus(t *testing.T) {
-	held := func(id, price, n int64) ReleaseStock { return ReleaseStock{ID: id, PriceCents: price, HeldTickets: n} }
+	held := func(id, price, n int64) ReleaseStock {
+		return ReleaseStock{ID: id, PriceCents: price, HeldTickets: n, TotalTickets: n}
+	}
 	tests := []struct {
 		name     string
 		releases []ReleaseStock
@@ -245,7 +290,7 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 			status: SaleOnSale, min: int64(19900), max: int64(24900),
 		},
 		{
-			name: "presale: available tickets in releases with only presale windows open",
+			name: "presale: available tickets in releases with presale windows open",
 			releases: []ReleaseStock{
 				stock(1, 45000, 5), // presale open: counts
 				stock(2, 30000, 1), // presale open: counts
@@ -269,6 +314,14 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 			status:   SaleAllHeld, min: int64(19900), max: int64(19900),
 		},
 		{
+			// Held tickets in a release opening later are left out of the
+			// fallback too (the third review, 2026-12-10).
+			name:     "all_held: presale fallback, a later release's held tickets left out",
+			releases: []ReleaseStock{held(1, 45000, 2), held(2, 12950, 3), held(3, 9900, 1)},
+			windows:  []SaleWindow{presale(1, days(-1), days(5)), public(2, days(3), days(9)), presale(3, days(2), days(4))},
+			status:   SaleAllHeld, min: int64(45000), max: int64(45000),
+		},
+		{
 			name:     "all_held: held tickets in presale windows when no public window holds any",
 			releases: []ReleaseStock{held(1, 45000, 2), held(2, 30000, 1), stock(3, 1000, 0), held(4, 500, 3)},
 			windows: []SaleWindow{
@@ -287,17 +340,42 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 		{
 			name: "not_yet_on_sale: available and held tickets in windows opening later",
 			releases: []ReleaseStock{
-				stock(1, 12950, 3), // later: counts
-				held(2, 45000, 1),  // later, presale: counts
+				stock(1, 12950, 3), // public later: counts
+				held(2, 45000, 1),  // public later, held: counts
 				stock(3, 1000, 0),  // open, empty: doesn't
 				stock(4, 500, 3),   // closed: doesn't
-				stock(5, 99900, 0), // later, nothing in it: doesn't
+				stock(5, 99900, 0), // later, no tickets yet: doesn't
 			},
 			windows: []SaleWindow{
-				public(1, days(2), days(5)), presale(2, days(1), days(2)), public(3, days(-1), days(5)),
+				public(1, days(2), days(5)), public(2, days(1), days(2)), public(3, days(-1), days(5)),
 				public(4, days(-9), days(-1)), public(5, days(2), days(5)),
 			},
 			status: SaleNotYetOnSale, min: int64(12950), max: int64(45000),
+		},
+		{
+			// Public first, like all_held (the third review, 2026-12-10).
+			name: "not_yet_on_sale: tickets in public windows opening later first",
+			releases: []ReleaseStock{
+				stock(1, 45000, 3), // presale later: doesn't (a public later release has tickets)
+				stock(2, 19900, 2), // public later: counts
+				held(3, 24900, 1),  // presale and public later: counts
+			},
+			windows: []SaleWindow{
+				presale(1, days(1), days(3)), public(2, days(5), days(9)), presale(3, days(1), days(3)), public(3, days(5), days(9)),
+			},
+			status: SaleNotYetOnSale, min: int64(19900), max: int64(24900),
+		},
+		{
+			name:     "not_yet_on_sale: presale windows opening later when no public one has tickets",
+			releases: []ReleaseStock{stock(1, 45000, 3), stock(2, 30000, 1), stock(3, 1000, 0)},
+			windows:  []SaleWindow{presale(1, days(1), days(3)), presale(2, days(1), days(3)), public(3, days(5), days(9))},
+			status:   SaleNotYetOnSale, min: int64(30000), max: int64(45000),
+		},
+		{
+			name:     "not_yet_on_sale: a later release with no tickets yet has no price",
+			releases: []ReleaseStock{stock(1, 1000, 0)},
+			windows:  []SaleWindow{public(1, days(5), days(9))},
+			status:   SaleNotYetOnSale, min: "nil", max: "nil",
 		},
 		{
 			name:     "not_yet_on_sale with no windows at all",
@@ -306,7 +384,7 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 		},
 		{
 			name:     "sold_out: none, not even a closed release's leftovers",
-			releases: []ReleaseStock{stock(1, 1000, 0), stock(2, 500, 3)},
+			releases: []ReleaseStock{soldStock(1, 2), stock(2, 500, 3)},
 			windows:  []SaleWindow{public(1, days(-1), days(5)), public(2, days(-9), days(-1))},
 			status:   SaleSoldOut, min: "nil", max: "nil",
 		},
@@ -484,4 +562,47 @@ func deref(p *int64) any {
 		return "nil"
 	}
 	return *p
+}
+
+// A not_yet_on_sale event's on_sale_at is the earliest public window that
+// hasn't started yet, not an earlier one that opened and closed (decided
+// 2026-12-10, the third review); with only a presale opening later, it is
+// null. Other statuses keep the earliest public window.
+func TestEventPageNotYetOnSaleDate(t *testing.T) {
+	page := func(windows ...SaleWindow) EventPage {
+		t.Helper()
+		p, err := newTestService(fakeEvents{data: EventData{
+			Event:    Event{ID: 1, Status: "published"},
+			Releases: []ReleaseStock{soldStock(1, 4), stock(2, 19900, 4), stock(3, 45000, 2)},
+			Windows:  windows,
+		}}).EventPage(context.Background(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	when := func(p *time.Time) any {
+		if p == nil {
+			return "nil"
+		}
+		return *p
+	}
+
+	p := page(public(1, days(-10), days(-5)), public(2, days(3), days(9)), public(2, days(7), days(9)), presale(3, days(1), days(2)))
+	if p.SaleStatus != SaleNotYetOnSale || p.OnSaleAt == nil || !p.OnSaleAt.Equal(days(3)) {
+		t.Errorf("not_yet_on_sale: %q, on_sale_at %v; want the next public window, %v", p.SaleStatus, when(p.OnSaleAt), days(3))
+	}
+	if p.PresaleAt == nil || !p.PresaleAt.Equal(days(1)) {
+		t.Errorf("presale_at %v; want %v", when(p.PresaleAt), days(1))
+	}
+
+	p = page(public(1, days(-10), days(-5)), presale(3, days(1), days(2)))
+	if p.SaleStatus != SaleNotYetOnSale || p.OnSaleAt != nil {
+		t.Errorf("only a presale later: %q, on_sale_at %v; want not_yet_on_sale, nil", p.SaleStatus, when(p.OnSaleAt))
+	}
+
+	p = page(public(1, days(-10), days(-5)), public(2, days(-1), days(9)), public(3, days(3), days(9)))
+	if p.SaleStatus != SaleOnSale || p.OnSaleAt == nil || !p.OnSaleAt.Equal(days(-10)) {
+		t.Errorf("on_sale: %q, on_sale_at %v; want the earliest public window, %v", p.SaleStatus, when(p.OnSaleAt), days(-10))
+	}
 }

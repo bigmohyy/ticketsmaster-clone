@@ -286,6 +286,99 @@ func TestExpirerSkipCountsAcrossRuns(t *testing.T) {
 	}
 }
 
+// A hold a run tried and didn't skip loses its skip count even when that
+// run then stops (decided 2026-12-10, after review): 4 runs skip it (its
+// ticket locked), the 5th finds it extended (a payment) and is stopped at
+// the next hold, then it is due again and skipped once: its first skip of a
+// new series, not the 5th in a row, so it isn't reported as stuck.
+func TestExpirerTriedHoldEndsItsSkipSeries(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	f := committedFixture(t, pool, 2)
+	x := dueHolds(t, pool, f, 1)[0]
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = $1 FOR UPDATE`, f.tickets[0])
+
+	tx := testTx(t)
+	e := NewExpirer(NewRepository(tx), nil)
+	e.lockTimeout = 20 * time.Millisecond
+	e.batchSize = 1
+	for run := 1; run < ExpirySkipWarnAfter; run++ {
+		if result, err := e.ExpireDue(ctx); err != nil || result.Skipped < 1 || len(result.Stuck) != 0 {
+			t.Fatalf("run %d: %+v, %v; want the hold skipped, nothing stuck", run, result, err)
+		}
+	}
+	if e.skips[x] != ExpirySkipWarnAfter-1 {
+		t.Fatalf("after %d skips: count %d", ExpirySkipWarnAfter-1, e.skips[x])
+	}
+
+	// A second due hold, listed after x, at which the run is stopped.
+	y, err := newTestService(t, pool).CreateHold(ctx, CreateHoldInput{UserID: f.user(t, pool, "late"), EventID: f.eventID, TicketIDs: f.tickets[1:2]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, pool, `UPDATE holds SET expires_at = (SELECT expires_at FROM holds WHERE hold_id = $2) + interval '1 second' WHERE hold_id = $1`, y.ID, x)
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	e.beforeExpire = func(id int64) {
+		switch id {
+		case x: // listed while due, extended before its lock
+			exec(t, pool, `UPDATE holds SET expires_at = now() + interval '1 hour' WHERE hold_id = $1`, x)
+		case y.ID:
+			stop()
+		}
+	}
+	if result, err := e.ExpireDue(runCtx); !errors.Is(err, context.Canceled) || result.Skipped != 0 {
+		t.Fatalf("the stopped run: %+v, %v; want x found extended, the run stopped at y", result, err)
+	}
+	e.beforeExpire = nil
+	if n, kept := e.skips[x]; kept {
+		t.Errorf("after the stopped run that tried it: count %d kept; want dropped", n)
+	}
+
+	exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 hour' WHERE hold_id = $1`, x)
+	result, err := e.ExpireDue(ctx)
+	if err != nil || result.Skipped < 1 {
+		t.Fatalf("the run after: %+v, %v; want x skipped", result, err)
+	}
+	if slices.Contains(result.Stuck, x) || e.skips[x] != 1 {
+		t.Errorf("the run after: Stuck %v, count %d; want not stuck, count 1", result.Stuck, e.skips[x])
+	}
+}
+
+// A run stopped while trying a hold (the shutdown, its deadline) decided
+// nothing about it: the hold keeps its skip count, neither added to nor
+// dropped.
+func TestExpirerStopDuringAHoldKeepsItsCount(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	h, err := newTestService(t, tx).CreateHold(ctx, CreateHoldInput{UserID: f.user(t, tx, "fan"), EventID: f.eventID, TicketIDs: f.tickets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastExpiry(t, tx, h.ID)
+	e := NewExpirer(NewRepository(tx), nil)
+	e.skips = map[int64]int{h.ID: 3}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	e.beforeExpire = func(id int64) {
+		if id == h.ID {
+			stop()
+		}
+	}
+	if _, err := e.ExpireDue(runCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExpireDue: %v; want stopped at the hold", err)
+	}
+	if e.skips[h.ID] != 3 {
+		t.Errorf("after a run stopped at the hold: count %d; want 3, kept", e.skips[h.ID])
+	}
+}
+
 // The lock timeout must be at least 1 ms: Postgres reads "0ms" as none,
 // so a zero would make every hold wait forever. A run with one fails each
 // hold, loudly, instead.

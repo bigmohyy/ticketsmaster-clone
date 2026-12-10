@@ -606,3 +606,42 @@ func TestEventPageNotYetOnSaleDate(t *testing.T) {
 		t.Errorf("on_sale: %q, on_sale_at %v; want the earliest public window, %v", p.SaleStatus, when(p.OnSaleAt), days(-10))
 	}
 }
+
+// on_sale_at for not_yet_on_sale counts only the public windows of
+// releases rule 5 counts: with tickets available or held, or none yet
+// (decided 2026-12-10, after the review of build step 7). R1, sold out,
+// has a public window opening in 2 days, R2, with tickets, one in 5 days:
+// the fan can buy in 5 days, not 2. A release with no tickets yet counts.
+func TestEventPageOnSaleAtSkipsSoldOutReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		releases []ReleaseStock
+		want     *time.Time
+	}{
+		{"R1 sold out, R2 with tickets", []ReleaseStock{soldStock(1, 4), stock(2, 19900, 4)}, ptr(days(5))},
+		{"R1 with no tickets yet", []ReleaseStock{stock(1, 19900, 0), stock(2, 19900, 4)}, ptr(days(2))},
+		{"R1 held", []ReleaseStock{heldStock(1, 2), stock(2, 19900, 4)}, ptr(days(2))},
+		{"R2 sold out too, R3 a presale", []ReleaseStock{soldStock(1, 4), soldStock(2, 4), stock(3, 45000, 2)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newTestService(fakeEvents{data: EventData{
+				Event:    Event{ID: 1, Status: "published"},
+				Releases: tc.releases,
+				Windows:  []SaleWindow{public(1, days(2), days(9)), public(2, days(5), days(9)), presale(3, days(1), days(2))},
+			}}).EventPage(context.Background(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := "nil"
+			if p.OnSaleAt != nil {
+				got = p.OnSaleAt.String()
+			}
+			if p.SaleStatus != SaleNotYetOnSale || (p.OnSaleAt == nil) != (tc.want == nil) || (tc.want != nil && !p.OnSaleAt.Equal(*tc.want)) {
+				t.Errorf("%q, on_sale_at %s; want not_yet_on_sale, %v", p.SaleStatus, got, tc.want)
+			}
+		})
+	}
+}
+
+// ptr returns a pointer to v.
+func ptr[T any](v T) *T { return &v }

@@ -121,7 +121,8 @@ func run() error {
 	memoryChecks := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
 	go memoryChecks.RunCleanup(ctx, time.Minute)
 	var passwordChecks ratelimit.Lockout = memoryChecks
-	// The presale lockout (wrong presale codes per fan and event) gets a
+	// The presale lockout (wrong presale codes per fan, event and presale
+	// release) gets a
 	// ceiling table of its own too, for the same reason (build step 7).
 	memoryPresale := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
 	go memoryPresale.RunCleanup(ctx, time.Minute)

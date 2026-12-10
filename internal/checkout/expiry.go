@@ -48,7 +48,8 @@ const expiryLockTimeout = 500 * time.Millisecond
 // hold skipped run after run is a stuck transaction someone must look at.
 // A run that stops before reaching the hold (the shutdown, its deadline)
 // neither counts nor breaks the series: "in a row" counts the runs that
-// tried it.
+// tried it. One that tried it and didn't skip it ends the series, even if
+// that run then stopped.
 const ExpirySkipWarnAfter = 5
 
 // Expirer expires holds past their expiry: the worker's hold-expiry job
@@ -70,6 +71,8 @@ type Expirer struct {
 
 	mu    sync.Mutex    // one run at a time (RunScheduled never overlaps them anyway)
 	skips map[int64]int // holds skipped by the latest runs: how many runs in a row
+
+	beforeExpire func(holdID int64) // a test hook, run before each hold is tried; nil in production
 }
 
 // NewExpirer returns an expirer working on repo (the pool). seats clears
@@ -104,8 +107,11 @@ type ExpiryResult struct {
 // expired and failed, and the first failure.
 //
 // Skips are counted per hold across runs (ExpirySkipWarnAfter, Stuck). A
-// run that listed every due hold forgets the holds it didn't skip; one
-// that stopped early keeps the counts of the holds it didn't reach.
+// hold the run tried and didn't skip (expired, found extended or ended,
+// failed) loses its count, whether the run finished or not (decided
+// 2026-12-10, after review). A run that listed every due hold also forgets
+// the holds it never saw (no longer due); one that stopped early keeps the
+// counts of the holds it didn't reach.
 func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error) {
 	var (
 		after    expiryCursor
@@ -114,11 +120,12 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 	)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	skipped := map[int64]int{}
+	skipped := map[int64]int{}    // the holds this run skipped: their new counts
+	tried := map[int64]struct{}{} // every hold this run tried (skipped ones too)
 	defer func() {
 		if !complete {
 			for id, n := range e.skips {
-				if _, seen := skipped[id]; !seen {
+				if _, seen := tried[id]; !seen {
 					skipped[id] = n
 				}
 			}
@@ -140,11 +147,17 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 			if err := ctx.Err(); err != nil {
 				return result, stopped(err)
 			}
+			if e.beforeExpire != nil {
+				e.beforeExpire(h.ID)
+			}
 			freed, expired, err := e.expire(ctx, h.ID)
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-					return result, stopped(err)
+					return result, stopped(err) // not tried: the stop decided nothing about it
 				}
+			}
+			tried[h.ID] = struct{}{}
+			if err != nil {
 				if isLockTimeout(err) {
 					result.Skipped++
 					skipped[h.ID] = e.skips[h.ID] + 1

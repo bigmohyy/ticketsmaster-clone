@@ -81,9 +81,9 @@ type HoldPolicy struct {
 	// ended unpaid within Per (at least 1s) stop a fan from starting
 	// another (HOLD_SPIN_LIMIT).
 	SpinLimit ratelimit.Rule
-	// PresaleFailures wrong presale codes per fan and event within
-	// PresaleWindow lock that fan out of the event's presale until the
-	// window ends (the login lockout's numbers: LOGIN_LOCKOUT_FAILURES,
+	// PresaleFailures wrong presale codes per fan, event and presale
+	// release within PresaleWindow lock that fan out of that release's
+	// presale until the window ends (the login lockout's numbers: LOGIN_LOCKOUT_FAILURES,
 	// LOGIN_LOCKOUT_DURATION; decided 2026-12-03, 7A).
 	PresaleFailures int
 	PresaleWindow   time.Duration
@@ -94,7 +94,8 @@ type Service struct {
 	repo   *Repository
 	cache  RushCache // nil without Redis: rush's time rule alone
 	policy HoldPolicy
-	// presale counts wrong presale codes, per fan and event, under
+	// presale counts wrong presale codes, per fan, event and presale
+	// release (keys <user>:<event>:<release>), under
 	// presaleRule (checkPresaleCode).
 	presale     ratelimit.Lockout
 	presaleRule ratelimit.LockoutRule
@@ -384,7 +385,8 @@ func (s *Service) checkSpinLimit(ctx context.Context, userID, eventID int64) err
 }
 
 // presaleFan is whose presale codes the presale lockout counts: one fan,
-// for one event.
+// for one event; the count is kept per presale release of that event
+// (per fan, event and presale release, keys <user>:<event>:<release>).
 type presaleFan struct {
 	userID, eventID int64
 }

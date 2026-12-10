@@ -311,8 +311,9 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 	page.SaleStatus = saleStatus(data.Event.Status, data.Releases, data.Windows, now)
 	if page.SaleStatus == SaleNotYetOnSale {
 		// When the public sale opens next, not when an earlier one opened
-		// (decided 2026-12-10, the third review).
-		page.OnSaleAt = nextPublicStart(data.Windows, now)
+		// (decided 2026-12-10, the third review), for tickets the status is
+		// about (decided 2026-12-10, after the review of build step 7).
+		page.OnSaleAt = nextPublicStart(data.Releases, data.Windows, now)
 	}
 	page.MinPriceCents, page.MaxPriceCents = priceRange(page.SaleStatus, data.Releases, data.Windows, now)
 	return page, nil
@@ -337,13 +338,19 @@ func saleDates(windows []SaleWindow) (onSaleAt, presaleAt *time.Time) {
 }
 
 // nextPublicStart returns the start of the earliest public window that
-// hasn't started at time now, or nil if there is none: a not_yet_on_sale
-// event's on_sale_at.
-func nextPublicStart(windows []SaleWindow, now time.Time) *time.Time {
+// hasn't started at time now, of a release that still has something to sell
+// (unsold: the releases saleStatus's rule 5 counts), or nil if there is
+// none: a not_yet_on_sale event's on_sale_at. A later public window of a
+// release already sold out says nothing about when the fan can buy.
+func nextPublicStart(releases []ReleaseStock, windows []SaleWindow, now time.Time) *time.Time {
+	counts := make(map[int64]bool, len(releases))
+	for _, r := range releases {
+		counts[r.ID] = unsold(r)
+	}
 	var next *time.Time
 	for _, w := range windows {
 		start := w.StartsAt
-		if !w.IsPresale && now.Before(start) && (next == nil || start.Before(*next)) {
+		if !w.IsPresale && counts[w.ReleaseID] && now.Before(start) && (next == nil || start.Before(*next)) {
 			next = &start
 		}
 	}
@@ -450,6 +457,13 @@ func priceRange(status SaleStatus, releases []ReleaseStock, windows []SaleWindow
 	}
 }
 
+// unsold says whether a release still has tickets to sell: available or
+// held ones, or no tickets at all yet (to be added). Rule 5 of saleStatus
+// and nextPublicStart count only these.
+func unsold(r ReleaseStock) bool {
+	return r.AvailableTickets+r.HeldTickets > 0 || r.TotalTickets == 0
+}
+
 // widen returns the range lowest..highest stretched to include price.
 func widen(lowest, highest *int64, price int64) (*int64, *int64) {
 	if lowest == nil || price < *lowest {
@@ -505,7 +519,7 @@ func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindo
 		if r.HeldTickets > 0 && open {
 			openHeld = true
 		}
-		if st.later && (r.AvailableTickets+r.HeldTickets > 0 || r.TotalTickets == 0) {
+		if st.later && unsold(r) {
 			laterUnsold = true
 		}
 	}

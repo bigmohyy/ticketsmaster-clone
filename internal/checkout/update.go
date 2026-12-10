@@ -63,8 +63,8 @@ type UpdateHoldInput struct {
 //     tickets_already_in_hold), all listed; a hold left empty → 400
 //     hold_would_be_empty;
 //  4. the sale of the added tickets: the windows open (409 not_on_sale),
-//     the presale code under the presale lockout, shared with POST per fan
-//     and event (429 presale_code_locked, else 403); then added tickets another hold has or that
+//     the presale code under the presale lockout, shared with POST, per
+//     fan, event and presale release (429 presale_code_locked, else 403); then added tickets another hold has or that
 //     are sold → 409 tickets_unavailable, listed (after the sale checks, so
 //     a fan without the presale code learns nothing about presale seats);
 //  5. one transaction locks the hold and re-checks it (ended meanwhile →

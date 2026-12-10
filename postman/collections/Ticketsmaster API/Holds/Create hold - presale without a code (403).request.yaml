@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Ticket 1 is in the VIP presale: a code is needed."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        1
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 presale_code_required', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('presale_code_required');
+      });
+    language: text/javascript
+order: 9000

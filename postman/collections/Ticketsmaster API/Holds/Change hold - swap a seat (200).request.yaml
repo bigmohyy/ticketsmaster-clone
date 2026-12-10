@@ -1,0 +1,33 @@
+$kind: http-request
+description: "All or nothing: the new seat is claimed first, the old one released only if that worked."
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "add_ticket_ids": [
+        8
+      ],
+      "remove_ticket_ids": [
+        7
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const h = pm.response.json();
+      pm.test('200, B2 swapped for B3', () => {
+          pm.response.to.have.status(200);
+          pm.expect(h.tickets.map(t => t.ticket_id).sort((a, b) => a - b)).to.eql([1, 6, 8]);
+          pm.expect(h.total).to.eql(84800);
+      });
+      pm.test('the timer is never reset', () => {
+          pm.expect(h.expires_at).to.eql(pm.collectionVariables.get('hold_a_expires_at'));
+      });
+    language: text/javascript
+order: 19000

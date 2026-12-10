@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Fan B, new each run (a random email), for the holds requests that follow."
+url: "{{base_url}}/api/v1/auth/signup"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {
+      "email": "holds-b-{{$guid}}@example.com",
+      "password": "correct horse battery staple",
+      "first_name": "Holds",
+      "last_name": "B"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const b = pm.response.json();
+      pm.test('201 and a session', () => pm.response.to.have.status(201));
+      const token = ((pm.response.headers.get('Set-Cookie') || '').match(/__Host-session=([^;]*)/) || [])[1];
+      pm.test('a session token', () => pm.expect(token).to.match(/^[A-Za-z0-9_-]{86}$/));
+      pm.collectionVariables.set('holds_token_b', token);
+    language: text/javascript
+order: 2000

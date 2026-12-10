@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Ticket 10 is Lower Level: its sale opens in a week."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        10
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 not_on_sale', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('not_on_sale');
+      });
+    language: text/javascript
+order: 8000

@@ -1,0 +1,24 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_b}}"
+body:
+  type: json
+  content: |-
+    {
+      "add_ticket_ids": [
+        9
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 hold_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('hold_not_found');
+      });
+    language: text/javascript
+order: 23000

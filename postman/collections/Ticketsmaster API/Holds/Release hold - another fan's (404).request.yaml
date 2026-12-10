@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Fan A's hold is untouched."
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_b}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 hold_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('hold_not_found');
+      });
+    language: text/javascript
+order: 24000

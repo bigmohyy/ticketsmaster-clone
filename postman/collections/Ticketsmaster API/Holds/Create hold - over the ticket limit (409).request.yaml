@@ -1,0 +1,33 @@
+$kind: http-request
+description: "7 tickets; event 1 allows 6 per fan. The right code also resets fan A's presale count."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8,
+        9
+      ],
+      "presale_code": "METALLICA26"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 ticket_limit_exceeded', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('ticket_limit_exceeded');
+      });
+    language: text/javascript
+order: 11000

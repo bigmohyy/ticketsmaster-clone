@@ -1,0 +1,21 @@
+$kind: collection
+description: |-
+  Holds: POST, GET, PATCH and DELETE /holds (docs/api-design.md, "Step 4
+  design" 4.5), the main flow and the errors visible from outside
+  (decided 2026-12-11, build step 8).
+
+  Each run signs up two fans of its own (random emails), A and B, so runs
+  never share holds or limits. Every hold made here is released at the end
+  (DELETE), so the seed's seats are free again after a full run; a run that
+  stops halfway leaves its hold until it expires (HOLD_DURATION) or the
+  seed is reset.
+
+  Seed event 1 (ticket_limit 6): tickets 1-5 are Floor VIP Package (presale
+  open now, code METALLICA26, $450), 6-9 Floor Reserved (on sale, $199,
+  seats B1-B4), 10-17 Lower Level (opens in a week). Ticket 20 belongs to
+  event 3. The IDs are stable: the seed restarts the sequences.
+
+  Not here, on purpose: the presale lockout's 429, anti-spinning's 429
+  hold_limit (they would leave the fans locked for 15 minutes to an hour),
+  hold expiry and rush (minutes of waiting); the Go tests cover them.
+order: 4000

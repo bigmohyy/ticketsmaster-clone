@@ -1,0 +1,29 @@
+$kind: http-request
+description: "One active hold per fan per event: a change of seats is PATCH."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        8
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 hold_exists', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('hold_exists');
+      });
+      pm.test('names the hold the fan already has', () => {
+          pm.expect(pm.response.json().error.details.hold_id).to.eql(Number(pm.collectionVariables.get('hold_a')));
+      });
+    language: text/javascript
+order: 13000

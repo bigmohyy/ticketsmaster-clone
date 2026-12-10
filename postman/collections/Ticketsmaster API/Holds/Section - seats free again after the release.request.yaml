@@ -1,0 +1,17 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/events/1/sections/1"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const s = pm.response.json();
+      const seat = (row, n) => s.seats.find(x => x.row === row && x.number === String(n));
+      pm.test('200', () => pm.response.to.have.status(200));
+      pm.test('A1 back in the presale, B1 to B3 on sale', () => {
+          pm.expect(seat('A', 1).status).to.eql('presale');
+          pm.expect(seat('B', 1).status).to.eql('available');
+          pm.expect(seat('B', 2).status).to.eql('available');
+          pm.expect(seat('B', 3).status).to.eql('available');
+      });
+    language: text/javascript
+order: 29000

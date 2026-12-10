@@ -1,0 +1,27 @@
+$kind: http-request
+description: "Counted under fan A's presale lockout: one of 5 allowed in 15 minutes (the lockout itself is in the Go tests)."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        1
+      ],
+      "presale_code": "WRONG"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 wrong_presale_code', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('wrong_presale_code');
+      });
+    language: text/javascript
+order: 10000

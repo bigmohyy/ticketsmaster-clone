@@ -1,0 +1,18 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, the same hold', () => {
+          pm.response.to.have.status(200);
+          const h = pm.response.json();
+          pm.expect(h.hold_id).to.eql(Number(pm.collectionVariables.get('hold_a')));
+          pm.expect(h.status).to.eql('active');
+          pm.expect(h.total).to.eql(84800);
+      });
+      pm.test('never cached', () => pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store'));
+    language: text/javascript
+order: 14000

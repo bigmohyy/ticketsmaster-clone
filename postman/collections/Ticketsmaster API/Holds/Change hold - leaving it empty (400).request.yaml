@@ -1,0 +1,27 @@
+$kind: http-request
+description: "Releasing a whole hold is DELETE."
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "remove_ticket_ids": [
+        1,
+        6,
+        8
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 hold_would_be_empty', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('hold_would_be_empty');
+      });
+    language: text/javascript
+order: 22000

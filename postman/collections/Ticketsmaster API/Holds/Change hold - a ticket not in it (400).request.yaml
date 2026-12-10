@@ -1,0 +1,24 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/holds/{{hold_a}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "remove_ticket_ids": [
+        9
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 tickets_not_in_hold', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('tickets_not_in_hold');
+      });
+    language: text/javascript
+order: 20000

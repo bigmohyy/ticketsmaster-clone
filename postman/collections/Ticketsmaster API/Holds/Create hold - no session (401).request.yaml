@@ -1,0 +1,25 @@
+$kind: http-request
+description: "Every holds route needs a logged-in fan."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        6
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('401 unauthenticated', () => {
+          pm.response.to.have.status(401);
+          pm.expect(pm.response.json().error.code).to.eql('unauthenticated');
+      });
+    language: text/javascript
+order: 3000

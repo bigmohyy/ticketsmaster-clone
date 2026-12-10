@@ -1,0 +1,30 @@
+$kind: http-request
+description: "All or nothing: fan B gets neither seat, and learns which one is taken. Nothing is held for fan B."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_b}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        6,
+        8
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 tickets_unavailable', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('tickets_unavailable');
+      });
+      pm.test('lists the taken ticket only', () => {
+          pm.expect(pm.response.json().error.details.unavailable_ticket_ids).to.eql([6]);
+      });
+    language: text/javascript
+order: 17000

@@ -34,6 +34,12 @@ scripts:
           pm.expect(new Date(e.on_sale_at).getTime()).to.be.below(Date.now());
           pm.expect(e.presale_at).to.eql(null);
       });
+      pm.test('hold terms: rush is a boolean, a hold made now lasts more than 0 seconds', () => {
+          // A failed rush lookup gives both null, a zero length a broken setting.
+          pm.expect(e.rush).to.be.a('boolean');
+          pm.expect(e.hold_duration_seconds).to.be.a('number');
+          pm.expect(e.hold_duration_seconds).to.be.above(0);
+      });
       pm.test('times are UTC', () => pm.expect(e.starts_at).to.match(/Z$/));
       pm.test('anonymous: limited per IP (600)', () => {
           pm.expect(pm.response.headers.get('X-RateLimit-Limit')).to.eql('600');

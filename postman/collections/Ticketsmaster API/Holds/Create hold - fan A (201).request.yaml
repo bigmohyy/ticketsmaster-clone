@@ -1,0 +1,51 @@
+$kind: http-request
+description: "A VIP presale seat and two on sale, with the code typed in lower case and spaces: trimmed and upper-cased before comparing. Released at the end of the folder."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [
+        1,
+        6,
+        7
+      ],
+      "presale_code": " metallica26 "
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const h = pm.response.json();
+      pm.test('201, and the hold\'s URL in Location', () => {
+          pm.response.to.have.status(201);
+          pm.expect(pm.response.headers.get('Location')).to.eql('/api/v1/holds/' + h.hold_id);
+      });
+      pm.test('active, for event 1, expiring later', () => {
+          pm.expect(h.hold_id).to.be.a('number');
+          pm.expect(h.event_id).to.eql(1);
+          pm.expect(h.status).to.eql('active');
+          pm.expect(new Date(h.expires_at).getTime()).to.be.above(Date.now());
+          pm.expect(h.expires_at).to.match(/Z$/);
+          pm.expect(h.rush).to.be.a('boolean');
+      });
+      pm.test('the three tickets with the prices held, in cents', () => {
+          pm.expect(h.tickets.map(t => t.ticket_id).sort((a, b) => a - b)).to.eql([1, 6, 7]);
+          const vip = h.tickets.find(t => t.ticket_id === 1);
+          pm.expect(vip.price).to.eql(45000);
+          pm.expect(vip.release.type).to.eql('vip');
+          pm.expect(vip.section.name).to.eql('Floor');
+          pm.expect(vip.row).to.eql('A');
+          pm.expect(h.tickets.find(t => t.ticket_id === 6).price).to.eql(19900);
+          pm.expect(h.currency).to.eql('USD');
+          pm.expect(h.total).to.eql(84800);
+      });
+      pm.collectionVariables.set('hold_a', h.hold_id);
+      pm.collectionVariables.set('hold_a_expires_at', h.expires_at);
+    language: text/javascript
+order: 12000

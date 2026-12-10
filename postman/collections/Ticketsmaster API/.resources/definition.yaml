@@ -9,12 +9,13 @@ description: |-
      then empty the cache: `docker exec ticketsmaster-redis-1 redis-cli FLUSHDB`
      and the rate limits and lockouts, which persist across restarts (signup allows
      10 per hour per IP; dev only!): `docker exec ticketsmaster-redis-limits-1 redis-cli FLUSHDB`.
-     A run makes about 7 signups, so a second full run within the hour gets 429 at
-     signup unless the limits are emptied, or the API runs with a higher
-     `RATE_LIMIT_SIGNUP` for that process. Each run also leaves accounts behind (the
-     new fan, and one `lock-…@example.com` for the lockout check), until the reset.
+     A run makes 9 signups (7 in Auth, fans A and B in Holds), so a second full run
+     within the hour gets 429 at signup unless the limits are emptied, or the API runs
+     with a higher `RATE_LIMIT_SIGNUP` for that process. Each run also leaves accounts
+     behind (the new fan, one `lock-…@example.com` for the lockout check, and the two
+     `holds-…@example.com` fans, with their released hold), until the reset.
   3. Start the API with `CORS_ALLOWED_ORIGINS=http://localhost:5173` in `.env`
-     (the Auth requests send that Origin): `go run ./cmd/api` (port 8081)
+     (the Auth and Holds requests send that Origin): `go run ./cmd/api` (port 8081)
   4. Choose the **Local** environment (`base_url`).
 
   Run everything from a terminal:
@@ -24,6 +25,20 @@ description: |-
 variables:
   layout_etag: ""
 scripts:
+  - type: http:beforeRequest
+    code: |-
+      // Runs before EVERY request: empty the cookie jar for this URL, so each
+      // request sends only the Cookie header it sets itself. The Postman CLI
+      // keeps the session cookie from Set-Cookie and sends it back (even
+      // though it is Secure and this is plain http), alone or after a
+      // request's own Cookie; a signup or login carrying another fan's
+      // session ends that session (found 2026-12-11, building the Holds
+      // folder: fan B's signup ended fan A's session). The URL is resolved
+      // first: here it still reads {{base_url}}/..., which matches no cookie.
+      pm.cookies.jar().clear(pm.variables.replaceIn(pm.request.url.toString()), (err) => {
+          if (err) { console.log('could not empty the cookie jar:', String(err)); }
+      });
+    language: text/javascript
   - type: http:afterResponse
     code: |-
       // Runs after EVERY request in the collection: rules every response follows.

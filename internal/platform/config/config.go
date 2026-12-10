@@ -72,6 +72,13 @@ type HoldsConfig struct {
 	// less than this ago is in rush, whatever the demand. At most
 	// maxHoldRushPeriod. (HOLD_RUSH_PERIOD, default 1h)
 	RushPeriod time.Duration
+	// SpinLimit is the anti-spinning limit: a fan with Limit holds for one
+	// event that ended without a purchase (expired or released) within Per
+	// can't start another until the Limit-th most recent of them leaves the
+	// period (with exactly Limit, the oldest; 429 hold_limit, Step 4 design
+	// 4.5). Limit between 1 and maxHoldSpinLimit, Per between 1s and
+	// maxHoldSpinPeriod. (HOLD_SPIN_LIMIT, default 5/1h)
+	SpinLimit ratelimit.Rule
 }
 
 // The bounds of HOLD_DURATION: under a minute, a fan can't finish paying;
@@ -84,6 +91,16 @@ const (
 // defaultHoldRushDuration is HOLD_DURATION_RUSH's default, unless
 // HOLD_DURATION is shorter.
 const defaultHoldRushDuration = 5 * time.Minute
+
+// maxHoldSpinPeriod bounds HOLD_SPIN_LIMIT's period: the count walks a
+// fan's ended holds for the event over that long, and a day already covers
+// any sale's rush.
+const maxHoldSpinPeriod = 24 * time.Hour
+
+// maxHoldSpinLimit bounds HOLD_SPIN_LIMIT's count: the query skips that
+// many ended holds (an OFFSET in an int32), and a fan allowed more than a
+// thousand unpaid holds per event isn't limited at all.
+const maxHoldSpinLimit = 1000
 
 // maxHoldRushPeriod bounds HOLD_RUSH_PERIOD: a day of rush after every
 // window opens is already far more than a sale's first rush.
@@ -132,6 +149,9 @@ type RateLimitConfig struct {
 	// without it a few accounts could keep every hashing slot busy (decided
 	// 2026-11-28, after review; 20/1h since 2026-11-30).
 	PasswordChange ratelimit.Rule // (RATE_LIMIT_PASSWORD_CHANGE)
+	// Holds limits each user's POST /holds and PATCH /holds/{hold_id}
+	// together, one bucket (Step 4 design 4.5, step 1). (RATE_LIMIT_HOLDS)
+	Holds ratelimit.Rule
 	// KeySecret is the HMAC key for emails in rate limit keys (the login
 	// lockout), so the limits Redis holds no addresses (decided 2026-11-22,
 	// B5). Required with RedisURL; without it, nil, and main makes a random
@@ -326,6 +346,7 @@ func Load() (Config, error) {
 	cfg.RateLimit.Signup = getRule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
 	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
 	cfg.RateLimit.PasswordChange = getRule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
+	cfg.RateLimit.Holds = getRule(&errs, "RATE_LIMIT_HOLDS", "holds", "20/1m")
 	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
 		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 
@@ -397,6 +418,16 @@ func Load() (Config, error) {
 	cfg.Holds.RushPeriod = getDuration(&errs, "HOLD_RUSH_PERIOD", "1h")
 	if d := cfg.Holds.RushPeriod; d > maxHoldRushPeriod {
 		errs = append(errs, fmt.Errorf("HOLD_RUSH_PERIOD must be at most %s, got %s", maxHoldRushPeriod, d))
+	}
+	cfg.Holds.SpinLimit = getRule(&errs, "HOLD_SPIN_LIMIT", "hold_spin", "5/1h")
+	// At least a second: Postgres counts the window in whole milliseconds,
+	// and one that rounds down to 0 would count nothing (the limit off).
+	if d := cfg.Holds.SpinLimit.Per; d > 0 && (d < time.Second || d > maxHoldSpinPeriod) {
+		errs = append(errs, fmt.Errorf("HOLD_SPIN_LIMIT's period must be between 1s and %s, got %s", maxHoldSpinPeriod, d))
+	}
+	if n := cfg.Holds.SpinLimit.Limit; n > maxHoldSpinLimit {
+		// Under 1 is already refused by the rule's own parsing.
+		errs = append(errs, fmt.Errorf("HOLD_SPIN_LIMIT's count must be between 1 and %d, got %d", maxHoldSpinLimit, n))
 	}
 
 	// REQUEST_TIMEOUT: optional, a duration like "10s".

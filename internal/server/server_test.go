@@ -48,6 +48,7 @@ func testDeps(db Pinger) Deps {
 			User:              ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
 			Signup:            ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
 			Login:             ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
+			Holds:             ratelimit.Rule{Name: "holds", Limit: 20, Per: time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
 		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
@@ -59,8 +60,9 @@ func testDeps(db Pinger) Deps {
 	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
-	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil,
-		checkout.HoldPolicy{Duration: 10 * time.Minute, RushDuration: 5 * time.Minute, RushRate: 100, RushPeriod: time.Hour})
+	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil, ratelimit.NewMemoryCeiling(10),
+		checkout.HoldPolicy{Duration: 10 * time.Minute, RushDuration: 5 * time.Minute, RushRate: 100, RushPeriod: time.Hour,
+			SpinLimit: ratelimit.Rule{Name: "hold_spin", Limit: 5, Per: time.Hour}, PresaleFailures: 5, PresaleWindow: 15 * time.Minute})
 	if err != nil {
 		panic(err)
 	}
@@ -1113,5 +1115,53 @@ func TestReadyzSharesOneCheckAndSurvivesALeavingCaller(t *testing.T) {
 	}
 	if n := db.count(); n != 1 {
 		t.Errorf("%d pings, want 1 shared by every caller", n)
+	}
+}
+
+// POST /holds and PATCH /holds/{hold_id} share one bucket per user
+// (RATE_LIMIT_HOLDS, Step 4 design 4.5, step 1), after RequireUser and on
+// top of the per-client limit; GET and DELETE don't count, and another fan
+// has a bucket of their own. The bodies and IDs are invalid on purpose:
+// the handlers answer 400 before the service, so no hold is needed.
+func TestHoldChangesShareAPerUserLimit(t *testing.T) {
+	const origin = "http://localhost:5173"
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{origin}
+	deps.RateLimit.Holds = ratelimit.Rule{Name: "holds", Limit: 2, Per: time.Minute}
+	service, _ := withDB(t, &deps)
+	fan, other := signUp(t, service), signUp(t, service)
+	h := New(deps)
+	send := func(method, path, token string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, withCookie(req, token))
+		return rec
+	}
+
+	for _, r := range []struct{ method, path string }{{http.MethodPost, "/api/v1/holds"}, {http.MethodPatch, "/api/v1/holds/1"}} {
+		if rec := send(r.method, r.path, fan.Token); rec.Code != http.StatusBadRequest || rec.Header().Get("X-RateLimit-Limit") != "2" {
+			t.Errorf("%s %s within the limit: status %d, X-RateLimit-Limit %q; want 400 and the holds bucket's 2",
+				r.method, r.path, rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+	for _, r := range []struct{ method, path string }{{http.MethodPost, "/api/v1/holds"}, {http.MethodPatch, "/api/v1/holds/1"}} {
+		rec := send(r.method, r.path, fan.Token)
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+			t.Errorf("%s %s over the limit: status %d, Retry-After %q; want 429 with one", r.method, r.path, rec.Code, rec.Header().Get("Retry-After"))
+			continue
+		}
+		assertErrorCode(t, rec, "rate_limited")
+	}
+	for _, r := range []struct{ method, path string }{{http.MethodGet, "/api/v1/holds/x"}, {http.MethodDelete, "/api/v1/holds/x"}} {
+		if rec := send(r.method, r.path, fan.Token); rec.Code != http.StatusBadRequest || rec.Header().Get("X-RateLimit-Limit") == "2" {
+			t.Errorf("%s %s: status %d, X-RateLimit-Limit %q; want 400, not counted in the holds bucket",
+				r.method, r.path, rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+	if rec := send(http.MethodPost, "/api/v1/holds", other.Token); rec.Code != http.StatusBadRequest {
+		t.Errorf("another fan's POST: status %d; want 400, a bucket of their own", rec.Code)
 	}
 }

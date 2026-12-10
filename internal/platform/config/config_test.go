@@ -21,12 +21,12 @@ func setEnv(t *testing.T, vars map[string]string) {
 	for _, key := range []string{
 		"ENV", "PORT", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL", "TRUSTED_PROXIES",
 		"RATE_LIMIT_GLOBAL", "RATE_LIMIT_GLOBAL_CONCURRENCY", "RATE_LIMIT_ANONYMOUS", "RATE_LIMIT_MAX_KEYS",
-		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_PASSWORD_CHANGE", "RATE_LIMIT_KEY_SECRET",
+		"RATE_LIMIT_REDIS_URL", "RATE_LIMIT_SIGNUP", "RATE_LIMIT_LOGIN", "RATE_LIMIT_PASSWORD_CHANGE", "RATE_LIMIT_KEY_SECRET", "RATE_LIMIT_HOLDS",
 		"RATE_LIMIT_USER", "SESSION_TOKEN_SECRET",
 		"SESSION_IDLE_TIMEOUT", "SESSION_ABSOLUTE_TIMEOUT", "PASSWORD_HASH_CONCURRENCY",
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
-		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD",
+		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD", "HOLD_SPIN_LIMIT",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -355,6 +355,25 @@ func TestLoadHoldRush(t *testing.T) {
 	if h := cfg.Holds; h.RushDuration != 5*time.Minute || h.RushRate != 100 || h.RushPeriod != time.Hour {
 		t.Errorf("defaults = %+v; want 5m, 100, 1h", h)
 	}
+	// The anti-spinning limit and the holds' rate limit (build step 7).
+	if r := cfg.Holds.SpinLimit; r.Name != "hold_spin" || r.Limit != 5 || r.Per != time.Hour {
+		t.Errorf("HOLD_SPIN_LIMIT default = %+v; want hold_spin 5/1h", r)
+	}
+	if r := cfg.RateLimit.Holds; r.Name != "holds" || r.Limit != 20 || r.Per != time.Minute {
+		t.Errorf("RATE_LIMIT_HOLDS default = %+v; want holds 20/1m", r)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "1000/1s"})
+	if cfg, err := Load(); err != nil || cfg.Holds.SpinLimit.Limit != 1000 || cfg.Holds.SpinLimit.Per != time.Second {
+		t.Errorf("HOLD_SPIN_LIMIT=1000/1s, both bounds: %+v, %v; want accepted", cfg.Holds.SpinLimit, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "1001/1h"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_SPIN_LIMIT's count must be between 1 and 1000, got 1001") {
+		t.Errorf("HOLD_SPIN_LIMIT=1001/1h: %v; want the count's error", err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "3/24h", "RATE_LIMIT_HOLDS": "1/1s"})
+	if cfg, err := Load(); err != nil || cfg.Holds.SpinLimit.Limit != 3 || cfg.Holds.SpinLimit.Per != 24*time.Hour || cfg.RateLimit.Holds.Limit != 1 {
+		t.Errorf("HOLD_SPIN_LIMIT=3/24h, RATE_LIMIT_HOLDS=1/1s: %+v, %+v, %v", cfg.Holds.SpinLimit, cfg.RateLimit.Holds, err)
+	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "2m"})
 	if cfg, err := Load(); err != nil || cfg.Holds.RushDuration != 2*time.Minute {
 		t.Errorf("HOLD_DURATION=2m alone: rush %s, %v; want 2m (the shorter)", cfg.Holds.RushDuration, err)
@@ -385,6 +404,12 @@ func TestLoadHoldRush(t *testing.T) {
 		{"HOLD_RUSH_RATE": "many"},
 		{"HOLD_RUSH_PERIOD": "0s"},
 		{"HOLD_RUSH_PERIOD": "25h"},
+		{"HOLD_SPIN_LIMIT": "0/1h"},
+		{"HOLD_SPIN_LIMIT": "5/25h"},
+		{"HOLD_SPIN_LIMIT": "5/500ms"},
+		{"HOLD_SPIN_LIMIT": "often"},
+		{"HOLD_SPIN_LIMIT": "1001/1h"},
+		{"HOLD_SPIN_LIMIT": "-1/1h"},
 	} {
 		vars["DATABASE_URL"] = validURL
 		setEnv(t, vars)

@@ -341,22 +341,40 @@ SELECT
     )
   )::bigint AS tickets;
 
--- name: CountEndedUnpaidHolds :one
--- CountEndedUnpaidHolds counts a fan's holds for an event that ended
--- without a purchase (expired or released) within the last window_ms, by
--- ended_at, and returns the oldest one's end, for Retry-After (the
--- anti-spinning limit, 4.5). Paid (converted) holds never count.
+-- name: HoldSpinRetryIn :one
+-- HoldSpinRetryIn is the anti-spinning limit (Step 4 design 4.5, step 4):
+-- a fan's holds for an event that ended without a purchase (expired or
+-- released; paid holds never count) within the last window_ms, by
+-- ended_at. It returns a row only when there are at least spin_limit of
+-- them: how long until one more hold may start, in milliseconds (at least
+-- 1), by Postgres's clock. That is when the spin_limit-th most recent one
+-- leaves the window, so fewer than spin_limit are left in it; with exactly
+-- spin_limit, the oldest counted. No row: under the limit. The OFFSET walks
+-- holds_user_event_ended_at_idx backwards from the newest.
 SELECT
-  count(*)::bigint AS holds,
-  -- now() when none counted (min of nothing is NULL); unused then.
-  coalesce(min(ended_at), now())::timestamptz AS oldest_ended_at
+  greatest(
+    1,
+    ceil(
+      extract(
+        epoch
+        FROM
+          ended_at + sqlc.arg (window_ms)::bigint * interval '1 millisecond' - now()
+      ) * 1000
+    )
+  )::bigint AS retry_in_ms
 FROM
   holds
 WHERE
   user_id = sqlc.arg (user_id)
   AND event_id = sqlc.arg (event_id)
   AND hold_status IN ('expired', 'released')
-  AND ended_at > now() - sqlc.arg (window_ms)::bigint * interval '1 millisecond';
+  AND ended_at > now() - sqlc.arg (window_ms)::bigint * interval '1 millisecond'
+ORDER BY
+  ended_at DESC
+OFFSET
+  sqlc.arg (spin_limit)::int - 1
+LIMIT
+  1;
 
 -- name: ListExpiredHolds :many
 -- ListExpiredHolds returns up to batch_size active holds past their expiry

@@ -363,3 +363,13 @@ func TestConcurrencyLimit(t *testing.T) {
 		t.Errorf("after the slots were freed: status %d, want 200", rec.Code)
 	}
 }
+
+// ByUser keys a request by its user ID, and can't key one without a user.
+func TestByUser(t *testing.T) {
+	if key, ok := ByUser(asUser(httptest.NewRequest(http.MethodPost, "/", nil), 42)); !ok || key != "42" {
+		t.Errorf("a logged-in request: %q, %v; want \"42\"", key, ok)
+	}
+	if key, ok := ByUser(httptest.NewRequest(http.MethodPost, "/", nil)); ok {
+		t.Errorf("an anonymous request: %q; want no key", key)
+	}
+}

@@ -52,12 +52,15 @@ func registerRoutes(r chi.Router, deps Deps) {
 		})
 
 		// Holds (docs/api-design.md, Step 4 design 4.5): the logged-in
-		// fan's own; another fan's hold answers 404.
+		// fan's own; another fan's hold answers 404. Making and changing a
+		// hold share one per-user bucket (RATE_LIMIT_HOLDS), on top of the
+		// per-client limit; reading and releasing one don't count.
 		r.Group(func(r chi.Router) {
 			r.Use(deps.Sessions.RequireUser)
-			r.Post("/holds", deps.Holds.CreateHold)
+			holdChanges := httpx.RateLimit(deps.Limiter, deps.RateLimit.Holds, httpx.ByUser)
+			r.With(holdChanges).Post("/holds", deps.Holds.CreateHold)
 			r.Get("/holds/{hold_id}", deps.Holds.GetHold)
-			r.Patch("/holds/{hold_id}", deps.Holds.UpdateHold)
+			r.With(holdChanges).Patch("/holds/{hold_id}", deps.Holds.UpdateHold)
 			r.Delete("/holds/{hold_id}", deps.Holds.ReleaseHold)
 		})
 	})

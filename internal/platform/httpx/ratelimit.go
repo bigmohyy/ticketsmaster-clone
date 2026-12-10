@@ -30,6 +30,18 @@ func ByIP(r *http.Request) (string, bool) {
 	return ipKey(ip), true
 }
 
+// ByUser keys requests by the logged-in user's ID (reqctx.UserID), in
+// decimal. A request without a user can't be keyed: put it behind the
+// session middleware's RequireUser, which refuses those first (the holds'
+// limit, decided 2026-12-03).
+func ByUser(r *http.Request) (string, bool) {
+	id, ok := reqctx.UserID(r.Context())
+	if !ok {
+		return "", false
+	}
+	return strconv.FormatInt(id, 10), true
+}
+
 // ipKey is the IPv4 address itself, or the /64 network of an IPv6 one.
 func ipKey(ip netip.Addr) string {
 	if ip.Is4() {

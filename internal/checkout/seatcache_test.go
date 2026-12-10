@@ -50,7 +50,7 @@ func (c *fakeSeatCache) take() []seatClear {
 // newSeatService is a holds service on conn clearing seats through seats.
 func newSeatService(t *testing.T, conn Conn, seats SeatCache) *Service {
 	t.Helper()
-	s, err := NewService(NewRepository(conn), nil, seats, testPolicy)
+	s, err := NewService(NewRepository(conn), nil, seats, newPresaleStore(), testPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}

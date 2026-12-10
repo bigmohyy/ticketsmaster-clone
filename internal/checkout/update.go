@@ -63,7 +63,8 @@ type UpdateHoldInput struct {
 //     tickets_already_in_hold), all listed; a hold left empty → 400
 //     hold_would_be_empty;
 //  4. the sale of the added tickets: the windows open (409 not_on_sale),
-//     the presale code (403); then added tickets another hold has or that
+//     the presale code under the presale lockout, shared with POST per fan
+//     and event (429 presale_code_locked, else 403); then added tickets another hold has or that
 //     are sold → 409 tickets_unavailable, listed (after the sale checks, so
 //     a fan without the presale code learns nothing about presale seats);
 //  5. one transaction locks the hold and re-checks it (ended meanwhile →
@@ -91,7 +92,8 @@ type UpdateHoldInput struct {
 // moment: a release committing between those reads can't make the hold
 // look active and its tickets already freed.
 //
-// The presale lockout and the rate limit come in build step 7.
+// The rate limit (RATE_LIMIT_HOLDS, one bucket with POST) runs before, in
+// the router. Anti-spinning is POST's alone: a change keeps the same hold.
 func (s *Service) UpdateHold(ctx context.Context, in UpdateHoldInput) (Hold, error) {
 	hold, err := s.updateHold(ctx, in)
 	if errors.Is(err, errNoLongerPastExpiry) {
@@ -176,7 +178,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		return Hold{}, err
 	}
 	if len(add) > 0 {
-		if err := s.checkOnSale(ctx, s.repo, added, in.PresaleCode); err != nil {
+		if err := s.checkOnSale(ctx, s.repo, added, in.PresaleCode, &presaleFan{userID: in.UserID, eventID: h.EventID}); err != nil {
 			return Hold{}, err
 		}
 		if taken := takenElsewhere(h.ID, added); len(taken) > 0 {
@@ -230,7 +232,8 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		if len(add) > 0 {
 			// The windows of the releases the tickets were read with; the
 			// claim refuses a ticket moved to another release since.
-			if err := s.checkOnSale(ctx, tx, added, in.PresaleCode); err != nil {
+			// Compared again, never counted again (decided 2026-12-04).
+			if err := s.checkOnSale(ctx, tx, added, in.PresaleCode, nil); err != nil {
 				return err
 			}
 		}

@@ -80,7 +80,7 @@ func TestHoldsWithTheCacheBreakerOpen(t *testing.T) {
 		f := newFixture(t, tx, 3)
 		policy := testPolicy
 		policy.RushRate = 1
-		s, err := NewService(NewRepository(tx), rushCache, seats, policy)
+		s, err := NewService(NewRepository(tx), rushCache, seats, newPresaleStore(), policy)
 		if err != nil {
 			t.Fatal(err)
 		}

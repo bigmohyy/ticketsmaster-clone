@@ -409,10 +409,12 @@ func TestCountTicketsTowardLimit(t *testing.T) {
 	}
 }
 
-// Anti-spinning counts holds that ended expired or released within the
-// window, by ended_at; paid (converted) holds, active holds and older ones
-// don't count.
-func TestCountEndedUnpaidHolds(t *testing.T) {
+// The anti-spinning limit counts holds that ended expired or released
+// within the window, by ended_at; paid (converted) holds, active holds,
+// older ones and another event's don't count. At or over the limit it
+// answers how long until one more hold may start: when the limit-th most
+// recent leaves the window (with exactly the limit, the oldest counted).
+func TestHoldSpinRetryIn(t *testing.T) {
 	tx := testTx(t)
 	q := db.New(tx)
 	ctx := context.Background()
@@ -439,20 +441,33 @@ func TestCountEndedUnpaidHolds(t *testing.T) {
 	end(other.eventID, "expired", time.Minute)    // another event
 	createHold(t, q, fan, f.eventID, time.Minute) // active: not ended
 
-	got, err := q.CountEndedUnpaidHolds(ctx, db.CountEndedUnpaidHoldsParams{UserID: fan, EventID: f.eventID, WindowMs: time.Hour.Milliseconds()})
-	if err != nil || got.Holds != 3 {
-		t.Fatalf("count = %+v, %v; want 3", got, err)
+	retryIn := func(limit int32, window time.Duration) (time.Duration, bool) {
+		t.Helper()
+		ms, err := q.HoldSpinRetryIn(ctx, db.HoldSpinRetryInParams{UserID: fan, EventID: f.eventID, WindowMs: window.Milliseconds(), SpinLimit: limit})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.Duration(ms) * time.Millisecond, true
 	}
-	var want time.Time
-	if err := tx.QueryRow(ctx, `SELECT now() - interval '50 minutes'`).Scan(&want); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		limit int32
+		want  time.Duration // 0: under the limit
+	}{
+		{4, 0},                // 3 counted
+		{3, 10 * time.Minute}, // the 3rd newest, 50 minutes ago, leaves the hour in 10
+		{2, 50 * time.Minute}, // over the limit: the 2nd newest, 10 minutes ago, leaves in 50
+		{1, 59 * time.Minute}, // the newest, a minute ago
+	} {
+		got, limited := retryIn(tc.limit, time.Hour)
+		if limited != (tc.want > 0) || (limited && (got < tc.want-time.Second || got > tc.want)) {
+			t.Errorf("limit %d: retry in %s, limited %v; want %s", tc.limit, got, limited, tc.want)
+		}
 	}
-	if !got.OldestEndedAt.Equal(want) {
-		t.Errorf("oldest ended_at %s, want %s (50 minutes ago)", got.OldestEndedAt, want)
-	}
-	none, err := q.CountEndedUnpaidHolds(ctx, db.CountEndedUnpaidHoldsParams{UserID: fan, EventID: f.eventID, WindowMs: 1})
-	if err != nil || none.Holds != 0 {
-		t.Errorf("a 1 ms window = %+v, %v; want 0 (and no error from the empty min)", none, err)
+	if _, limited := retryIn(1, time.Second); limited {
+		t.Error("a 1 s window: limited; want none counted")
 	}
 }
 

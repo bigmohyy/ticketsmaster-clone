@@ -16,6 +16,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
 // Repository is the checkout package's data access: holds and the tickets
@@ -154,6 +155,23 @@ func (r *Repository) ticketsTowardLimit(ctx context.Context, userID, eventID int
 		return 0, fmt.Errorf("count tickets toward limit: %w", err)
 	}
 	return int(n), nil
+}
+
+// holdSpinRetryIn applies the anti-spinning limit (Step 4 design 4.5):
+// limited reports whether the fan has at least limit.Limit holds for the
+// event that ended unpaid (expired or released) within limit.Per, by
+// Postgres's clock, and retryIn how long until one more may start.
+func (r *Repository) holdSpinRetryIn(ctx context.Context, userID, eventID int64, limit ratelimit.Rule) (retryIn time.Duration, limited bool, err error) {
+	ms, err := r.q.HoldSpinRetryIn(ctx, db.HoldSpinRetryInParams{
+		UserID: userID, EventID: eventID, WindowMs: limit.Per.Milliseconds(), SpinLimit: int32(limit.Limit),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("count unpaid holds: %w", err)
+	}
+	return time.Duration(ms) * time.Millisecond, true, nil
 }
 
 // activeHold is the fan's active hold for an event, locked.

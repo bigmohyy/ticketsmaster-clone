@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
 // Currency is the currency of every price. USD only for now, like the
@@ -42,6 +45,25 @@ var (
 	errHoldConverted       = apperr.Gone("hold_converted", "This hold was paid for.")
 )
 
+// errHoldLimit is the anti-spinning limit's answer: 429 hold_limit, with
+// Retry-After when one more hold may start (Step 4 design 4.5, step 4).
+func errHoldLimit(retryAfter time.Duration) error {
+	return apperr.TooManyRequests("hold_limit",
+		"You have released or let expire too many holds for this event. Please try again later.", retryAfter)
+}
+
+// errPresaleCodeLocked is the presale lockout's answer: 429
+// presale_code_locked, with Retry-After when the lockout ends, like
+// login_locked.
+func errPresaleCodeLocked(retryAfter time.Duration) error {
+	return apperr.TooManyRequests("presale_code_locked", "Too many wrong presale codes. Please try again later.", retryAfter)
+}
+
+// presaleCodeRuleName prefixes the presale lockout's keys, one per fan,
+// event and presale release (decided 2026-12-10, after review):
+// ratelimit:presale_code:v1:<user ID>:<event ID>:<release ID>.
+const presaleCodeRuleName = "presale_code"
+
 // HoldPolicy holds the settings of holds (config.HoldsConfig).
 type HoldPolicy struct {
 	// Duration is how long a hold lasts (HOLD_DURATION).
@@ -55,6 +77,16 @@ type HoldPolicy struct {
 	// RushPeriod is the time rule: an event with a window opened less than
 	// this ago is in rush (HOLD_RUSH_PERIOD).
 	RushPeriod time.Duration
+	// SpinLimit is the anti-spinning limit: Limit holds for one event that
+	// ended unpaid within Per (at least 1s) stop a fan from starting
+	// another (HOLD_SPIN_LIMIT).
+	SpinLimit ratelimit.Rule
+	// PresaleFailures wrong presale codes per fan and event within
+	// PresaleWindow lock that fan out of the event's presale until the
+	// window ends (the login lockout's numbers: LOGIN_LOCKOUT_FAILURES,
+	// LOGIN_LOCKOUT_DURATION; decided 2026-12-03, 7A).
+	PresaleFailures int
+	PresaleWindow   time.Duration
 }
 
 // Service runs the holds' business rules.
@@ -62,6 +94,10 @@ type Service struct {
 	repo   *Repository
 	cache  RushCache // nil without Redis: rush's time rule alone
 	policy HoldPolicy
+	// presale counts wrong presale codes, per fan and event, under
+	// presaleRule (checkPresaleCode).
+	presale     ratelimit.Lockout
+	presaleRule ratelimit.LockoutRule
 	// The cache's failures, each kind logged at most once per 10 s on its
 	// own, so one kind failing doesn't hide another (decided 2026-12-08).
 	rushReadFailures, rushCountFailures, rushWriteFailures *logging.Throttled
@@ -100,9 +136,22 @@ func (testHooks) run(hook func()) {
 // cache Redis, or nil (a nil interface, never a nil *cache.Redis) without
 // one: rush's time rule then decides alone. seats clears the cached seat
 // statuses after each change (seatcache.go), or is nil without Redis.
-func NewService(repo *Repository, cache RushCache, seats SeatCache, policy HoldPolicy) (*Service, error) {
+// presale holds the presale lockout's counts (required): a
+// ratelimit.NewMemoryCeiling of its own, so a count at its limit is never
+// evicted, or the limits Redis with that table as its fallback.
+func NewService(repo *Repository, cache RushCache, seats SeatCache, presale ratelimit.Lockout, policy HoldPolicy) (*Service, error) {
 	if repo == nil {
 		return nil, errors.New("checkout: a repository is required")
+	}
+	if presale == nil {
+		return nil, errors.New("checkout: the presale lockout's store is required")
+	}
+	if policy.SpinLimit.Limit < 1 || policy.SpinLimit.Per < time.Second {
+		return nil, fmt.Errorf("checkout: the anti-spinning limit needs at least 1 hold per at least 1s, got %s", policy.SpinLimit)
+	}
+	presaleRule := ratelimit.LockoutRule{Name: presaleCodeRuleName, Failures: policy.PresaleFailures, Window: policy.PresaleWindow}
+	if err := presaleRule.Validate(); err != nil {
+		return nil, fmt.Errorf("checkout: %w", err)
 	}
 	if policy.Duration <= 0 || policy.RushDuration <= 0 || policy.RushDuration > policy.Duration {
 		return nil, errors.New("checkout: hold durations must be more than 0, the rush one no longer")
@@ -110,7 +159,7 @@ func NewService(repo *Repository, cache RushCache, seats SeatCache, policy HoldP
 	if policy.RushRate < 1 || policy.RushPeriod <= 0 {
 		return nil, errors.New("checkout: the rush rate must be at least 1 and the rush period more than 0")
 	}
-	return &Service{repo: repo, cache: cache, policy: policy,
+	return &Service{repo: repo, cache: cache, policy: policy, presale: presale, presaleRule: presaleRule,
 		rushReadFailures:  logging.NewThrottled(logging.ThrottleEvery, time.Now),
 		rushCountFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
 		rushWriteFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
@@ -172,28 +221,32 @@ type CreateHoldInput struct {
 //  3. the fan's stale hold for the event (active but past its expiry) is
 //     expired in its own short transaction; an active one left is 409
 //     hold_exists with its hold_id;
-//  4. every ticket's release has a window open now (409 not_on_sale); where
-//     only presale windows are open, the code must match one (403);
-//  5. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded);
-//  6. one transaction re-reads the event (1), creates the hold right
+//  4. anti-spinning, after 3 so the stale hold just expired is counted:
+//     HOLD_SPIN_LIMIT holds for the event ended unpaid within its period →
+//     429 hold_limit, Retry-After when one more may start (checkSpinLimit);
+//  5. every ticket's release has a window open now (409 not_on_sale); where
+//     only presale windows are open, the code must match one, under the
+//     presale lockout (429 presale_code_locked, else 403; checkPresaleCode);
+//  6. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded);
+//  7. one transaction re-reads the event (1), creates the hold right
 //     after (a double submit of the same fan waits on the unique index
 //     while the first POST finishes, at most REQUEST_TIMEOUT, then gets
-//     409 hold_exists naming it), re-reads the open windows and the code
-//     (4) and recounts (5), so the checks before it may only refuse (a
-//     change another session committed before these reads is seen; only
-//     time passing is judged at the transaction's start, Postgres's now(),
-//     like every hold time); then it claims the
-//     tickets, each only while still in the release whose windows were
-//     checked and with a seat in the event's layout, all or nothing: any
-//     ticket taken or moved → 409 tickets_unavailable, listed.
+//     409 hold_exists naming it), re-reads the open windows and compares
+//     the code again, never counting it (5), and recounts (6), so the
+//     checks before it may only refuse (a change another session committed
+//     before these reads is seen; only time passing is judged at the
+//     transaction's start, Postgres's now(), like every hold time); then it
+//     claims the tickets, each only while still in the release whose
+//     windows were checked and with a seat in the event's layout, all or
+//     nothing: any ticket taken or moved → 409 tickets_unavailable, listed.
 //
-// Between 5 and 6, the hold's length is chosen (rush.go): the rush length
-// when the event is in rush, fixed then. After 6 commits, the fan counts
+// Between 6 and 7, the hold's length is chosen (rush.go): the rush length
+// when the event is in rush, fixed then. After 7 commits, the fan counts
 // toward the event's rush (distinct fans who created a hold this minute).
 //
 // After each commit (the stale hold's expiry, the claim), the touched
-// sections' cached seat statuses are cleared (4.7). Anti-spinning and the
-// presale lockout come in build step 7 (4.11).
+// sections' cached seat statuses are cleared (4.7). The rate limit
+// (RATE_LIMIT_HOLDS, shared with PATCH) runs before, in the router.
 func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, error) {
 	ids := slices.Sorted(slices.Values(in.TicketIDs))
 
@@ -221,7 +274,13 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 		return Hold{}, errHoldExists.WithDetails(map[string]any{"hold_id": activeID})
 	}
 
-	if err := s.checkOnSale(ctx, s.repo, tickets, in.PresaleCode); err != nil {
+	// After the stale hold's expiry, so it is counted (owner's reminder,
+	// 2026-12-03).
+	if err := s.checkSpinLimit(ctx, in.UserID, in.EventID); err != nil {
+		return Hold{}, err
+	}
+
+	if err := s.checkOnSale(ctx, s.repo, tickets, in.PresaleCode, &presaleFan{userID: in.UserID, eventID: in.EventID}); err != nil {
 		return Hold{}, err
 	}
 
@@ -309,14 +368,39 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 	return activeID, err
 }
 
+// checkSpinLimit refuses a new hold to a fan with HOLD_SPIN_LIMIT holds
+// for the event that ended unpaid (expired or released) within its period
+// (Step 4 design 4.5, step 4): 429 hold_limit, Retry-After when one more
+// may start. Paid holds never count.
+func (s *Service) checkSpinLimit(ctx context.Context, userID, eventID int64) error {
+	retryIn, limited, err := s.repo.holdSpinRetryIn(ctx, userID, eventID, s.policy.SpinLimit)
+	if err != nil {
+		return err
+	}
+	if limited {
+		return errHoldLimit(retryIn)
+	}
+	return nil
+}
+
+// presaleFan is whose presale codes the presale lockout counts: one fan,
+// for one event.
+type presaleFan struct {
+	userID, eventID int64
+}
+
 // checkOnSale checks that every ticket's release has a sale window open
 // now. Where a release's open windows are all presales, the code must
 // match one of them; a code sent for a release with a public window open
-// is ignored (Step 4 design 4.5, step 5).
+// is ignored, never counted (Step 4 design 4.5, step 5).
 //
 // repo is what it reads through: the pool before any lock, or the
 // transaction, where it is checked again as of the transaction's start.
-func (s *Service) checkOnSale(ctx context.Context, repo *Repository, tickets []requestedTicket, code string) error {
+// fan is set only for the check before the lock, which alone counts the
+// code under the presale lockout (checkPresaleCode); the transaction's
+// check passes nil and compares without counting (decided 2026-12-04), or
+// one wrong code would count twice.
+func (s *Service) checkOnSale(ctx context.Context, repo *Repository, tickets []requestedTicket, code string, fan *presaleFan) error {
 	var releaseIDs []int64
 	for _, t := range tickets {
 		if !slices.Contains(releaseIDs, t.ReleaseID) {
@@ -352,18 +436,184 @@ func (s *Service) checkOnSale(ctx context.Context, repo *Repository, tickets []r
 			return errNotOnSale
 		}
 	}
-	for _, r := range releases {
-		if r.public {
-			continue
-		}
-		if normalizePresaleCode(code) == "" { // only spaces counts as none
-			return errPresaleCodeRequired
-		}
-		if !presaleCodeMatches(code, r.codes) {
-			return errWrongPresaleCode
+	// Each release whose open windows are all presales, with their codes,
+	// in release ID order.
+	var presales []presaleRelease
+	for _, id := range slices.Sorted(maps.Keys(releases)) {
+		if r := releases[id]; !r.public {
+			presales = append(presales, presaleRelease{id: id, codes: r.codes})
 		}
 	}
+	switch {
+	case len(presales) == 0:
+		return nil
+	case fan == nil:
+		return compareCodes(code, presales)
+	default:
+		return s.checkPresaleCode(ctx, *fan, code, presales)
+	}
+}
+
+// presaleRelease is a release of the request whose open windows are all
+// presales, with their codes.
+type presaleRelease struct {
+	id    int64
+	codes []string
+}
+
+// unmatchedReleases returns the IDs of the presale releases code matches
+// none of the codes of, in order.
+func unmatchedReleases(code string, presales []presaleRelease) []int64 {
+	var ids []int64
+	for _, r := range presales {
+		if !presaleCodeMatches(code, r.codes) {
+			ids = append(ids, r.id)
+		}
+	}
+	return ids
+}
+
+// wrongCodeError is the 403 for a code that some presale releases of the
+// request don't accept: wrong_presale_code, and, when it matched the others
+// (two presales with different codes), the releases it failed for, in
+// details (release_ids). Tickets of another presale are added with PATCH
+// and that presale's own code: one request carries one code.
+func wrongCodeError(unmatched []int64, presales []presaleRelease) error {
+	if len(unmatched) < len(presales) {
+		return errWrongPresaleCode.WithDetails(map[string]any{"release_ids": unmatched})
+	}
+	return errWrongPresaleCode
+}
+
+// compareCodes checks code against each presale release's codes
+// (presales): none sent (or only spaces) → 403 presale_code_required; a
+// release it matches none of → 403 wrong_presale_code (wrongCodeError). It
+// counts nothing: the transactions' check.
+func compareCodes(code string, presales []presaleRelease) error {
+	if normalizePresaleCode(code) == "" {
+		return errPresaleCodeRequired
+	}
+	if unmatched := unmatchedReleases(code, presales); len(unmatched) > 0 {
+		return wrongCodeError(unmatched, presales)
+	}
 	return nil
+}
+
+// checkPresaleCode is compareCodes under the presale lockout (Step 4
+// design 4.1, decided 2026-12-03, 7A; its scope decided 2026-12-10, after
+// review): PresaleFailures wrong codes within PresaleWindow lock a fan out
+// of one presale release of one event until the window ends, 429
+// presale_code_locked with Retry-After, like login_locked; the wrong code
+// that reaches the limit already answers it. Each presale release has a
+// count of its own, so a fan who knows one presale's code (shared,
+// reusable codes, decided 2026-12-10) can't wipe their guesses at another
+// presale's with it.
+//
+// An attempt is counted on every presale release of the request before
+// the comparison, in one atomic step each (Lockout.Attempt), so parallel
+// guesses can't all pass a "locked?" check together. Then:
+//   - any of them already locked → 429; the others' attempts are given
+//     back (Lockout.Refund: nothing was compared);
+//   - the code matches every release → each count is reset (Lockout.Reset),
+//     like a right password: a fan with a few typos isn't left near the
+//     limit, and two right codes at once can't leave them locked;
+//   - it matches none → a failure for each, kept (403, or 429 on reaching
+//     the limit);
+//   - it matches some but not all (two presales with different codes) →
+//     403 wrong_presale_code naming the releases it failed for, not
+//     counted: the matched releases are reset, the others given back.
+//
+// A request without a code is not counted: 429 when one of its releases
+// is locked (Lockout.Peek), else 403 presale_code_required. Store errors
+// fail closed (500), like password_check: the store's fallback already
+// answers from memory while redis-limits is down, and a lockout silently
+// skipped protects nothing.
+func (s *Service) checkPresaleCode(ctx context.Context, fan presaleFan, code string, presales []presaleRelease) error {
+	keys := make([]string, len(presales))
+	for i, r := range presales {
+		keys[i] = strconv.FormatInt(fan.userID, 10) + ":" + strconv.FormatInt(fan.eventID, 10) + ":" + strconv.FormatInt(r.id, 10)
+	}
+	if normalizePresaleCode(code) == "" {
+		var lockedFor time.Duration
+		for _, key := range keys {
+			seen, err := s.presale.Peek(ctx, s.presaleRule, key)
+			if err != nil {
+				return fmt.Errorf("presale code lockout: %w", err)
+			}
+			if seen.Exhausted(s.presaleRule) {
+				lockedFor = max(lockedFor, seen.ResetIn)
+			}
+		}
+		if lockedFor > 0 {
+			return errPresaleCodeLocked(lockedFor)
+		}
+		return errPresaleCodeRequired
+	}
+
+	// The settling of each count runs apart from the request's
+	// cancellation, so a fan who leaves now isn't left with attempts that
+	// should have been given back or reset.
+	settle := context.WithoutCancel(ctx)
+	attempts := make([]ratelimit.Attempt, 0, len(keys))
+	for _, key := range keys {
+		a, err := s.presale.Attempt(ctx, s.presaleRule, key)
+		if err != nil {
+			s.refundPresale(settle, keys[:len(attempts)])
+			return fmt.Errorf("presale code lockout: %w", err)
+		}
+		attempts = append(attempts, a)
+	}
+	var lockedFor time.Duration
+	var notLocked []string
+	for i, a := range attempts {
+		if a.Locked(s.presaleRule) {
+			lockedFor = max(lockedFor, a.ResetIn)
+		} else {
+			notLocked = append(notLocked, keys[i])
+		}
+	}
+	if lockedFor > 0 {
+		s.refundPresale(settle, notLocked)
+		return errPresaleCodeLocked(lockedFor)
+	}
+
+	unmatched := unmatchedReleases(code, presales)
+	if len(unmatched) == len(presales) { // matches none: a failure for each
+		for _, a := range attempts {
+			if a.Last(s.presaleRule) {
+				lockedFor = max(lockedFor, a.ResetIn)
+			}
+		}
+		if lockedFor > 0 {
+			slog.WarnContext(ctx, "presale code locked after repeated wrong codes",
+				"event_id", fan.eventID, "locked_for", lockedFor.String())
+			return errPresaleCodeLocked(lockedFor)
+		}
+		return errWrongPresaleCode
+	}
+	var refund []string
+	for i, r := range presales {
+		if slices.Contains(unmatched, r.id) {
+			refund = append(refund, keys[i])
+		} else if err := s.presale.Reset(settle, s.presaleRule, keys[i]); err != nil {
+			slog.WarnContext(ctx, "presale code lockout reset failed", "error", err)
+		}
+	}
+	s.refundPresale(settle, refund)
+	if len(unmatched) > 0 {
+		return wrongCodeError(unmatched, presales)
+	}
+	return nil
+}
+
+// refundPresale gives back one attempt on each key; failures are logged
+// (the count stays one higher until its window ends).
+func (s *Service) refundPresale(ctx context.Context, keys []string) {
+	for _, key := range keys {
+		if err := s.presale.Refund(ctx, s.presaleRule, key); err != nil {
+			slog.WarnContext(ctx, "presale code lockout refund failed", "error", err)
+		}
+	}
 }
 
 // presaleCodeMatches reports whether code is one of codes, ignoring case
@@ -414,7 +664,9 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		if err != nil {
 			return err
 		}
-		if err := s.checkOnSale(ctx, tx, tickets, in.PresaleCode); err != nil {
+		// Compared again, never counted again (decided 2026-12-04): the
+		// check before already counted this request's code.
+		if err := s.checkOnSale(ctx, tx, tickets, in.PresaleCode, nil); err != nil {
 			return err
 		}
 		counted, err := tx.ticketsTowardLimit(ctx, userID, eventID) // the new hold has none yet

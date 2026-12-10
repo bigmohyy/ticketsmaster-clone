@@ -103,7 +103,7 @@ func newRushService(t *testing.T, conn Conn, rushCache RushCache, rate int) *Ser
 	t.Helper()
 	policy := testPolicy
 	policy.RushRate = rate
-	s, err := NewService(NewRepository(conn), rushCache, nil, policy)
+	s, err := NewService(NewRepository(conn), rushCache, nil, newPresaleStore(), policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,10 +147,12 @@ func (f fixture) openWindowAgo(t *testing.T, conn Conn, ago, closes time.Duratio
 
 // NewService's checks of the policy: a rush hold at most as long as a
 // normal one (equal is fine), both more than 0, a rate of at least 1, a
-// period of more than 0.
+// period of more than 0; an anti-spinning limit of at least 1 hold per at
+// least 1s; a valid presale lockout rule, and its store.
 func TestNewServiceChecksThePolicy(t *testing.T) {
-	ok := HoldPolicy{Duration: 10 * time.Minute, RushDuration: 10 * time.Minute, RushRate: 1, RushPeriod: time.Hour}
-	if _, err := NewService(NewRepository(nil), nil, nil, ok); err != nil {
+	ok := testPolicy
+	ok.Duration, ok.RushDuration, ok.RushRate, ok.RushPeriod = 10*time.Minute, 10*time.Minute, 1, time.Hour
+	if _, err := NewService(NewRepository(nil), nil, nil, newPresaleStore(), ok); err != nil {
 		t.Errorf("rush as long as normal: %v; want accepted", err)
 	}
 	for name, change := range map[string]func(*HoldPolicy){
@@ -159,12 +161,19 @@ func TestNewServiceChecksThePolicy(t *testing.T) {
 		"no normal length":        func(p *HoldPolicy) { p.Duration = 0 },
 		"no rate":                 func(p *HoldPolicy) { p.RushRate = 0 },
 		"no period":               func(p *HoldPolicy) { p.RushPeriod = 0 },
+		"no spin limit":           func(p *HoldPolicy) { p.SpinLimit.Limit = 0 },
+		"a spin period under 1s":  func(p *HoldPolicy) { p.SpinLimit.Per = 999 * time.Millisecond },
+		"no presale failures":     func(p *HoldPolicy) { p.PresaleFailures = 0 },
+		"a presale window of 0":   func(p *HoldPolicy) { p.PresaleWindow = 0 },
 	} {
 		p := ok
 		change(&p)
-		if _, err := NewService(NewRepository(nil), nil, nil, p); err == nil {
+		if _, err := NewService(NewRepository(nil), nil, nil, newPresaleStore(), p); err == nil {
 			t.Errorf("%s: accepted; want an error", name)
 		}
+	}
+	if _, err := NewService(NewRepository(nil), nil, nil, nil, ok); err == nil {
+		t.Error("no presale store: accepted; want an error")
 	}
 }
 

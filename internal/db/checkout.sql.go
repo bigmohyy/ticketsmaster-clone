@@ -134,42 +134,6 @@ func (q *Queries) ClaimTickets(ctx context.Context, arg ClaimTicketsParams) ([]C
 	return items, nil
 }
 
-const countEndedUnpaidHolds = `-- name: CountEndedUnpaidHolds :one
-SELECT
-  count(*)::bigint AS holds,
-  -- now() when none counted (min of nothing is NULL); unused then.
-  coalesce(min(ended_at), now())::timestamptz AS oldest_ended_at
-FROM
-  holds
-WHERE
-  user_id = $1
-  AND event_id = $2
-  AND hold_status IN ('expired', 'released')
-  AND ended_at > now() - $3::bigint * interval '1 millisecond'
-`
-
-type CountEndedUnpaidHoldsParams struct {
-	UserID   int64
-	EventID  int64
-	WindowMs int64
-}
-
-type CountEndedUnpaidHoldsRow struct {
-	Holds         int64
-	OldestEndedAt time.Time
-}
-
-// CountEndedUnpaidHolds counts a fan's holds for an event that ended
-// without a purchase (expired or released) within the last window_ms, by
-// ended_at, and returns the oldest one's end, for Retry-After (the
-// anti-spinning limit, 4.5). Paid (converted) holds never count.
-func (q *Queries) CountEndedUnpaidHolds(ctx context.Context, arg CountEndedUnpaidHoldsParams) (CountEndedUnpaidHoldsRow, error) {
-	row := q.db.QueryRow(ctx, countEndedUnpaidHolds, arg.UserID, arg.EventID, arg.WindowMs)
-	var i CountEndedUnpaidHoldsRow
-	err := row.Scan(&i.Holds, &i.OldestEndedAt)
-	return i, err
-}
-
 const countTicketsTowardLimit = `-- name: CountTicketsTowardLimit :one
 SELECT
   (
@@ -610,6 +574,61 @@ func (q *Queries) GetTicketsForHold(ctx context.Context, ticketIds []int64) ([]G
 		return nil, err
 	}
 	return items, nil
+}
+
+const holdSpinRetryIn = `-- name: HoldSpinRetryIn :one
+SELECT
+  greatest(
+    1,
+    ceil(
+      extract(
+        epoch
+        FROM
+          ended_at + $1::bigint * interval '1 millisecond' - now()
+      ) * 1000
+    )
+  )::bigint AS retry_in_ms
+FROM
+  holds
+WHERE
+  user_id = $2
+  AND event_id = $3
+  AND hold_status IN ('expired', 'released')
+  AND ended_at > now() - $1::bigint * interval '1 millisecond'
+ORDER BY
+  ended_at DESC
+OFFSET
+  $4::int - 1
+LIMIT
+  1
+`
+
+type HoldSpinRetryInParams struct {
+	WindowMs  int64
+	UserID    int64
+	EventID   int64
+	SpinLimit int32
+}
+
+// HoldSpinRetryIn is the anti-spinning limit (Step 4 design 4.5, step 4):
+// a fan's holds for an event that ended without a purchase (expired or
+// released; paid holds never count) within the last window_ms, by
+// ended_at. It returns a row only when there are at least spin_limit of
+// them: how long until one more hold may start, in milliseconds (at least
+// 1), by Postgres's clock. That is when the spin_limit-th most recent one
+// leaves the window, so fewer than spin_limit are left in it; with exactly
+// spin_limit, the oldest counted. No row: under the limit. The OFFSET walks
+// holds_user_event_ended_at_idx backwards from the newest.
+func (q *Queries) HoldSpinRetryIn(ctx context.Context, arg HoldSpinRetryInParams) (int64, error) {
+	row := q.db.QueryRow(ctx, holdSpinRetryIn,
+		arg.WindowMs,
+		arg.UserID,
+		arg.EventID,
+		arg.SpinLimit,
+	)
+	var retry_in_ms int64
+	err := row.Scan(&retry_in_ms)
+	return retry_in_ms, err
 }
 
 const listExpiredHolds = `-- name: ListExpiredHolds :many

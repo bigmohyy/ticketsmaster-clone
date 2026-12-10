@@ -28,6 +28,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
 const testDuration = 10 * time.Minute
@@ -62,7 +63,14 @@ func testTx(t *testing.T) pgx.Tx {
 // ones testRushDuration. The rush period is a minute, so the fixtures'
 // windows, opened an hour ago, never put an event in rush; rush tests open
 // a window of their own just now.
-var testPolicy = HoldPolicy{Duration: testDuration, RushDuration: testRushDuration, RushRate: 100, RushPeriod: time.Minute}
+var testPolicy = HoldPolicy{
+	Duration: testDuration, RushDuration: testRushDuration, RushRate: 100, RushPeriod: time.Minute,
+	SpinLimit:       ratelimit.Rule{Name: "hold_spin", Limit: 5, Per: time.Hour},
+	PresaleFailures: 5, PresaleWindow: 15 * time.Minute,
+}
+
+// newPresaleStore is an empty presale lockout store for one test service.
+func newPresaleStore() ratelimit.Lockout { return ratelimit.NewMemoryCeiling(1000) }
 
 // testRushDuration is the tests' rush hold length.
 const testRushDuration = 4 * time.Minute
@@ -71,7 +79,7 @@ const testRushDuration = 4 * time.Minute
 // rule alone).
 func newTestService(t *testing.T, conn Conn) *Service {
 	t.Helper()
-	s, err := NewService(NewRepository(conn), nil, nil, testPolicy)
+	s, err := NewService(NewRepository(conn), nil, nil, newPresaleStore(), testPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}

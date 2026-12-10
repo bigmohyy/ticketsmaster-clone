@@ -121,6 +121,11 @@ func run() error {
 	memoryChecks := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
 	go memoryChecks.RunCleanup(ctx, time.Minute)
 	var passwordChecks ratelimit.Lockout = memoryChecks
+	// The presale lockout (wrong presale codes per fan and event) gets a
+	// ceiling table of its own too, for the same reason (build step 7).
+	memoryPresale := ratelimit.NewMemoryCeiling(cfg.RateLimit.MaxKeys)
+	go memoryPresale.RunCleanup(ctx, time.Minute)
+	var presaleCodes ratelimit.Lockout = memoryPresale
 	// limitsClient stays nil without the limits Redis.
 	var limitsClient *redis.Client
 
@@ -162,14 +167,17 @@ func run() error {
 		ceilingFallback := ratelimit.NewLockoutFallback(redisLockout, memoryCeiling)
 		changesFallback := ratelimit.NewLockoutFallback(redisLockout, memoryChanges)
 		checksFallback := ratelimit.NewLockoutFallback(redisLockout, memoryChecks)
+		presaleFallback := ratelimit.NewLockoutFallback(redisLockout, memoryPresale)
 		if err := redisLockout.Prepare(ctx); err != nil {
 			lockoutFallback.MarkUnavailable(ctx, err)
 			ceilingFallback.MarkUnavailable(ctx, err)
 			changesFallback.MarkUnavailable(ctx, err)
 			checksFallback.MarkUnavailable(ctx, err)
+			presaleFallback.MarkUnavailable(ctx, err)
 		}
 		lockout, ceiling = lockoutFallback, ceilingFallback
 		passwordChanges, passwordChecks = changesFallback, checksFallback
+		presaleCodes = presaleFallback
 	}
 
 	// The HMAC key for emails in lockout keys. config requires it with the
@@ -237,10 +245,14 @@ func run() error {
 	}
 
 	// Holds: their length (rush or not) is also on the event page, below.
-	// Every change clears the touched sections' cached seat statuses.
-	holds, err := checkout.NewService(checkout.NewRepository(pool), rushCache, seatCache, checkout.HoldPolicy{
+	// Every change clears the touched sections' cached seat statuses. Wrong
+	// presale codes are locked with the login lockout's numbers (decided
+	// 2026-12-03, 7A).
+	holds, err := checkout.NewService(checkout.NewRepository(pool), rushCache, seatCache, presaleCodes, checkout.HoldPolicy{
 		Duration: cfg.Holds.Duration, RushDuration: cfg.Holds.RushDuration,
 		RushRate: cfg.Holds.RushRate, RushPeriod: cfg.Holds.RushPeriod,
+		SpinLimit:       cfg.Holds.SpinLimit,
+		PresaleFailures: cfg.Auth.LockoutFailures, PresaleWindow: cfg.Auth.LockoutDuration,
 	})
 	if err != nil {
 		return err

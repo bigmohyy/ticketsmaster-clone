@@ -506,8 +506,9 @@ type ListEventReleaseStockRow struct {
 // 1. cancelled; 2. a public window open now has available tickets →
 // on_sale; 3. only presale windows open now have available tickets →
 // presale; 4. a window open now has held tickets → all_held; 5. a window
-// opening later has available or held tickets, or its release has no
-// tickets at all yet → not_yet_on_sale; 6. a window is open now or opens
+// opening later has available or held tickets, or a window open now or
+// later belongs to a release with no tickets at all yet → not_yet_on_sale;
+// 6. a window is open now or opens
 // later, and its releases' tickets are all sold → sold_out; 7. no windows at
 // all → not_yet_on_sale; 8. every window has closed → sales_ended.
 // The LEFT JOINs keep releases with no tickets at all (they count 0).

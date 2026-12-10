@@ -466,7 +466,9 @@ func TestPresaleLockoutFailsClosed(t *testing.T) {
 // A store failing on the second presale release's count fails the request
 // (500) after giving back the first release's attempt, already counted:
 // the fan isn't charged for a request that compared nothing (the third
-// review of build step 7, 2026-12-10).
+// review of build step 7, 2026-12-10). The second's count, never counted
+// by the request, is left alone: it starts at one earlier failure and
+// stays there (the fourth review's M11: a refund of it would show).
 func TestPresaleStoreFailureRefundsTheCountedKeys(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
@@ -480,8 +482,10 @@ func TestPresaleStoreFailureRefundsTheCountedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	fan := f.user(t, tx, "fan")
-	_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:1], PresaleCode: "WRONG"})
-	wantCode(t, err, "wrong_presale_code")
+	for _, ticket := range f.tickets {
+		_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: []int64{ticket}, PresaleCode: "WRONG"})
+		wantCode(t, err, "wrong_presale_code")
+	}
 
 	store.failAttempt = itoa(fan) + ":" + itoa(f.eventID) + ":" + itoa(fanClub)
 	_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets, PresaleCode: "WRONG"})
@@ -490,6 +494,41 @@ func TestPresaleStoreFailureRefundsTheCountedKeys(t *testing.T) {
 	}
 	if n := presaleCount(t, store, s, fan, f.eventID, vip); n != 1 {
 		t.Errorf("VIP's count after the request failed on the fan club's: %d; want 1, its attempt given back", n)
+	}
+	if n := presaleCount(t, store, s, fan, f.eventID, fanClub); n != 1 {
+		t.Errorf("the fan club's count, its attempt failed: %d; want 1, unchanged", n)
+	}
+}
+
+// One refund failing doesn't stop the others (the fourth review's M12):
+// three presales, the store failing on the third's count and on the
+// first's refund → the second's attempt is still given back; the first
+// keeps it (logged).
+func TestPresaleRefundFailureRefundsTheOthers(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 3)
+	first := f.moveToRelease(t, tx, f.tickets[:1], "presale:FIRST")
+	second := f.moveToRelease(t, tx, f.tickets[1:2], "presale:SECOND")
+	third := f.moveToRelease(t, tx, f.tickets[2:], "presale:THIRD")
+	down := errors.New("limits store down")
+	store := &flakyLockout{Lockout: newPresaleStore(), err: down}
+	s, err := NewService(NewRepository(tx), nil, nil, store, testPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fan := f.user(t, tx, "fan")
+	key := func(release int64) string { return itoa(fan) + ":" + itoa(f.eventID) + ":" + itoa(release) }
+	store.failAttempt, store.failRefund = key(third), key(first)
+	_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets, PresaleCode: "WRONG"})
+	if !errors.Is(err, down) {
+		t.Fatalf("CreateHold: %v; want the store's error", err)
+	}
+	if n := presaleCount(t, store, s, fan, f.eventID, second); n != 0 {
+		t.Errorf("the second's count: %d; want 0, given back despite the first's refund failing", n)
+	}
+	if n := presaleCount(t, store, s, fan, f.eventID, first); n != 1 {
+		t.Errorf("the first's count: %d; want 1, its refund failed", n)
 	}
 }
 
@@ -520,12 +559,21 @@ func TestPresaleResetFailureGivesTheAttemptBack(t *testing.T) {
 }
 
 // flakyLockout is a lockout store whose Attempt fails for one key
-// (failAttempt), and whose Reset fails when failReset is set, with err.
+// (failAttempt), whose Refund fails for one key (failRefund), and whose
+// Reset fails when failReset is set, with err.
 type flakyLockout struct {
 	ratelimit.Lockout
 	err         error
 	failAttempt string
+	failRefund  string
 	failReset   bool
+}
+
+func (l *flakyLockout) Refund(ctx context.Context, rule ratelimit.LockoutRule, key string) error {
+	if key == l.failRefund {
+		return l.err
+	}
+	return l.Lockout.Refund(ctx, rule, key)
 }
 
 func (l *flakyLockout) Attempt(ctx context.Context, rule ratelimit.LockoutRule, key string) (ratelimit.Attempt, error) {

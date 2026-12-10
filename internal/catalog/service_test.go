@@ -605,6 +605,21 @@ func TestEventPageDatesFollowTheStatus(t *testing.T) {
 			want:     want{SalePresale, nil, ptr(days(-1)), int64(45000), int64(45000)},
 		},
 		{
+			// The fourth review's case (2026-12-11): R2's public window is
+			// open with every ticket held; R3's opens later. on_sale_at is
+			// R2's, before R3's.
+			name:     "presale: a public window open now with held tickets before a later one",
+			releases: []ReleaseStock{stock(1, 45000, 2), held(2, 19900, 3), stock(3, 9900, 4)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(2, days(-2), days(9)), public(3, days(5), days(9))},
+			want:     want{SalePresale, ptr(days(-2)), ptr(days(-1)), int64(45000), int64(45000)},
+		},
+		{
+			name:     "all_held in a presale, a public window open with held tickets: like on_sale",
+			releases: []ReleaseStock{held(1, 45000, 2), held(2, 19900, 3)},
+			windows:  []SaleWindow{presale(1, days(-1), days(2)), public(2, days(-2), days(9))},
+			want:     want{SaleAllHeld, ptr(days(-2)), nil, int64(19900), int64(19900)},
+		},
+		{
 			name:     "all_held in a public window: like on_sale",
 			releases: []ReleaseStock{held(1, 19900, 2)},
 			windows:  []SaleWindow{presale(1, days(-3), days(-2)), public(1, days(-1), days(9))},
@@ -632,6 +647,16 @@ func TestEventPageDatesFollowTheStatus(t *testing.T) {
 				public(1, days(-10), days(-5)), presale(1, days(1), days(2)), public(2, days(3), days(9)), presale(3, soon, days(9)), public(3, days(2), days(9)),
 			},
 			want: want{SaleNotYetOnSale, ptr(days(3)), ptr(days(1)), int64(19900), int64(45000)},
+		},
+		{
+			// The fourth review's case (2026-12-11): R1 has tickets and only a
+			// presale to come; R2 has no tickets yet and a public window in 4
+			// days. Each date falls back on its own: presale_at from R1,
+			// on_sale_at from R2, the price from R1 only.
+			name:     "not_yet_on_sale: each date falls back to releases with no tickets yet on its own",
+			releases: []ReleaseStock{stock(1, 45000, 2), stock(2, 9900, 0)},
+			windows:  []SaleWindow{presale(1, days(1), days(2)), public(2, days(4), days(9))},
+			want:     want{SaleNotYetOnSale, ptr(days(4)), ptr(days(1)), int64(45000), int64(45000)},
 		},
 		{
 			name:     "not_yet_on_sale: only releases with no tickets yet, their dates, no price",

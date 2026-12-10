@@ -435,7 +435,7 @@ func TestCreateHoldChecks(t *testing.T) {
 			return CreateHoldInput{TicketIDs: f.tickets[:1], PresaleCode: "   "}
 		}, "presale_code_required"},
 		{"presale code in another case, with spaces", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) CreateHoldInput {
-			f.moveToRelease(t, tx, f.tickets[:1], "presale:Fans2026")
+			f.moveToRelease(t, tx, f.tickets[:1], "presale:FANS2026")
 			return CreateHoldInput{TicketIDs: f.tickets[:1], PresaleCode: " fANS2026 "}
 		}, ""},
 		{"presale with the right code", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) CreateHoldInput {

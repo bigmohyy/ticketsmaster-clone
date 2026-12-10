@@ -61,4 +61,5 @@ DROP CONSTRAINT release_windows_release_event_fkey;
 ALTER TABLE release_windows
 DROP COLUMN event_id;
 
-DROP EXTENSION IF EXISTS btree_gist;
+-- btree_gist stays (decided 2026-12-11, the fourth review): other objects
+-- may use it by then, and leaving an extension installed is harmless.

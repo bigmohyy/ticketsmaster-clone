@@ -99,6 +99,10 @@ type Service struct {
 	// presaleRule (checkPresaleCode).
 	presale     ratelimit.Lockout
 	presaleRule ratelimit.LockoutRule
+	// presaleResetFailures logs a failed reset at most once per 10 s: during
+	// a redis-limits outage every right code's reset fails (decided
+	// 2026-12-11, the fourth review).
+	presaleResetFailures *logging.Throttled
 	// The cache's failures, each kind logged at most once per 10 s on its
 	// own, so one kind failing doesn't hide another (decided 2026-12-08).
 	rushReadFailures, rushCountFailures, rushWriteFailures *logging.Throttled
@@ -161,10 +165,11 @@ func NewService(repo *Repository, cache RushCache, seats SeatCache, presale rate
 		return nil, errors.New("checkout: the rush rate must be at least 1 and the rush period more than 0")
 	}
 	return &Service{repo: repo, cache: cache, policy: policy, presale: presale, presaleRule: presaleRule,
-		rushReadFailures:  logging.NewThrottled(logging.ThrottleEvery, time.Now),
-		rushCountFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
-		rushWriteFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
-		seats:             newSeatForgetter(seats),
+		rushReadFailures:     logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		rushCountFailures:    logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		rushWriteFailures:    logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		presaleResetFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now),
+		seats:                newSeatForgetter(seats),
 	}, nil
 }
 
@@ -535,10 +540,22 @@ func compareCodes(code string, presales []presaleRelease) error {
 //
 // A request without a code is not counted: 429 when one of its releases
 // is locked (Lockout.Peek), else 403 presale_code_required. A store error
-// on a count fails the request (500), like password_check, after giving
-// back the attempts already counted in it; but a redis-limits outage never
-// gets here: the store's fallback (LockoutFallback) answers from memory
-// meanwhile, as for login, so only a bug in the store fails a request.
+// on a count (Attempt, Peek) fails the request (500), like password_check,
+// after giving back the attempts already counted in it; a redis-limits
+// outage doesn't, since the store's fallback (LockoutFallback) answers
+// those from memory meanwhile, as for login. The exception is Reset:
+// LockoutFallback.Reset always tries redis-limits too, even during the
+// cool-down, and returns its error, so during an outage every right code's
+// reset fails; it is logged (throttled) and the attempt given back
+// instead, and the request still succeeds.
+//
+// Accepted (decided 2026-12-11, the fourth review): a reset and another
+// request's refund of the same key can interleave (one request resets
+// after the other counted, then the other gives its attempt back), leaving
+// the count one lower than the failures it saw. Only a request with the
+// release's right code resets it, and each code belongs to one release of
+// its event (4.6), so whoever can do this already has the code: it can't
+// help a guesser.
 func (s *Service) checkPresaleCode(ctx context.Context, fan presaleFan, code string, presales []presaleRelease) error {
 	keys := make([]string, len(presales))
 	for i, r := range presales {
@@ -612,7 +629,7 @@ func (s *Service) checkPresaleCode(ctx context.Context, fan presaleFan, code str
 		if slices.Contains(unmatched, r.id) {
 			refund = append(refund, r)
 		} else if err := s.presale.Reset(settle, s.presaleRule, fan.key(r.id)); err != nil {
-			slog.WarnContext(ctx, "presale code lockout reset failed; giving the attempt back",
+			s.presaleResetFailures.Warn(ctx, "presale code lockout reset failed; giving the attempt back",
 				"event_id", fan.eventID, "release_id", r.id, "error", err)
 			refund = append(refund, r)
 		}

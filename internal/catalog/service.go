@@ -321,15 +321,17 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 //     release with available tickets; the earliest if several);
 //     presale_at is null;
 //   - presale: presale_at is the start of the presale window open now (of a
-//     release with available tickets); on_sale_at is the next public start
-//     of releases with tickets (available or held), or null;
+//     release with available tickets); on_sale_at is the start of a public
+//     window open now whose tickets are all held, else the next public
+//     start of releases with tickets (available or held), or null;
 //   - all_held: like on_sale when a public window open now has held
 //     tickets, else like presale, for the held tickets (Claude's call: the
 //     review's list left it out; it mirrors all_held's price range, public
 //     first);
 //   - not_yet_on_sale: the next presale and the next public start of
-//     releases with tickets (available or held); only if none of those
-//     opens later, of releases with no tickets yet (their price is null);
+//     releases with tickets (available or held); each date that none of
+//     those gives comes from releases with no tickets yet, on its own
+//     (their price stays null);
 //     a window already open never gives a "next" start (Claude's call: a
 //     release with no tickets yet in an open window has no date to show);
 //   - sold_out, sales_ended, cancelled: both null.
@@ -367,21 +369,35 @@ func saleDates(status SaleStatus, releases []ReleaseStock, windows []SaleWindow,
 	available := func(r ReleaseStock) int64 { return r.AvailableTickets }
 	held := func(r ReleaseStock) int64 { return r.HeldTickets }
 
+	// publicSale is on_sale_at beside a presale: a public window open now
+	// whose tickets are all held (they come back if a hold ends unpaid)
+	// before one opening later (decided 2026-12-11, the fourth review).
+	publicSale := func() *time.Time {
+		if open := openWith(false, held); open != nil {
+			return open
+		}
+		return nextWithTickets(false)
+	}
 	switch status {
 	case SaleOnSale:
 		return openWith(false, available), nil
 	case SalePresale:
-		return nextWithTickets(false), openWith(true, available)
+		return publicSale(), openWith(true, available)
 	case SaleAllHeld:
 		if public := openWith(false, held); public != nil {
 			return public, nil
 		}
-		return nextWithTickets(false), openWith(true, held)
+		return publicSale(), openWith(true, held)
 	case SaleNotYetOnSale:
-		onSaleAt, presaleAt = nextWithTickets(false), nextWithTickets(true)
-		if onSaleAt == nil && presaleAt == nil {
-			noneYet := func(r ReleaseStock, w SaleWindow) bool { return r.TotalTickets == 0 && isLater(w) }
-			onSaleAt, presaleAt = earliest(false, noneYet), earliest(true, noneYet)
+		// Each date falls back on its own (decided 2026-12-11, the fourth
+		// review): a date no release with tickets gives comes from the
+		// releases with no tickets yet.
+		noneYet := func(r ReleaseStock, w SaleWindow) bool { return r.TotalTickets == 0 && isLater(w) }
+		if onSaleAt = nextWithTickets(false); onSaleAt == nil {
+			onSaleAt = earliest(false, noneYet)
+		}
+		if presaleAt = nextWithTickets(true); presaleAt == nil {
+			presaleAt = earliest(true, noneYet)
 		}
 		return onSaleAt, presaleAt
 	default:

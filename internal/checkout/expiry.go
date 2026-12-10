@@ -178,9 +178,11 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 				result.Tickets += freed
 			}
 		}
-		// A short batch means every due hold was listed, even when one of
-		// them failed (the third review of build step 7, 2026-12-10): the
-		// holds no longer due are forgotten, not kept by the failure.
+		// Only a short batch means every due hold was listed (the third
+		// review of build step 7, 2026-12-10). A run with a failure stops
+		// after this batch: complete if it was short, even with the failure,
+		// so the holds no longer due are forgotten; not if it was full (the
+		// due holds after it were never listed, so their counts are kept).
 		complete = len(due) < int(e.batchSize)
 		if firstErr != nil {
 			return result, fmt.Errorf("hold expiry (%d failed, %d expired): %w", result.Failed, result.Expired, firstErr)

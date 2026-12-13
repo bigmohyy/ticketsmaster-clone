@@ -279,6 +279,64 @@ func TestFreeHoldTickets(t *testing.T) {
 	}
 }
 
+// sellTicket marks a held ticket sold to owner, the way the payment
+// webhook's conversion will (step 5): owner and ticket code set. Its
+// hold_id is left in place, the worst case for the queries that free a
+// hold's tickets.
+func sellTicket(t *testing.T, tx pgx.Tx, ticketID, owner int64) {
+	t.Helper()
+	if _, err := tx.Exec(context.Background(), `UPDATE tickets SET ticket_status = 'sold', owner_id = $2, barcode = 'CODE-' || $1::text
+		WHERE ticket_id = $1 AND ticket_status = 'held'`, ticketID, owner); err != nil {
+		t.Fatalf("sell ticket %d: %v", ticketID, err)
+	}
+}
+
+// soldState returns a ticket's status, owner, ticket code and hold.
+func soldState(t *testing.T, tx pgx.Tx, ticketID int64) (status string, owner *int64, code *string, hold *int64) {
+	t.Helper()
+	if err := tx.QueryRow(context.Background(), `SELECT ticket_status, owner_id, barcode, hold_id FROM tickets WHERE ticket_id = $1`, ticketID).
+		Scan(&status, &owner, &code, &hold); err != nil {
+		t.Fatal(err)
+	}
+	return status, owner, code, hold
+}
+
+// Freeing a hold's tickets never touches a sold one (open-items, before
+// step 5): FreeHoldTickets and FreeAllHoldTickets free only held tickets,
+// so a ticket the webhook sold keeps its status, owner and ticket code
+// even if it still points at the hold, asked for by ID or not.
+func TestFreeingNeverTouchesASoldTicket(t *testing.T) {
+	tx := testTx(t)
+	q := db.New(tx)
+	ctx := context.Background()
+	f := createHoldFixture(t, tx, 3)
+	ann := createTestUser(t, q, "ann").UserID
+	hold := createHold(t, q, ann, f.eventID, time.Minute)
+	if _, err := q.ClaimTickets(ctx, db.ClaimTicketsParams{EventID: f.eventID, TicketIds: f.tickets, ReleaseIds: inRelease(f.releaseID, f.tickets), HoldID: hold}); err != nil {
+		t.Fatal(err)
+	}
+	sold := f.tickets[0]
+	sellTicket(t, tx, sold, ann)
+	wantSold := func(after string) {
+		t.Helper()
+		status, owner, code, h := soldState(t, tx, sold)
+		if status != "sold" || owner == nil || *owner != ann || code == nil || *code != "CODE-"+strconv.FormatInt(sold, 10) || h == nil || *h != hold {
+			t.Errorf("the sold ticket after %s: %s, owner %v, code %v, hold %v; want sold to Ann, untouched", after, status, owner, code, h)
+		}
+	}
+
+	freed, err := q.FreeHoldTickets(ctx, db.FreeHoldTicketsParams{HoldID: hold, TicketIds: []int64{sold, f.tickets[1]}})
+	if err != nil || len(freed) != 1 || freed[0].TicketID != f.tickets[1] {
+		t.Errorf("FreeHoldTickets of the sold ticket and a held one = %+v, %v; want only the held one", freed, err)
+	}
+	wantSold("FreeHoldTickets")
+	all, err := q.FreeAllHoldTickets(ctx, hold)
+	if err != nil || len(all) != 1 || all[0].TicketID != f.tickets[2] {
+		t.Errorf("FreeAllHoldTickets = %+v, %v; want only the last held one", all, err)
+	}
+	wantSold("FreeAllHoldTickets")
+}
+
 // A hold ends once: ended_at is set then, and a later EndHold changes
 // nothing (the anti-spinning count relies on it). Postgres refuses an
 // ended hold without ended_at, and an active one with it.

@@ -630,3 +630,60 @@ func TestExpiryJobWakesAtTheNextExpiry(t *testing.T) {
 	second := expiresIn("second", 1, 500*time.Millisecond)
 	expiredWithin("a hold created during the sleep", second, maxWait+time.Second)
 }
+
+// Ending or shrinking a hold never touches a ticket already sold (open-items,
+// before step 5), through every path that frees tickets: DELETE, the
+// expiry worker, a POST expiring the fan's stale hold, and a PATCH removing
+// another seat. The sold ticket still points at the hold, the worst case
+// (the payment webhook's conversion is built in step 5); it keeps its
+// status, owner and ticket code, and the held ones are freed.
+func TestFreeingAHoldNeverTouchesASoldTicket(t *testing.T) {
+	for _, path := range []string{"DELETE", "the expiry worker", "a POST expiring the stale hold", "a PATCH removing a seat"} {
+		t.Run(path, func(t *testing.T) {
+			tx := testTx(t)
+			ctx := context.Background()
+			f := newFixture(t, tx, 4)
+			s := newTestService(t, tx)
+			fan := f.user(t, tx, "fan")
+			h, err := s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[:3]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sold := f.tickets[0]
+			exec(t, tx, `UPDATE tickets SET ticket_status = 'sold', owner_id = $2, barcode = 'CODE-' || $1::text WHERE ticket_id = $1`, sold, fan)
+
+			switch path {
+			case "DELETE":
+				err = s.ReleaseHold(ctx, fan, h.ID)
+			case "the expiry worker":
+				pastExpiry(t, tx, h.ID)
+				_, err = NewExpirer(NewRepository(tx), nil).ExpireDue(ctx)
+			case "a POST expiring the stale hold":
+				pastExpiry(t, tx, h.ID)
+				_, err = s.CreateHold(ctx, CreateHoldInput{UserID: fan, EventID: f.eventID, TicketIDs: f.tickets[3:]})
+			case "a PATCH removing a seat":
+				// It names the sold ticket too: no longer in the hold, so
+				// refused (400 tickets_not_in_hold), and nothing changes.
+				_, err = s.UpdateHold(ctx, UpdateHoldInput{UserID: fan, HoldID: h.ID, Remove: []int64{sold, f.tickets[1]}})
+				wantCode(t, err, "tickets_not_in_hold")
+				_, err = s.UpdateHold(ctx, UpdateHoldInput{UserID: fan, HoldID: h.ID, Remove: f.tickets[1:2]})
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", path, err)
+			}
+
+			var status string
+			var owner *int64
+			var code *string
+			if err := tx.QueryRow(ctx, `SELECT ticket_status, owner_id, barcode FROM tickets WHERE ticket_id = $1`, sold).Scan(&status, &owner, &code); err != nil {
+				t.Fatal(err)
+			}
+			if status != "sold" || owner == nil || *owner != fan || code == nil || *code != "CODE-"+itoa(sold) {
+				t.Errorf("the sold ticket after %s: %s, owner %v, code %v; want sold to the fan, untouched", path, status, owner, code)
+			}
+			if st, _ := ticketState(t, tx, f.tickets[1]); st != "available" {
+				t.Errorf("a held ticket after %s: %s; want available", path, st)
+			}
+		})
+	}
+}

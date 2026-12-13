@@ -58,6 +58,12 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- ---------------------------------------------------------------------
+-- The payment provider: fakepay, the fake one (step 5). Its migration
+-- inserts the row too; the TRUNCATE above removed it.
+-- ---------------------------------------------------------------------
+INSERT INTO payment_providers (provider_name) VALUES ('fakepay');
+
+-- ---------------------------------------------------------------------
 -- Organizers. The password hash is a placeholder, so they can't log in;
 -- organizer accounts come in step 6.
 -- ---------------------------------------------------------------------

@@ -123,6 +123,18 @@ type Payment struct {
 	PaymentStatus     string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	CheckoutUrl       *string
+	SessionExpiresAt  *time.Time
+	PaidAt            *time.Time
+}
+
+type PaymentEvent struct {
+	PaymentEventID  int64
+	ProviderID      int64
+	ProviderEventID string
+	PaymentID       *int64
+	EventType       string
+	ReceivedAt      time.Time
 }
 
 type PaymentProvider struct {

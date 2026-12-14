@@ -31,3 +31,24 @@ sql:
               pointer: true
           # numeric (prices) keeps pgx's default for now. How to represent
           # money in Go is decided when the first query reads a price.
+
+  # The fake payment provider (cmd/fakepay), a separate company: its own
+  # schema (fakepay), migrations and queries, generated into its own
+  # package, which our features never import (docs/api-design.md 5.5).
+  - engine: postgresql
+    schema: db/fakepay/migrations
+    queries: db/fakepay/queries
+    gen:
+      go:
+        package: db
+        out: internal/fakepay/db
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+        overrides:
+          - db_type: timestamptz
+            go_type: time.Time
+          - db_type: timestamptz
+            nullable: true
+            go_type:
+              type: time.Time
+              pointer: true

@@ -1,6 +1,7 @@
 package webhooksig
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -46,6 +47,9 @@ func TestVerify(t *testing.T) {
 		{"spaces around the parts", strings.ReplaceAll(good, ",", " , "), body, sent, nil},
 		{"two v1 (a rotation), the second matching", "t=1800000000," + v1(other) + "," + v1(good), body, sent, nil},
 		{"an unknown scheme ignored", good + ",v0=abc", body, sent, nil},
+		{"a trailing comma", good + ",", body, sent, nil},
+		{"a doubled comma", strings.Replace(good, ",", ",,", 1), body, sent, nil},
+		{"only commas around nothing", ",,", body, sent, ErrMalformed},
 		{"older than 5 minutes: a replay", good, body, sent.Add(Tolerance + time.Second), ErrTimestamp},
 		{"more than 5 minutes ahead", good, body, sent.Add(-Tolerance - time.Second), ErrTimestamp},
 		{"the body changed", good, []byte(`{"id":"evt_1","type":"payment.refunded"}`), sent, ErrMismatch},
@@ -84,6 +88,19 @@ func TestDecodeSecret(t *testing.T) {
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		if got, err := DecodeSecret(enc.EncodeToString(key)); err != nil || string(got) != string(key) {
 			t.Errorf("%v: %q, %v", enc, got, err)
+		}
+	}
+	// A key whose standard base64 has "+", "/" and padding: only the
+	// padded standard alphabet reads it as written (M28), and its URL form
+	// decodes to the same key.
+	padded := append(bytes.Repeat([]byte{0xfb, 0xff, 0xbf}, 10), 0xfb, 0xff)
+	std := base64.StdEncoding.EncodeToString(padded)
+	if !strings.ContainsAny(std, "+/") || !strings.HasSuffix(std, "=") {
+		t.Fatalf("the test key's encoding %q has no + / or padding", std)
+	}
+	for _, raw := range []string{std, base64.URLEncoding.EncodeToString(padded)} {
+		if got, err := DecodeSecret(raw); err != nil || !bytes.Equal(got, padded) {
+			t.Errorf("DecodeSecret(%q): %x, %v; want %x", raw, got, err, padded)
 		}
 	}
 	for _, bad := range []string{"", "not base64 at all!", base64.StdEncoding.EncodeToString(make([]byte, 31))} {

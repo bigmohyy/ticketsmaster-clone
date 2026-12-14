@@ -59,6 +59,8 @@ RETURNING
   o.copies,
   o.sent_copies,
   o.fail_first,
+  o.deliver_until,
+  now()::timestamptz AS claimed_at,
   e.url,
   e.secret
 `
@@ -69,17 +71,19 @@ type ClaimDueEventParams struct {
 }
 
 type ClaimDueEventRow struct {
-	ID         string
-	EndpointID int64
-	EventType  string
-	Payload    string
-	SessionID  *string
-	Attempts   int32
-	Copies     int32
-	SentCopies int32
-	FailFirst  int32
-	Url        string
-	Secret     string
+	ID           string
+	EndpointID   int64
+	EventType    string
+	Payload      string
+	SessionID    *string
+	Attempts     int32
+	Copies       int32
+	SentCopies   int32
+	FailFirst    int32
+	DeliverUntil time.Time
+	ClaimedAt    time.Time
+	Url          string
+	Secret       string
 }
 
 // ClaimDueEvent takes the endpoint's oldest due event (held-back ones wait
@@ -89,7 +93,9 @@ type ClaimDueEventRow struct {
 // leases it: its next attempt moves lease_ms ahead, claimed_at is set, and
 // the claim commits, so the send (up to its timeout) runs outside any
 // transaction. If the worker dies mid-send, the event is due again when the
-// lease ends. The pick is a MATERIALIZED CTE, so it runs once (found in
+// lease ends. It returns claimed_at (now(): the claim's own), which the
+// recording queries match, so a worker stalled past its lease can neither
+// count an attempt twice nor clear another worker's claim. The pick is a MATERIALIZED CTE, so it runs once (found in
 // build step 2: as a FROM subquery, the planner rescanned it per outer row
 // and leased every due event while returning one; that plan is the
 // planner's choice, so the test that caught it depends on the plan too).
@@ -106,6 +112,8 @@ func (q *Queries) ClaimDueEvent(ctx context.Context, arg ClaimDueEventParams) (C
 		&i.Copies,
 		&i.SentCopies,
 		&i.FailFirst,
+		&i.DeliverUntil,
+		&i.ClaimedAt,
 		&i.Url,
 		&i.Secret,
 	)
@@ -212,16 +220,16 @@ RETURNING
 `
 
 type EndpointFailedParams struct {
-	WindowMs   int64
-	EndpointID int64
+	DisableAfterMs int64
+	EndpointID     int64
 }
 
-// EndpointFailed counts a failure; the endpoint is disabled once every
-// delivery to it has failed for longer than window_ms (failing_since, set
-// by the first failure after a success). Returns whether this update
-// disabled it (false when it already was).
+// EndpointFailed counts a failure; the endpoint is disabled at a failure
+// that comes more than disable_after_ms after failing_since (the first
+// failure since the last success: measured, not a count of attempts).
+// Returns whether this update disabled it (false when it already was).
 func (q *Queries) EndpointFailed(ctx context.Context, arg EndpointFailedParams) (bool, error) {
-	row := q.db.QueryRow(ctx, endpointFailed, arg.WindowMs, arg.EndpointID)
+	row := q.db.QueryRow(ctx, endpointFailed, arg.DisableAfterMs, arg.EndpointID)
 	var newly_disabled bool
 	err := row.Scan(&newly_disabled)
 	return newly_disabled, err
@@ -255,16 +263,23 @@ SET
 WHERE
   id = $1
   AND status = 'pending'
+  AND claimed_at = $2::timestamptz
 RETURNING
   status
 `
 
+type EventDeliveredParams struct {
+	ID        string
+	ClaimedAt time.Time
+}
+
 // EventDelivered counts a 2xx: the event is delivered once every copy has
 // been, else the next copy is due now. Returns its new status; no row when
-// the event is no longer pending (a worker whose lease ran out while
-// another delivered or exhausted it: nothing to change).
-func (q *Queries) EventDelivered(ctx context.Context, id string) (string, error) {
-	row := q.db.QueryRow(ctx, eventDelivered, id)
+// the event is no longer pending or no longer under this claim (a worker
+// whose lease ran out while another claimed, delivered or exhausted it:
+// nothing to change).
+func (q *Queries) EventDelivered(ctx context.Context, arg EventDeliveredParams) (string, error) {
+	row := q.db.QueryRow(ctx, eventDelivered, arg.ID, arg.ClaimedAt)
 	var status string
 	err := row.Scan(&status)
 	return status, err
@@ -286,21 +301,23 @@ SET
 WHERE
   id = $2
   AND status = 'pending'
+  AND claimed_at = $3::timestamptz
 RETURNING
   status
 `
 
 type EventFailedParams struct {
-	RetryMs int64
-	ID      string
+	RetryMs   int64
+	ID        string
+	ClaimedAt time.Time
 }
 
 // EventFailed counts a failed attempt: exhausted once its retry window has
 // ended, else due again after retry_ms, at the latest at the window's end
 // (a last attempt there). Returns its new status; no row when the event is
-// no longer pending (as EventDelivered).
+// no longer pending or no longer under this claim (as EventDelivered).
 func (q *Queries) EventFailed(ctx context.Context, arg EventFailedParams) (string, error) {
-	row := q.db.QueryRow(ctx, eventFailed, arg.RetryMs, arg.ID)
+	row := q.db.QueryRow(ctx, eventFailed, arg.RetryMs, arg.ID, arg.ClaimedAt)
 	var status string
 	err := row.Scan(&status)
 	return status, err
@@ -358,6 +375,22 @@ func (q *Queries) ExhaustOverdueEvents(ctx context.Context, endpointID int64) ([
 		return nil, err
 	}
 	return items, nil
+}
+
+const getEndpointDisabled = `-- name: GetEndpointDisabled :one
+SELECT
+  disabled
+FROM
+  fakepay.endpoints
+WHERE
+  id = $1
+`
+
+func (q *Queries) GetEndpointDisabled(ctx context.Context, id int64) (bool, error) {
+	row := q.db.QueryRow(ctx, getEndpointDisabled, id)
+	var disabled bool
+	err := row.Scan(&disabled)
+	return disabled, err
 }
 
 const getEventStatus = `-- name: GetEventStatus :one
@@ -622,6 +655,31 @@ func (q *Queries) RecordDelivery(ctx context.Context, arg RecordDeliveryParams) 
 		arg.ResponseBody,
 		arg.DurationMs,
 	)
+	return err
+}
+
+const releaseClaim = `-- name: ReleaseClaim :exec
+UPDATE fakepay.outbox
+SET
+  claimed_at = NULL,
+  next_attempt_at = now()
+WHERE
+  id = $1
+  AND status = 'pending'
+  AND claimed_at = $2::timestamptz
+`
+
+type ReleaseClaimParams struct {
+	ID        string
+	ClaimedAt time.Time
+}
+
+// ReleaseClaim gives back a claim whose send the shutdown cut off: the
+// event is due again now, unclaimed (after a restart it is simply sent;
+// left claimed, it would be exhausted unsent once past its window). Only
+// under this claim, still pending.
+func (q *Queries) ReleaseClaim(ctx context.Context, arg ReleaseClaimParams) error {
+	_, err := q.db.Exec(ctx, releaseClaim, arg.ID, arg.ClaimedAt)
 	return err
 }
 

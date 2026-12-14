@@ -17,6 +17,14 @@ SET
   consecutive_failures = 0,
   failing_since = NULL;
 
+-- name: GetEndpointDisabled :one
+SELECT
+  disabled
+FROM
+  fakepay.endpoints
+WHERE
+  id = $1;
+
 -- name: EnableEndpoint :execrows
 -- EnableEndpoint enables the endpoint again, its failures forgotten (POST
 -- /endpoint/enable).
@@ -175,7 +183,9 @@ RETURNING
 -- leases it: its next attempt moves lease_ms ahead, claimed_at is set, and
 -- the claim commits, so the send (up to its timeout) runs outside any
 -- transaction. If the worker dies mid-send, the event is due again when the
--- lease ends. The pick is a MATERIALIZED CTE, so it runs once (found in
+-- lease ends. It returns claimed_at (now(): the claim's own), which the
+-- recording queries match, so a worker stalled past its lease can neither
+-- count an attempt twice nor clear another worker's claim. The pick is a MATERIALIZED CTE, so it runs once (found in
 -- build step 2: as a FROM subquery, the planner rescanned it per outer row
 -- and leased every due event while returning one; that plan is the
 -- planner's choice, so the test that caught it depends on the plan too).
@@ -227,6 +237,8 @@ RETURNING
   o.copies,
   o.sent_copies,
   o.fail_first,
+  o.deliver_until,
+  now()::timestamptz AS claimed_at,
   e.url,
   e.secret;
 
@@ -239,8 +251,9 @@ VALUES
 -- name: EventDelivered :one
 -- EventDelivered counts a 2xx: the event is delivered once every copy has
 -- been, else the next copy is due now. Returns its new status; no row when
--- the event is no longer pending (a worker whose lease ran out while
--- another delivered or exhausted it: nothing to change).
+-- the event is no longer pending or no longer under this claim (a worker
+-- whose lease ran out while another claimed, delivered or exhausted it:
+-- nothing to change).
 UPDATE fakepay.outbox
 SET
   attempts = attempts + 1,
@@ -252,8 +265,9 @@ SET
   next_attempt_at = now(),
   claimed_at = NULL
 WHERE
-  id = $1
+  id = sqlc.arg (id)
   AND status = 'pending'
+  AND claimed_at = sqlc.arg (claimed_at)::timestamptz
 RETURNING
   status;
 
@@ -261,7 +275,7 @@ RETURNING
 -- EventFailed counts a failed attempt: exhausted once its retry window has
 -- ended, else due again after retry_ms, at the latest at the window's end
 -- (a last attempt there). Returns its new status; no row when the event is
--- no longer pending (as EventDelivered).
+-- no longer pending or no longer under this claim (as EventDelivered).
 UPDATE fakepay.outbox
 SET
   attempts = attempts + 1,
@@ -277,8 +291,23 @@ SET
 WHERE
   id = sqlc.arg (id)
   AND status = 'pending'
+  AND claimed_at = sqlc.arg (claimed_at)::timestamptz
 RETURNING
   status;
+
+-- name: ReleaseClaim :exec
+-- ReleaseClaim gives back a claim whose send the shutdown cut off: the
+-- event is due again now, unclaimed (after a restart it is simply sent;
+-- left claimed, it would be exhausted unsent once past its window). Only
+-- under this claim, still pending.
+UPDATE fakepay.outbox
+SET
+  claimed_at = NULL,
+  next_attempt_at = now()
+WHERE
+  id = sqlc.arg (id)
+  AND status = 'pending'
+  AND claimed_at = sqlc.arg (claimed_at)::timestamptz;
 
 -- name: ReleaseHeldBack :execrows
 -- ReleaseHeldBack releases the session's held-back events: another of its
@@ -336,10 +365,10 @@ WHERE
   id = $1;
 
 -- name: EndpointFailed :one
--- EndpointFailed counts a failure; the endpoint is disabled once every
--- delivery to it has failed for longer than window_ms (failing_since, set
--- by the first failure after a success). Returns whether this update
--- disabled it (false when it already was).
+-- EndpointFailed counts a failure; the endpoint is disabled at a failure
+-- that comes more than disable_after_ms after failing_since (the first
+-- failure since the last success: measured, not a count of attempts).
+-- Returns whether this update disabled it (false when it already was).
 WITH
   before AS (
     SELECT
@@ -358,7 +387,7 @@ SET
   -- the first failure of a run has no failing_since yet: not disabled
   disabled = e.disabled
   OR COALESCE(
-    e.failing_since < now() - sqlc.arg (window_ms)::bigint * interval '1 millisecond',
+    e.failing_since < now() - sqlc.arg (disable_after_ms)::bigint * interval '1 millisecond',
     false
   )
 FROM

@@ -41,16 +41,21 @@ const (
 )
 
 // DeliveryPolicy is how events are sent and retried (decided 2026-12-14,
-// (e); a time cutoff since the review): an event is retried for
+// (e); a time cutoff since the first review): an event is retried for
 // RetryWindow from when it was first due, waiting RetryBase after the first
 // failure and doubling, each wait at most RetryMax, ±20% jitter, then
 // exhausted; each attempt takes at most Timeout. The endpoint is disabled
-// once every delivery to it has failed for longer than RetryWindow.
+// at the first failed delivery more than DisableAfter after the first
+// failure since its last success (second review: measured time, not a
+// count; DisableAfter < RetryWindow, so a failing event always gets
+// there), and enabled again only by hand (POST /endpoint/enable, or a
+// restart).
 type DeliveryPolicy struct {
-	RetryWindow time.Duration
-	RetryBase   time.Duration
-	RetryMax    time.Duration
-	Timeout     time.Duration
+	RetryWindow  time.Duration
+	RetryBase    time.Duration
+	RetryMax     time.Duration
+	Timeout      time.Duration
+	DisableAfter time.Duration
 }
 
 // Deliverer sends the endpoint's due events (the outbox's delivery
@@ -176,11 +181,16 @@ func runEnded(ctx context.Context, result *DeliveryResult, err error) error {
 
 // attempt makes one delivery attempt of ev and records it.
 func (d *Deliverer) attempt(ctx context.Context, ev fpdb.ClaimDueEventRow, result *DeliveryResult) error {
-	if ev.Attempts < ev.FailFirst {
-		// The fail_first_deliveries knob: nothing is sent, and the endpoint
-		// isn't blamed (it would be disabled by a test's own knob).
+	retry := d.backoff(int(ev.Attempts) + 1)
+	// The fail_first_deliveries knob: nothing is sent, and the endpoint
+	// isn't blamed (it would be disabled by a test's own knob). Only while
+	// the retry after it still falls inside the window (second review): a
+	// simulated failure whose retry would land at or after the window's end
+	// sends for real instead, so the knob always ends in a real send,
+	// whatever the settings.
+	if ev.Attempts < ev.FailFirst && ev.ClaimedAt.Add(retry).Before(ev.DeliverUntil) {
 		msg := "simulated failure (fail_first_deliveries)"
-		return d.record(ctx, ev, outcome{err: &msg}, false, result)
+		return d.record(ctx, ev, outcome{err: &msg}, retry, false, result)
 	}
 	secret, err := webhooksig.DecodeSecret(ev.Secret)
 	if err != nil {
@@ -192,14 +202,29 @@ func (d *Deliverer) attempt(ctx context.Context, ev fpdb.ClaimDueEventRow, resul
 	}
 	if out.status == nil && errors.Is(ctx.Err(), context.Canceled) {
 		// Cut off by the shutdown (only the parent's cancellation counts):
-		// not the merchant's failure, and nothing to record; the lease
-		// makes the event due again. A send that ran out of time (its own
-		// timeout, or the run's deadline) is a failed attempt, recorded.
+		// not the merchant's failure, and no attempt to record. The claim
+		// is given back (second review), so after a restart the event is
+		// simply due again, not exhausted unsent as an unrecorded claim. A
+		// send that ran out of time (its own timeout, or the run's
+		// deadline) is a failed attempt, recorded.
+		d.releaseClaim(ctx, ev)
 		return ctx.Err()
 	}
 	// A send the merchant answered is recorded even if the shutdown came
 	// meanwhile, so a delivered event isn't sent again.
-	return d.record(ctx, ev, out, true, result)
+	return d.record(ctx, ev, out, retry, true, result)
+}
+
+// releaseClaim gives ev's claim back (ReleaseClaim), without ctx's
+// cancellation, within recordTimeout. A failure is only logged: the lease
+// then makes the event due again anyway.
+func (d *Deliverer) releaseClaim(ctx context.Context, ev fpdb.ClaimDueEventRow) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	if err := d.q.ReleaseClaim(ctx, fpdb.ReleaseClaimParams{ID: ev.ID, ClaimedAt: ev.ClaimedAt}); err != nil {
+		slog.WarnContext(ctx, "release a webhook event's claim after the shutdown cut its send; its lease makes it due again",
+			"event_id", ev.ID, "error", err)
+	}
 }
 
 // outcome is one send's result.
@@ -269,15 +294,20 @@ func storableText(b []byte) string {
 
 // record stores the attempt and its consequences in one transaction: the
 // delivery row; the event delivered (every copy sent) or due again after
-// the backoff, or exhausted past its window; the endpoint's failure run
-// (blame false: a simulated failure doesn't count); and, after a delivery,
-// the session's held-back events released. It runs without ctx's
-// cancellation, within recordTimeout.
-func (d *Deliverer) record(ctx context.Context, ev fpdb.ClaimDueEventRow, out outcome, blame bool, result *DeliveryResult) error {
+// retry, or exhausted past its window; the endpoint's failure run (blame
+// false: a simulated failure doesn't count) or its success; and, after a
+// delivery, the session's held-back events released. The event changes
+// only while still pending under this claim (a worker stalled past its
+// lease changes nothing; a 2xx still counts as the endpoint's success).
+// result counts it only once the transaction committed. It runs without
+// ctx's cancellation, within recordTimeout.
+func (d *Deliverer) record(ctx context.Context, ev fpdb.ClaimDueEventRow, out outcome, retry time.Duration, blame bool, result *DeliveryResult) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
-	retry := d.backoff(int(ev.Attempts) + 1)
+	var status string      // the event's new status; "" when it wasn't ours to change
+	var newlyDisabled bool // this failure disabled the endpoint
 	err := database.WithTx(ctx, d.conn, func(tx pgx.Tx) error {
+		status, newlyDisabled = "", false // a retried transaction starts over
 		q := fpdb.New(tx)
 		if err := q.RecordDelivery(ctx, fpdb.RecordDeliveryParams{
 			OutboxID: ev.ID, StatusCode: out.status, Error: out.err, ResponseBody: out.body, DurationMs: out.duration,
@@ -285,55 +315,56 @@ func (d *Deliverer) record(ctx context.Context, ev fpdb.ClaimDueEventRow, out ou
 			return err
 		}
 		if out.ok() {
-			status, err := q.EventDelivered(ctx, ev.ID)
+			var err error
+			status, err = q.EventDelivered(ctx, fpdb.EventDeliveredParams{ID: ev.ID, ClaimedAt: ev.ClaimedAt})
 			if errors.Is(err, pgx.ErrNoRows) {
-				return nil // no longer pending: another worker settled it
-			}
-			if err != nil {
+				status = "" // settled or reclaimed meanwhile; the endpoint did answer 2xx
+			} else if err != nil {
 				return err
-			}
-			if status == "delivered" {
-				result.Delivered++
 			}
 			if err := q.EndpointSucceeded(ctx, ev.EndpointID); err != nil {
 				return err
 			}
-			if ev.SessionID != nil {
+			if status != "" && ev.SessionID != nil {
 				if _, err := q.ReleaseHeldBack(ctx, fpdb.ReleaseHeldBackParams{SessionID: ev.SessionID, DeliveredID: ev.ID}); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
-		status, err := q.EventFailed(ctx, fpdb.EventFailedParams{ID: ev.ID, RetryMs: retry.Milliseconds()})
+		var err error
+		status, err = q.EventFailed(ctx, fpdb.EventFailedParams{ID: ev.ID, RetryMs: retry.Milliseconds(), ClaimedAt: ev.ClaimedAt})
 		if errors.Is(err, pgx.ErrNoRows) {
+			status = ""
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		if status == "exhausted" {
-			result.Exhausted++
-			slog.WarnContext(ctx, "webhook event exhausted: its retry window ended", "event_id", ev.ID,
-				"event_type", ev.EventType, "attempts", ev.Attempts+1, "retry_window", d.policy.RetryWindow.String())
-		} else {
-			result.Retrying++
 		}
 		if !blame {
 			return nil
 		}
-		disabled, err := q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: ev.EndpointID, WindowMs: d.policy.RetryWindow.Milliseconds()})
-		if err != nil {
-			return err
-		}
-		if disabled {
-			slog.WarnContext(ctx, "webhook endpoint disabled: every delivery failed for longer than the retry window; POST /endpoint/enable (or a restart) enables it",
-				"endpoint_id", ev.EndpointID, "retry_window", d.policy.RetryWindow.String())
-		}
-		return nil
+		newlyDisabled, err = q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: ev.EndpointID, DisableAfterMs: d.policy.DisableAfter.Milliseconds()})
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("record delivery of %s: %w", ev.ID, err)
+	}
+	switch status {
+	case "delivered":
+		result.Delivered++
+	case "exhausted":
+		result.Exhausted++
+		slog.WarnContext(ctx, "webhook event exhausted: its retry window ended", "event_id", ev.ID,
+			"event_type", ev.EventType, "attempts", ev.Attempts+1, "retry_window", d.policy.RetryWindow.String())
+	case "pending":
+		if !out.ok() {
+			result.Retrying++
+		}
+	}
+	if newlyDisabled {
+		slog.WarnContext(ctx, "webhook endpoint disabled: every delivery failed for longer than FAKEPAY_DISABLE_AFTER; POST /endpoint/enable (or a restart) enables it",
+			"endpoint_id", ev.EndpointID, "disable_after", d.policy.DisableAfter.String())
 	}
 	return nil
 }

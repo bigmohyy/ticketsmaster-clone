@@ -23,15 +23,15 @@ func validEnv() map[string]string {
 
 // The defaults (decided 2026-12-14, (e), changed in review): port 8090;
 // retries for 10 minutes, from 1 s doubling, each wait at most 2 minutes;
-// a 10 s timeout; the database falls back to DATABASE_URL; the public URL
+// a 10 s timeout; the endpoint disabled after failing for 5 minutes (second
+// review); the database falls back to DATABASE_URL; the public URL
 // to localhost.
 func TestLoadConfigDefaults(t *testing.T) {
 	cfg, err := LoadConfig(env(validEnv()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := DeliveryPolicy{RetryWindow: 10 * time.Minute, RetryBase: time.Second, RetryMax: 2 * time.Minute, Timeout: 10 * time.Second}
-	if cfg.Port != "8090" || cfg.Delivery != want || cfg.PollInterval != 500*time.Millisecond ||
+	if cfg.Port != "8090" || cfg.Delivery != defaultPolicy || cfg.PollInterval != 500*time.Millisecond ||
 		cfg.DatabaseURL != "postgres://u:p@localhost:5433/db" || cfg.PublicURL != "http://localhost:8090" ||
 		cfg.Env != "development" || cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("defaults: %+v", cfg)
@@ -70,6 +70,34 @@ func TestLoadConfigReportsEveryProblem(t *testing.T) {
 	for _, secret := range []string{e["FAKEPAY_SECRET"], "short-key"} {
 		if strings.Contains(msg, secret) {
 			t.Errorf("the error contains a secret: %v", err)
+		}
+	}
+}
+
+// FAKEPAY_DISABLE_AFTER must be shorter than FAKEPAY_RETRY_WINDOW (second
+// review, call 1): a failing event retries until its window ends, so it
+// always reaches the disable time, and a failing run always ends in a
+// success or a disable.
+func TestLoadConfigDisableAfterInsideTheWindow(t *testing.T) {
+	for _, tc := range []struct {
+		disableAfter, window string
+		ok                   bool
+	}{
+		{"5m", "10m", true},
+		{"9m59s", "10m", true},
+		{"10m", "10m", false},
+		{"11m", "10m", false},
+		{"1h", "", false}, // against the default window
+	} {
+		e := validEnv()
+		e["FAKEPAY_DISABLE_AFTER"], e["FAKEPAY_RETRY_WINDOW"] = tc.disableAfter, tc.window
+		cfg, err := LoadConfig(env(e))
+		want, _ := time.ParseDuration(tc.disableAfter)
+		if tc.ok && (err != nil || cfg.Delivery.DisableAfter != want) {
+			t.Errorf("DISABLE_AFTER %s, window %q: %+v, %v; want accepted", tc.disableAfter, tc.window, cfg.Delivery, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "FAKEPAY_DISABLE_AFTER") || !strings.Contains(err.Error(), "shorter than FAKEPAY_RETRY_WINDOW")) {
+			t.Errorf("DISABLE_AFTER %s, window %q: %v; want refused, naming both", tc.disableAfter, tc.window, err)
 		}
 	}
 }

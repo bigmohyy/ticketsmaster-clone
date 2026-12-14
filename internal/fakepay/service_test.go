@@ -286,3 +286,28 @@ func TestCreateSessionExpiry(t *testing.T) {
 		}
 	}
 }
+
+// A retry with the identical body is answered with the existing session
+// even once its expiry has passed (second review, item 4): the reference
+// is looked up first, and only a new session's expiry is checked. Another
+// amount is still 409.
+func TestCreateSessionRetryAfterItsExpiry(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	s := newTestService(t, tx, "http://merchant.test/webhook")
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	in := CreateSessionInput{Reference: "pay_retry_late", AmountCents: 4200, Currency: "USD", ExpiresAt: now.Add(time.Minute)}
+	first, created, err := s.CreateSession(ctx, in)
+	if err != nil || !created {
+		t.Fatal(first, created, err)
+	}
+	now = now.Add(2 * time.Minute) // the merchant retries after the expiry
+	again, created, err := s.CreateSession(ctx, in)
+	if err != nil || created || again.ID != first.ID {
+		t.Errorf("a retry after the expiry: %+v, created %v, %v; want the same session %s", again, created, err, first.ID)
+	}
+	in.AmountCents = 4300
+	_, _, err = s.CreateSession(ctx, in)
+	wantCode(t, err, "idempotency_conflict")
+}

@@ -8,8 +8,9 @@
 //   - deliver: every FAKEPAY_POLL_INTERVAL (sooner while a backlog lasts),
 //     sends the due webhook events, each run long enough for a whole send
 //     (fakepay.RunDelivery);
-//   - expire-sessions: every second, ends open sessions past their expiry
-//     (payment.expired).
+//   - expire-sessions: a second after each run ends, ends open sessions
+//     past their expiry (payment.expired), in batches, each run up to a
+//     minute (jobs.RunScheduled: a backlog isn't cut off after a second).
 package main
 
 import (
@@ -35,9 +36,10 @@ import (
 )
 
 const (
-	// expireInterval is how often open sessions past their expiry are
-	// ended.
+	// expireInterval is the wait after an expiry run before the next.
 	expireInterval = time.Second
+	// expireRunTimeout bounds one expiry run (every batch due then).
+	expireRunTimeout = time.Minute
 	// shutdownTimeout bounds the wait for requests in flight on shutdown.
 	shutdownTimeout = 10 * time.Second
 )
@@ -103,12 +105,13 @@ func run() error {
 	var wg sync.WaitGroup
 	wg.Go(func() { fakepay.RunDelivery(ctx, deliverer, cfg.PollInterval) })
 	wg.Go(func() {
-		jobs.RunEvery(ctx, "expire-sessions", expireInterval, func(ctx context.Context) error {
+		schedule := jobs.Schedule{MinWait: expireInterval, MaxWait: expireInterval, Timeout: expireRunTimeout}
+		jobs.RunScheduled(ctx, "expire-sessions", schedule, func(ctx context.Context) (time.Duration, error) {
 			n, err := service.ExpireDue(ctx)
 			if n > 0 {
 				slog.InfoContext(ctx, "sessions expired", "job", "expire-sessions", "expired", n)
 			}
-			return err
+			return expireInterval, err
 		})
 	})
 
@@ -119,7 +122,7 @@ func run() error {
 			"webhook_url", cfg.WebhookURL, "endpoint_id", fakepay.EndpointID,
 			"poll_interval", cfg.PollInterval.String(), "retry_window", cfg.Delivery.RetryWindow.String(),
 			"retry_base", cfg.Delivery.RetryBase.String(), "retry_max", cfg.Delivery.RetryMax.String(),
-			"delivery_timeout", cfg.Delivery.Timeout.String())
+			"delivery_timeout", cfg.Delivery.Timeout.String(), "disable_after", cfg.Delivery.DisableAfter.String())
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}

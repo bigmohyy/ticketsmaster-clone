@@ -59,7 +59,11 @@ func Verify(secret []byte, header string, body []byte, now time.Time, tolerance 
 	var ts string
 	var sigs [][]byte
 	for _, part := range strings.Split(header, ",") {
-		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue // a trailing (or doubled) comma: nothing there
+		}
+		key, value, ok := strings.Cut(part, "=")
 		if !ok {
 			return ErrMalformed
 		}

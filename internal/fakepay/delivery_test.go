@@ -80,8 +80,40 @@ func (m *merchant) set(status int) {
 
 // testPolicy retries for an hour, 1 s then doubling up to 3 s (only the
 // computed waits are checked: now() doesn't move in the test's
-// transaction; tests move the window's end themselves), a 2 s timeout.
-var testPolicy = DeliveryPolicy{RetryWindow: time.Hour, RetryBase: time.Second, RetryMax: 3 * time.Second, Timeout: 2 * time.Second}
+// transaction; tests move the window's end themselves, or elapse), a 2 s
+// timeout, the endpoint disabled after failing for 30 minutes.
+var testPolicy = DeliveryPolicy{
+	RetryWindow: time.Hour, RetryBase: time.Second, RetryMax: 3 * time.Second, Timeout: 2 * time.Second, DisableAfter: 30 * time.Minute,
+}
+
+// defaultPolicy is the production defaults (config.go).
+var defaultPolicy = DeliveryPolicy{
+	RetryWindow: 10 * time.Minute, RetryBase: time.Second, RetryMax: 2 * time.Minute, Timeout: 10 * time.Second, DisableAfter: 5 * time.Minute,
+}
+
+// bounded is a context for a delivery run with a deadline (the review's
+// item 11): a bug that keeps an event due ends the run with More set, well
+// within the test's time, instead of hanging it. Room for several sends.
+func bounded(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*testPolicy.Timeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// elapse moves the endpoint's pending events and its failing run by back,
+// as if that much time had passed (now() doesn't move inside the test's
+// transaction): due times, holds, windows, claims and failing_since.
+func elapse(t *testing.T, tx pgx.Tx, endpointID int64, by time.Duration) {
+	t.Helper()
+	ms := by.Milliseconds()
+	exec(t, tx, `UPDATE fakepay.outbox SET next_attempt_at = next_attempt_at - $2::bigint * interval '1 millisecond',
+		deliver_until = deliver_until - $2::bigint * interval '1 millisecond',
+		held_until = held_until - $2::bigint * interval '1 millisecond',
+		claimed_at = claimed_at - $2::bigint * interval '1 millisecond'
+		WHERE endpoint_id = $1 AND status = 'pending'`, endpointID, ms)
+	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = failing_since - $2::bigint * interval '1 millisecond' WHERE id = $1`, endpointID, ms)
+}
 
 // deliverySetup is a merchant, a service and a deliverer on an endpoint
 // sending to it, the jitter fixed at its middle (no change), the signing
@@ -139,7 +171,7 @@ func deliveries(t *testing.T, tx pgx.Tx, eventID string) (codes []int, errs, bod
 func TestDeliverySignsAndDelivers(t *testing.T) {
 	m, s, d, tx, clock := deliverySetup(t)
 	session := paidSession(t, s, "pay_ok", Knobs{})
-	result, err := d.DeliverDue(context.Background())
+	result, err := d.DeliverDue(bounded(t))
 	if err != nil || result.Delivered != 1 {
 		t.Fatalf("DeliverDue: %+v, %v; want one delivered", result, err)
 	}
@@ -158,7 +190,7 @@ func TestDeliverySignsAndDelivers(t *testing.T) {
 	if codes, _, bodies := deliveries(t, tx, ev.ID); len(codes) != 1 || codes[0] != 200 || bodies[0] != `{"received":true}` {
 		t.Errorf("recorded attempts %v %q; want one 200 with the answer", codes, bodies)
 	}
-	if again, err := d.DeliverDue(context.Background()); err != nil || again != (DeliveryResult{}) {
+	if again, err := d.DeliverDue(bounded(t)); err != nil || again != (DeliveryResult{}) {
 		t.Errorf("a second run: %+v, %v; want nothing to send", again, err)
 	}
 }
@@ -180,7 +212,7 @@ func TestDeliveryRetriesUntilTheWindowEnds(t *testing.T) {
 	step := func(name string, wantStatus string, wantDue time.Duration) {
 		t.Helper()
 		*clock = clock.Add(time.Minute) // a new signing time
-		result, err := d.DeliverDue(context.Background())
+		result, err := d.DeliverDue(bounded(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +238,7 @@ func TestDeliveryRetriesUntilTheWindowEnds(t *testing.T) {
 	if codes, _, _ := deliveries(t, tx, events(t, tx, session.ID)[0].ID); len(codes) != 4 || codes[0] != 302 || codes[3] != 500 {
 		t.Errorf("recorded %v; want 302, 500, 500, 500", codes)
 	}
-	if result, _ := d.DeliverDue(context.Background()); result != (DeliveryResult{}) || len(m.got()) != 4 {
+	if result, _ := d.DeliverDue(bounded(t)); result != (DeliveryResult{}) || len(m.got()) != 4 {
 		t.Errorf("after exhaustion: %+v; want nothing sent", result)
 	}
 }
@@ -225,7 +257,7 @@ func TestDeliveryWindowStopsUnrecordedAttempts(t *testing.T) {
 		t.Fatalf("after the claim: %+v; want claimed", ev)
 	}
 	exec(t, tx, `UPDATE fakepay.outbox SET deliver_until = now() WHERE session_id = $1`, session.ID)
-	result, err := d.DeliverDue(context.Background())
+	result, err := d.DeliverDue(bounded(t))
 	if ev := events(t, tx, session.ID)[0]; err != nil || result.Exhausted != 1 || ev.Status != "exhausted" || len(m.got()) != 0 {
 		t.Errorf("an unrecorded claim past the window: %+v, %v, the event %+v, %d sent; want exhausted, not sent", result, err, ev, len(m.got()))
 	}
@@ -234,8 +266,23 @@ func TestDeliveryWindowStopsUnrecordedAttempts(t *testing.T) {
 	if _, err := d.q.ClaimDueEvent(context.Background(), fpdb.ClaimDueEventParams{LeaseMs: 0, EndpointID: s.endpointID}); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 1 || events(t, tx, inside.ID)[0].Status != "delivered" {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 || events(t, tx, inside.ID)[0].Status != "delivered" {
 		t.Errorf("an unrecorded claim inside the window: %+v, %v; want sent again, delivered", result, err)
+	}
+
+	// A claim whose lease is still running isn't the sweep's, even past
+	// the window (M41): its worker may be sending right now.
+	leased := paidSession(t, s, "pay_unrecorded_leased", Knobs{})
+	if _, err := d.q.ClaimDueEvent(context.Background(), fpdb.ClaimDueEventParams{LeaseMs: time.Minute.Milliseconds(), EndpointID: s.endpointID}); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, tx, `UPDATE fakepay.outbox SET deliver_until = now() WHERE session_id = $1`, leased.ID)
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result != (DeliveryResult{}) || events(t, tx, leased.ID)[0].Status != "pending" {
+		t.Errorf("a leased claim past the window: %+v, %v, the event %+v; want left to its worker", result, err, events(t, tx, leased.ID)[0])
+	}
+	makeDue(t, tx, s.endpointID) // the lease ran out
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Exhausted != 1 || events(t, tx, leased.ID)[0].Status != "exhausted" {
+		t.Errorf("its lease over: %+v, %v; want exhausted", result, err)
 	}
 }
 
@@ -260,14 +307,14 @@ func TestBackoff(t *testing.T) {
 }
 
 // The endpoint is disabled only once every delivery to it has failed for
-// longer than the retry window (decided in review, not after a count): a
-// success ends a failing run; a failure with the run older than the window
-// disables it, reported as a change once (a second failure: already
-// disabled, no new report). Its events then wait, never sent, until
-// EnableEndpoint.
-func TestEndpointDisabledAfterFailingForTheWindow(t *testing.T) {
+// longer than DisableAfter (second review: measured, not a count): a
+// success ends a failing run (failing_since cleared); a failure with the
+// run older than DisableAfter disables it, reported as a change once (a
+// second failure: already disabled, no new report). Its events then wait,
+// never sent, until EnableEndpoint.
+func TestEndpointDisabledAfterFailingForDisableAfter(t *testing.T) {
 	m, s, d, tx, _ := deliverySetup(t)
-	ctx := context.Background()
+	ctx := bounded(t)
 	endpoint := func() (disabled, failing bool) {
 		t.Helper()
 		if err := tx.QueryRow(ctx, `SELECT disabled, failing_since IS NOT NULL FROM fakepay.endpoints WHERE id = $1`, s.endpointID).
@@ -298,21 +345,21 @@ func TestEndpointDisabledAfterFailingForTheWindow(t *testing.T) {
 	if _, err := d.DeliverDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Failing for exactly the window is not yet longer than it.
-	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '1 hour' WHERE id = $1`, s.endpointID)
+	// Failing for exactly DisableAfter is not yet longer than it.
+	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '30 minutes' WHERE id = $1`, s.endpointID)
 	makeDue(t, tx, s.endpointID)
 	if _, err := d.DeliverDue(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if disabled, _ := endpoint(); disabled {
-		t.Fatal("failing for exactly the window: disabled; want still enabled")
+		t.Fatal("failing for exactly DisableAfter: disabled; want still enabled")
 	}
-	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '1 hour 1 second' WHERE id = $1`, s.endpointID)
-	newly, err := d.q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: s.endpointID, WindowMs: testPolicy.RetryWindow.Milliseconds()})
+	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '30 minutes 1 second' WHERE id = $1`, s.endpointID)
+	newly, err := d.q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: s.endpointID, DisableAfterMs: testPolicy.DisableAfter.Milliseconds()})
 	if disabled, _ := endpoint(); err != nil || !newly || !disabled {
-		t.Fatalf("failing for longer than the window: newly %v, disabled %v, %v; want disabled by this failure", newly, disabled, err)
+		t.Fatalf("failing for longer than DisableAfter: newly %v, disabled %v, %v; want disabled by this failure", newly, disabled, err)
 	}
-	if again, err := d.q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: s.endpointID, WindowMs: testPolicy.RetryWindow.Milliseconds()}); err != nil || again {
+	if again, err := d.q.EndpointFailed(ctx, fpdb.EndpointFailedParams{EndpointID: s.endpointID, DisableAfterMs: testPolicy.DisableAfter.Milliseconds()}); err != nil || again {
 		t.Errorf("a failure while disabled: newly %v, %v; want false (reported once)", again, err)
 	}
 
@@ -333,13 +380,55 @@ func TestEndpointDisabledAfterFailingForTheWindow(t *testing.T) {
 	}
 }
 
+// With the defaults (a 10-minute window, disabled after 5 minutes of
+// failures, waits from 1 s doubling to 2 min), an endpoint that fails every
+// delivery is always disabled, at the first failed retry more than
+// DisableAfter after its first failure, while its event is still inside
+// its window (time passes by elapse). The review's call 1.
+func TestFailingEndpointIsDisabledAtTheFirstRetryAfterDisableAfter(t *testing.T) {
+	m, s, d, tx, _ := deliverySetup(t)
+	d.policy, s.retryWindow = defaultPolicy, defaultPolicy.RetryWindow
+	d.policy.Timeout = testPolicy.Timeout // the waits are the defaults'; a run's deadline fits the tests'
+	m.set(http.StatusServiceUnavailable)
+	session := paidSession(t, s, "pay_disable", Knobs{})
+	var elapsed time.Duration
+	for attempt := 1; ; attempt++ {
+		if attempt > 20 {
+			t.Fatal("never disabled")
+		}
+		result, err := d.DeliverDue(bounded(t))
+		if err != nil || result.More || result.Retrying != 1 {
+			t.Fatalf("attempt %d: %+v, %v; want one failed attempt", attempt, result, err)
+		}
+		var disabled bool
+		if err := tx.QueryRow(context.Background(), `SELECT disabled FROM fakepay.endpoints WHERE id = $1`, s.endpointID).Scan(&disabled); err != nil {
+			t.Fatal(err)
+		}
+		ev := events(t, tx, session.ID)[0]
+		if disabled != (elapsed > defaultPolicy.DisableAfter) {
+			t.Fatalf("attempt %d, %s after the first failure: disabled %v; want disabled exactly once past %s",
+				attempt, elapsed, disabled, defaultPolicy.DisableAfter)
+		}
+		if disabled {
+			if ev.Status != "pending" || result.Retrying != 1 {
+				t.Errorf("disabled at %s: the event %+v, %+v; want it still retrying inside its window", elapsed, ev, result)
+			}
+			return
+		}
+		elapse(t, tx, s.endpointID, ev.DueIn)
+		elapsed += ev.DueIn
+	}
+}
+
 // Events that waited on a disabled endpoint past their window are
-// exhausted; ResendEvent sends one again (pending, due now, a new window,
-// one copy, its attempts from zero); a pending event can't be resent (409
-// event_pending), nor one of another endpoint or none (404).
+// exhausted; while the endpoint is disabled, ResendEvent is 409
+// endpoint_disabled; enabled, it sends one again (pending, due now, a new
+// window, one copy, its attempts, simulated failures and hold reset); a
+// pending event can't be resent (409 event_pending), nor one of another
+// endpoint or none (404).
 func TestResendEvent(t *testing.T) {
 	m, s, d, tx, _ := deliverySetup(t)
-	ctx := context.Background()
+	ctx := bounded(t)
 	session := paidSession(t, s, "pay_resend", Knobs{SendTwice: true})
 	_, err := s.ResendEvent(ctx, events(t, tx, session.ID)[0].ID)
 	wantCode(t, err, "event_pending")
@@ -349,14 +438,19 @@ func TestResendEvent(t *testing.T) {
 	if result, err := d.DeliverDue(ctx); err != nil || result.Exhausted != 1 || len(m.got()) != 0 {
 		t.Fatalf("past its window on a disabled endpoint: %+v, %v; want exhausted, not sent", result, err)
 	}
+	id := events(t, tx, session.ID)[0].ID
+	_, err = s.ResendEvent(ctx, id)
+	wantCode(t, err, "endpoint_disabled")
 	if err := s.EnableEndpoint(ctx); err != nil {
 		t.Fatal(err)
 	}
-	id := events(t, tx, session.ID)[0].ID
+	// What a resend must reset (M38-M40): attempts made, simulated
+	// failures asked for, a hold.
+	exec(t, tx, `UPDATE fakepay.outbox SET attempts = 7, fail_first = 5, held_until = now() + interval '1 hour' WHERE id = $1`, id)
 	resent, err := s.ResendEvent(ctx, id)
 	ev := events(t, tx, session.ID)[0]
 	if err != nil || resent.Status != "pending" || resent.Type != EventSucceeded || ev.Status != "pending" || ev.DueIn != 0 ||
-		ev.WindowLeft != testPolicy.RetryWindow || ev.Copies != 1 || ev.Attempts != 0 {
+		ev.WindowLeft != testPolicy.RetryWindow || ev.Copies != 1 || ev.Attempts != 0 || ev.FailFirst != 0 || ev.Held {
 		t.Fatalf("resend: %+v, %v, the event %+v", resent, err, ev)
 	}
 	if result, err := d.DeliverDue(ctx); err != nil || result.Delivered != 1 || len(m.got()) != 1 || m.got()[0].eventID != id {
@@ -379,7 +473,7 @@ func TestDeliveryTimeout(t *testing.T) {
 	m.delay = 300 * time.Millisecond
 	d.policy.Timeout = 50 * time.Millisecond
 	session := paidSession(t, s, "pay_slow", Knobs{})
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Retrying != 1 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Retrying != 1 {
 		t.Fatalf("DeliverDue: %+v, %v; want one retrying", result, err)
 	}
 	codes, errs, _ := deliveries(t, tx, events(t, tx, session.ID)[0].ID)
@@ -389,8 +483,10 @@ func TestDeliveryTimeout(t *testing.T) {
 }
 
 // The shutdown (the run's parent cancelled) cutting a send off records
-// nothing: the event isn't blamed on the merchant, and its lease makes it
-// due again later.
+// nothing: the event isn't blamed on the merchant. Its claim is given back
+// (second review, call 3): due again now, unclaimed, so after a restart it
+// is simply sent, even past its window (an unrecorded claim there would be
+// exhausted unsent).
 func TestDeliveryCutOffByShutdownRecordsNothing(t *testing.T) {
 	m, s, d, tx, _ := deliverySetup(t)
 	m.delay = time.Second
@@ -402,8 +498,15 @@ func TestDeliveryCutOffByShutdownRecordsNothing(t *testing.T) {
 		t.Fatalf("DeliverDue cut off: %v; want context.Canceled", err)
 	}
 	ev := events(t, tx, session.ID)[0]
-	if codes, _, _ := deliveries(t, tx, ev.ID); len(codes) != 0 || ev.Attempts != 0 || ev.Status != "pending" || ev.DueIn <= testPolicy.Timeout {
-		t.Errorf("after the cut-off: %d recorded, the event %+v; want nothing recorded, pending, leased past the timeout", len(codes), ev)
+	if codes, _, _ := deliveries(t, tx, ev.ID); len(codes) != 0 || ev.Attempts != 0 || ev.Status != "pending" || ev.Claimed || ev.DueIn != 0 {
+		t.Errorf("after the cut-off: %d recorded, the event %+v; want nothing recorded, pending, unclaimed, due now", len(codes), ev)
+	}
+	m.mu.Lock()
+	m.delay = 0
+	m.mu.Unlock()
+	exec(t, tx, `UPDATE fakepay.outbox SET deliver_until = now() WHERE id = $1`, ev.ID)
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 {
+		t.Errorf("after a restart, past its window: %+v, %v; want sent and delivered, not exhausted", result, err)
 	}
 }
 
@@ -542,6 +645,9 @@ func TestStorableText(t *testing.T) {
 		"an emoji cut at 2048":  {[]byte(strings.Repeat("a", maxResponseBody-3) + "😀")[:maxResponseBody], strings.Repeat("a", maxResponseBody-3)},
 		"gzip bytes":            {gz.Bytes(), ""},
 		"2 KB of invalid bytes": {invalidAtEnd, ""},
+		// Each lone invalid byte becomes a 3-byte U+FFFD: 2 KB grows to
+		// 4 KB, cut back to at most 2 KB between characters (M20).
+		"invalid bytes between characters": {bytes.Repeat([]byte{0xff, 'a'}, maxResponseBody/2), ""},
 	} {
 		got := storableText(tc.in)
 		if !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > maxResponseBody || (tc.want != "" && got != tc.want) {
@@ -561,7 +667,7 @@ func TestDeliveryStoresABinaryAnswer(t *testing.T) {
 	_ = zw.Close()
 	m.body = append(gz.Bytes(), 0, 'x')
 	session := paidSession(t, s, "pay_gzip", Knobs{})
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 1 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 {
 		t.Fatalf("DeliverDue: %+v, %v; want delivered, its answer recorded", result, err)
 	}
 	if codes, _, bodies := deliveries(t, tx, events(t, tx, session.ID)[0].ID); len(codes) != 1 || !strings.HasSuffix(bodies[0], "x") {
@@ -577,7 +683,7 @@ func TestDeliveryKnobs(t *testing.T) {
 	t.Run("send twice", func(t *testing.T) {
 		m, s, d, tx, _ := deliverySetup(t)
 		session := paidSession(t, s, "pay_twice", Knobs{SendTwice: true})
-		if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 1 {
+		if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 {
 			t.Fatalf("DeliverDue: %+v, %v", result, err)
 		}
 		got := m.got()
@@ -587,12 +693,12 @@ func TestDeliveryKnobs(t *testing.T) {
 	})
 	t.Run("fail the first deliveries", func(t *testing.T) {
 		m, s, d, tx, _ := deliverySetup(t)
-		// Failing for longer than the window already: one blamed failure
+		// Failing for longer than DisableAfter already: one blamed failure
 		// would disable the endpoint at once.
 		exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '2 hours' WHERE id = $1`, s.endpointID)
 		session := paidSession(t, s, "pay_fail_first", Knobs{FailFirst: 2})
 		for range 2 {
-			if result, err := d.DeliverDue(context.Background()); err != nil || result.Retrying != 1 {
+			if result, err := d.DeliverDue(bounded(t)); err != nil || result.Retrying != 1 {
 				t.Fatalf("a simulated failure: %+v, %v", result, err)
 			}
 			makeDue(t, tx, s.endpointID)
@@ -600,7 +706,7 @@ func TestDeliveryKnobs(t *testing.T) {
 		if len(m.got()) != 0 {
 			t.Fatalf("received %d during the simulated failures; want none", len(m.got()))
 		}
-		if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 1 || len(m.got()) != 1 {
+		if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 || len(m.got()) != 1 {
 			t.Errorf("the third attempt: %+v, %v, received %d; want delivered (the endpoint never disabled)", result, err, len(m.got()))
 		}
 		_, errs, _ := deliveries(t, tx, events(t, tx, session.ID)[0].ID)
@@ -608,10 +714,36 @@ func TestDeliveryKnobs(t *testing.T) {
 			t.Errorf("recorded errors %q; want two simulated, then none", errs)
 		}
 	})
+	t.Run("fail first ends in a real send, whatever the settings", func(t *testing.T) {
+		// RETRY_BASE=1m, a 10-minute window, five simulated failures asked
+		// for: the waits 1, 2, 4 min fit (at 0, 1 and 3 min); the fourth
+		// attempt, at 7 min, would wait 8 min, past the window's end, so it
+		// sends for real (call 2). Without that, the fifth simulated failure
+		// came at the window's end and exhausted the event unsent.
+		m, s, d, tx, _ := deliverySetup(t)
+		d.policy = DeliveryPolicy{RetryWindow: 10 * time.Minute, RetryBase: time.Minute, RetryMax: time.Hour, Timeout: 2 * time.Second, DisableAfter: 5 * time.Minute}
+		s.retryWindow = d.policy.RetryWindow
+		session := paidSession(t, s, "pay_fail_first_window", Knobs{FailFirst: 5})
+		for range 10 {
+			if _, err := d.DeliverDue(bounded(t)); err != nil {
+				t.Fatal(err)
+			}
+			ev := events(t, tx, session.ID)[0]
+			if ev.Status != "pending" {
+				break
+			}
+			elapse(t, tx, s.endpointID, ev.DueIn)
+		}
+		ev := events(t, tx, session.ID)[0]
+		_, errs, _ := deliveries(t, tx, ev.ID)
+		if ev.Status != "delivered" || len(m.got()) != 1 || len(errs) != 4 || !strings.Contains(errs[2], "simulated") || errs[3] != "" {
+			t.Errorf("the event %+v, received %d, recorded errors %q; want three simulated failures, then a real send, delivered", ev, len(m.got()), errs)
+		}
+	})
 	t.Run("a delay", func(t *testing.T) {
 		m, s, d, _, _ := deliverySetup(t)
 		paidSession(t, s, "pay_delayed", Knobs{WebhookDelay: time.Minute})
-		if result, _ := d.DeliverDue(context.Background()); result != (DeliveryResult{}) || len(m.got()) != 0 {
+		if result, _ := d.DeliverDue(bounded(t)); result != (DeliveryResult{}) || len(m.got()) != 0 {
 			t.Errorf("a delayed event: %+v; want nothing sent yet", result)
 		}
 	})
@@ -623,13 +755,13 @@ func TestDeliveryKnobs(t *testing.T) {
 func TestDeliveryHeldBackGoesOutAfterTheNextEvent(t *testing.T) {
 	m, s, d, _, _ := deliverySetup(t)
 	session := paidSession(t, s, "pay_held", Knobs{HoldBack: time.Minute})
-	if result, _ := d.DeliverDue(context.Background()); result != (DeliveryResult{}) {
+	if result, _ := d.DeliverDue(bounded(t)); result != (DeliveryResult{}) {
 		t.Fatalf("a held-back event alone: %+v; want nothing sent", result)
 	}
 	if _, err := s.RefundSession(context.Background(), session.ID); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 2 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 2 {
 		t.Fatalf("DeliverDue: %+v, %v; want both delivered", result, err)
 	}
 	if got := m.got(); len(got) != 2 || got[0].eventType != EventRefunded || got[1].eventType != EventSucceeded {
@@ -646,32 +778,83 @@ func TestDeliveryHeldBackIsSentWhenItsHoldEnds(t *testing.T) {
 		t.Fatalf("a held event: %+v; want held a minute, its window from then", ev)
 	}
 	exec(t, tx, `UPDATE fakepay.outbox SET held_until = now() WHERE session_id = $1`, session.ID)
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 1 || len(m.got()) != 1 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 1 || len(m.got()) != 1 {
 		t.Errorf("its hold over: %+v, %v; want it sent anyway", result, err)
 	}
 }
 
-// A worker whose lease ran out can't change a settled event (the review's
-// item 8): recording a failure or a delivery on an event that is no longer
-// pending changes nothing (no row), so a delivered event never goes back to
-// pending, nor gets more copies than asked for.
+// A worker whose lease ran out can't change a settled event (the first
+// review's item 8): recording a failure or a delivery on an event that is
+// no longer pending changes nothing (no row), so a delivered event never
+// goes back to pending, nor gets more copies than asked for.
 func TestRecordingOnASettledEventChangesNothing(t *testing.T) {
 	_, s, d, tx, _ := deliverySetup(t)
-	ctx := context.Background()
+	ctx := bounded(t)
 	session := paidSession(t, s, "pay_settled", Knobs{})
-	if result, err := d.DeliverDue(ctx); err != nil || result.Delivered != 1 {
-		t.Fatal(result, err)
+	claim, err := d.q.ClaimDueEvent(ctx, fpdb.ClaimDueEventParams{LeaseMs: time.Minute.Milliseconds(), EndpointID: s.endpointID})
+	if err != nil {
+		t.Fatal(err)
 	}
-	id := events(t, tx, session.ID)[0].ID
-	if _, err := d.q.EventFailed(ctx, fpdb.EventFailedParams{ID: id, RetryMs: 1000}); !errors.Is(err, pgx.ErrNoRows) {
+	var r DeliveryResult
+	if err := d.record(ctx, claim, okOutcome(), time.Second, true, &r); err != nil || r.Delivered != 1 {
+		t.Fatal(r, err)
+	}
+	if _, err := d.q.EventFailed(ctx, fpdb.EventFailedParams{ID: claim.ID, RetryMs: 1000, ClaimedAt: claim.ClaimedAt}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("EventFailed on a delivered event: %v; want no row", err)
 	}
-	if _, err := d.q.EventDelivered(ctx, id); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := d.q.EventDelivered(ctx, fpdb.EventDeliveredParams{ID: claim.ID, ClaimedAt: claim.ClaimedAt}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("EventDelivered on a delivered event: %v; want no row", err)
 	}
 	if ev := events(t, tx, session.ID)[0]; ev.Status != "delivered" || ev.Sent != 1 || ev.Attempts != 1 {
 		t.Errorf("the event after: %+v; want delivered, one copy, unchanged", ev)
 	}
+
+	// A 2xx is still the endpoint's success (call 8): it answered.
+	exec(t, tx, `UPDATE fakepay.endpoints SET failing_since = now() - interval '1 minute' WHERE id = $1`, s.endpointID)
+	r = DeliveryResult{}
+	if err := d.record(ctx, claim, okOutcome(), time.Second, true, &r); err != nil || r != (DeliveryResult{}) {
+		t.Errorf("a 2xx recorded on a settled event: %+v, %v; want nothing counted", r, err)
+	}
+	var failing bool
+	if err := tx.QueryRow(ctx, `SELECT failing_since IS NOT NULL FROM fakepay.endpoints WHERE id = $1`, s.endpointID).Scan(&failing); err != nil || failing {
+		t.Errorf("after a 2xx on a settled event: failing %v, %v; want the failing run ended", failing, err)
+	}
+}
+
+// The recording queries match the claim (call 6): a worker stalled past
+// its lease, the event claimed again by another, can neither count an
+// attempt (failure or delivery) nor clear the other's claim.
+func TestRecordingNeedsTheClaim(t *testing.T) {
+	_, s, d, tx, _ := deliverySetup(t)
+	ctx := bounded(t)
+	session := paidSession(t, s, "pay_stale_claim", Knobs{})
+	stale, err := d.q.ClaimDueEvent(ctx, fpdb.ClaimDueEventParams{LeaseMs: 0, EndpointID: s.endpointID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another worker's claim (now() doesn't move in the test's
+	// transaction, so the second claim's time is set by hand).
+	exec(t, tx, `UPDATE fakepay.outbox SET claimed_at = now() + interval '1 second', next_attempt_at = now() + interval '1 minute' WHERE id = $1`, stale.ID)
+	msg := "a 500 the stalled worker saw"
+	for name, out := range map[string]outcome{"a delivery": okOutcome(), "a failure": {err: &msg}} {
+		var r DeliveryResult
+		if err := d.record(ctx, stale, out, time.Second, true, &r); err != nil || r != (DeliveryResult{}) {
+			t.Errorf("%s under a stale claim: %+v, %v; want nothing counted", name, r, err)
+		}
+		if ev := events(t, tx, session.ID)[0]; ev.Status != "pending" || ev.Attempts != 0 || ev.Sent != 0 || !ev.Claimed || ev.DueIn != time.Minute {
+			t.Errorf("%s under a stale claim: the event %+v; want the other claim's, untouched", name, ev)
+		}
+	}
+	d.releaseClaim(ctx, stale)
+	if ev := events(t, tx, session.ID)[0]; !ev.Claimed || ev.DueIn != time.Minute {
+		t.Errorf("a stale claim released: the event %+v; want the other claim kept", ev)
+	}
+}
+
+// okOutcome is a 200 answer.
+func okOutcome() outcome {
+	status, body, ms := int32(200), `{"received":true}`, int32(1)
+	return outcome{status: &status, body: &body, duration: &ms}
 }
 
 // One claim leases exactly one event, even with several due at the same
@@ -700,7 +883,7 @@ func TestClaimLeasesOneEvent(t *testing.T) {
 		t.Fatalf("%d events leased by one claim; want exactly 1", leased)
 	}
 	makeDue(t, tx, s.endpointID)
-	if result, err := d.DeliverDue(context.Background()); err != nil || result.Delivered != 2 || len(m.got()) != 2 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result.Delivered != 2 || len(m.got()) != 2 {
 		t.Errorf("a run with two due: %+v, %v, received %d; want both delivered", result, err, len(m.got()))
 	}
 }
@@ -714,7 +897,7 @@ func TestDeliveryStaysOnItsEndpoint(t *testing.T) {
 	due := paidSession(t, other, "pay_other_due", Knobs{}) // due now: the claim's to skip
 	stale := paidSession(t, other, "pay_other_stale", Knobs{})
 	exec(t, tx, `UPDATE fakepay.outbox SET deliver_until = now(), claimed_at = now() WHERE session_id = $1`, stale.ID) // the sweep's
-	if result, err := d.DeliverDue(context.Background()); err != nil || result != (DeliveryResult{}) || len(m.got()) != 0 {
+	if result, err := d.DeliverDue(bounded(t)); err != nil || result != (DeliveryResult{}) || len(m.got()) != 0 {
 		t.Errorf("another endpoint's events: %+v, %v, %d sent; want untouched", result, err, len(m.got()))
 	}
 	for _, id := range []string{due.ID, stale.ID} {

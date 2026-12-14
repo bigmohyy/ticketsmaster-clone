@@ -104,13 +104,21 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	cfg.PollInterval = duration("FAKEPAY_POLL_INTERVAL", "500ms", 10*time.Millisecond, time.Minute)
 	cfg.Delivery = DeliveryPolicy{
-		RetryWindow: duration("FAKEPAY_RETRY_WINDOW", "10m", 10*time.Millisecond, 72*time.Hour),
-		RetryBase:   duration("FAKEPAY_RETRY_BASE", "1s", time.Millisecond, time.Hour),
-		RetryMax:    duration("FAKEPAY_RETRY_MAX", "2m", time.Millisecond, time.Hour),
-		Timeout:     duration("FAKEPAY_DELIVERY_TIMEOUT", "10s", 10*time.Millisecond, time.Minute),
+		RetryWindow:  duration("FAKEPAY_RETRY_WINDOW", "10m", 10*time.Millisecond, 72*time.Hour),
+		RetryBase:    duration("FAKEPAY_RETRY_BASE", "1s", time.Millisecond, time.Hour),
+		RetryMax:     duration("FAKEPAY_RETRY_MAX", "2m", time.Millisecond, time.Hour),
+		Timeout:      duration("FAKEPAY_DELIVERY_TIMEOUT", "10s", 10*time.Millisecond, time.Minute),
+		DisableAfter: duration("FAKEPAY_DISABLE_AFTER", "5m", 10*time.Millisecond, 72*time.Hour),
 	}
 	if cfg.Delivery.RetryMax < cfg.Delivery.RetryBase {
 		errs = append(errs, errors.New("FAKEPAY_RETRY_MAX must be at least FAKEPAY_RETRY_BASE"))
+	}
+	// A failing event retries until its window ends, so with the disable
+	// time inside the window it always reaches it: a failing run ends in a
+	// success (failing_since cleared) or a disable, never a leftover count.
+	if cfg.Delivery.DisableAfter >= cfg.Delivery.RetryWindow {
+		errs = append(errs, fmt.Errorf("FAKEPAY_DISABLE_AFTER (%s) must be shorter than FAKEPAY_RETRY_WINDOW (%s)",
+			cfg.Delivery.DisableAfter, cfg.Delivery.RetryWindow))
 	}
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))

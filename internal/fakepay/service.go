@@ -65,6 +65,7 @@ var (
 	errEventNotFound       = apperr.NotFound("event_not_found", "No such event.")
 	errEventPending        = apperr.Conflict("event_pending", "The event is still being delivered.")
 	errEndpointNotFound    = apperr.NotFound("endpoint_not_found", "No webhook endpoint is configured.")
+	errEndpointDisabled    = apperr.Conflict("endpoint_disabled", "The webhook endpoint is disabled: enable it first (POST /endpoint/enable).")
 )
 
 // Conn is what the service and the delivery worker work through: the pool,
@@ -133,10 +134,22 @@ type ResentEvent struct {
 }
 
 // ResendEvent sends a delivered or exhausted event of the endpoint again
-// (POST /events/{id}/resend): due now, one copy, a new retry window. A
-// pending event is 409 event_pending (it is being sent already); an
-// unknown one, or another endpoint's, 404 event_not_found.
+// (POST /events/{id}/resend): due now, one copy, a new retry window. While
+// the endpoint is disabled it is 409 endpoint_disabled (second review: the
+// event would only wait there, its window running); a pending event is 409
+// event_pending (it is being sent already); an unknown one, or another
+// endpoint's, 404 event_not_found.
 func (s *Service) ResendEvent(ctx context.Context, id string) (ResentEvent, error) {
+	disabled, err := s.q.GetEndpointDisabled(ctx, s.endpointID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ResentEvent{}, errEndpointNotFound
+	}
+	if err != nil {
+		return ResentEvent{}, fmt.Errorf("read endpoint: %w", err)
+	}
+	if disabled {
+		return ResentEvent{}, errEndpointDisabled
+	}
 	row, err := s.q.ResendEvent(ctx, fpdb.ResendEventParams{ID: id, EndpointID: s.endpointID, WindowMs: s.retryWindow.Milliseconds()})
 	if err == nil {
 		return ResentEvent{ID: row.ID, Type: row.EventType, Status: row.Status}, nil
@@ -184,10 +197,16 @@ type CreateSessionInput struct {
 
 // CreateSession opens a session, or returns the one the endpoint already
 // has with this reference (created false): a merchant retrying gets the
-// same session. The expiry must be in the future, at most 24 hours ahead
-// (400). The same reference with another amount or currency is 409
-// idempotency_conflict; another expiry is ignored (the first one stands).
+// same session. The existing session is looked up first (second review),
+// so a retry is answered whatever its expiry says, even once the first
+// one has passed; the same reference with another amount or currency is
+// 409 idempotency_conflict, another expiry is ignored (the first one
+// stands). Only a new session's expiry is checked: in the future, at most
+// 24 hours ahead (400).
 func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (session Session, created bool, err error) {
+	if existing, found, err := s.byReference(ctx, in); found || err != nil {
+		return existing, false, err
+	}
 	if now := s.now(); !in.ExpiresAt.After(now) || in.ExpiresAt.After(now.Add(maxSessionLifetime)) {
 		return Session{}, false, apperr.InvalidFields(map[string]string{"expires_at": "must be in the future, at most 24 hours ahead"})
 	}
@@ -201,14 +220,28 @@ func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (ses
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, false, fmt.Errorf("create session: %w", err)
 	}
-	row, err = s.q.GetSessionByReference(ctx, fpdb.GetSessionByReferenceParams{EndpointID: s.endpointID, Reference: in.Reference})
+	// Another request with this reference created it in between.
+	existing, found, err := s.byReference(ctx, in)
+	if err == nil && !found {
+		err = errors.New("create session: the reference's session vanished")
+	}
+	return existing, false, err
+}
+
+// byReference returns the endpoint's session with in's reference, if any:
+// 409 idempotency_conflict when its amount or currency differ from in's.
+func (s *Service) byReference(ctx context.Context, in CreateSessionInput) (Session, bool, error) {
+	row, err := s.q.GetSessionByReference(ctx, fpdb.GetSessionByReferenceParams{EndpointID: s.endpointID, Reference: in.Reference})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Session{}, false, nil
+	}
 	if err != nil {
 		return Session{}, false, fmt.Errorf("read session by reference: %w", err)
 	}
 	if row.AmountCents != in.AmountCents || row.Currency != in.Currency {
-		return Session{}, false, errIdempotencyConflict
+		return Session{}, true, errIdempotencyConflict
 	}
-	return s.session(row), false, nil
+	return s.session(row), true, nil
 }
 
 // GetSession returns a session, or 404 session_not_found.

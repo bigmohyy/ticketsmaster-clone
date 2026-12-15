@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/webhooksig"
 )
 
 // Config holds every setting the API needs, already checked.
@@ -98,6 +99,14 @@ type PaymentsConfig struct {
 	// refuses every session, and the API logs a warning at startup).
 	// Never logged. (PAYMENT_PROVIDER_API_KEY)
 	ProviderAPIKey string
+	// WebhookSecret checks the provider's webhook signatures (D3):
+	// fakepay's FAKEPAY_SECRET, the same value, base64 of at least 32
+	// bytes, decoded as fakepay decodes it (webhooksig.DecodeSecret).
+	// Required when and where ProviderAPIKey is; with the default URL it
+	// may be empty outside production (the webhook then refuses every
+	// event, and the API warns at startup). Never logged.
+	// (PAYMENT_WEBHOOK_SECRET)
+	WebhookSecret []byte
 	// ProviderTimeout bounds one call to the provider: the constant
 	// PaymentProviderTimeout, not a setting. REQUEST_TIMEOUT must be
 	// longer by at least providerTimeoutMargin, so a slow provider is a
@@ -184,6 +193,10 @@ type CORSConfig struct {
 	MaxAge time.Duration
 }
 
+// maxWebhookConcurrency is the largest WEBHOOK_MAX_CONCURRENT accepted:
+// more would leave the database pool no room for the fans.
+const maxWebhookConcurrency = 1000
+
 // maxCORSMaxAge is the longest CORS_MAX_AGE accepted. Browsers cap it
 // themselves (Chrome at 2 hours, Firefox at 24), so longer is pointless.
 const maxCORSMaxAge = 24 * time.Hour
@@ -193,9 +206,16 @@ const maxCORSMaxAge = 24 * time.Hour
 type RateLimitConfig struct {
 	Global            ratelimit.Rule // all clients together            (RATE_LIMIT_GLOBAL)
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
-	Anonymous         ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)
-	User              ratelimit.Rule // per user, logged in             (RATE_LIMIT_USER)
-	MaxKeys           int            // max buckets kept in memory      (RATE_LIMIT_MAX_KEYS)
+	// WebhookConcurrency caps the payment webhook's requests in progress,
+	// 1 to 1000, a pool of its own: the webhook is out of
+	// GlobalConcurrency, so a flood of fans can't stall the provider's
+	// events, nor a burst of events the fans (review of build step 4, item
+	// 4). Over it: 429 with Retry-After, which the provider retries.
+	// (WEBHOOK_MAX_CONCURRENT, default 10)
+	WebhookConcurrency int
+	Anonymous          ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)
+	User               ratelimit.Rule // per user, logged in             (RATE_LIMIT_USER)
+	MaxKeys            int            // max buckets kept in memory      (RATE_LIMIT_MAX_KEYS)
 	// RedisURL is the Redis that stores the buckets, shared by every API
 	// instance; it must not evict keys (see docker-compose's redis-limits).
 	// Optional: empty means in-memory limits only. (RATE_LIMIT_REDIS_URL)
@@ -389,6 +409,10 @@ func Load() (Config, error) {
 	// Twice the anonymous limit: logged-in fans are known (agreed, 3.6).
 	cfg.RateLimit.User = getRule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
+	cfg.RateLimit.WebhookConcurrency = getPositiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 10)
+	if n := cfg.RateLimit.WebhookConcurrency; n > maxWebhookConcurrency {
+		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be between 1 and %d, got %d", maxWebhookConcurrency, n))
+	}
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
 	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).
 	cfg.RateLimit.RedisURL = os.Getenv("RATE_LIMIT_REDIS_URL")
@@ -525,6 +549,20 @@ func Load() (Config, error) {
 		// A provider chosen on purpose without its key would refuse every
 		// payment: a mistake, in every environment.
 		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set"))
+	}
+	// The webhook's secret (build step 4), trimmed and decoded like
+	// fakepay's FAKEPAY_SECRET, so the same value works on both sides.
+	if raw := strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")); raw != "" {
+		secret, err := webhooksig.DecodeSecret(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PAYMENT_WEBHOOK_SECRET %w (the same value as fakepay's FAKEPAY_SECRET)", err))
+		}
+		cfg.Payments.WebhookSecret = secret
+	} else if cfg.Env == "production" {
+		errs = append(errs, errors.New("PAYMENT_WEBHOOK_SECRET is required in production (ENV=production)"))
+	} else if providerURLSet {
+		// A provider chosen on purpose whose events would all be refused.
+		errs = append(errs, errors.New("PAYMENT_WEBHOOK_SECRET is required when PAYMENT_PROVIDER_URL is set"))
 	}
 	cfg.Payments.ProviderTimeout = PaymentProviderTimeout
 	cfg.Payments.HoldExtension = getDuration(&errs, "HOLD_PAYMENT_EXTENSION", "5m")

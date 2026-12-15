@@ -43,7 +43,8 @@ func (r startPaymentRequest) Validate() error {
 
 // StartPayment handles POST /api/v1/payments: 201 with a new payment and
 // its URL in Location; 200 with the hold's pending payment when one exists
-// already (a repeat). The fan is then sent to checkout_url.
+// already (a repeat), or, for a hold already paid for (converted), the
+// payment that paid for it. The fan is then sent to checkout_url.
 func (h *PaymentsHandler) StartPayment(w http.ResponseWriter, r *http.Request) {
 	userID, ok := reqctx.UserID(r.Context())
 	if !ok {
@@ -101,12 +102,15 @@ type paymentResponse struct {
 	CheckoutURL *string    `json:"checkout_url"` // null until the provider answered
 	ExpiresAt   *time.Time `json:"expires_at"`   // when the checkout session ends
 	CreatedAt   time.Time  `json:"created_at"`
+	// OrderID is the order the payment became; null when none. succeeded
+	// with a null order_id: the money will be refunded (build step 4).
+	OrderID *int64 `json:"order_id"`
 }
 
 func newPaymentResponse(p Payment) paymentResponse {
 	resp := paymentResponse{
 		PaymentID: p.ID, HoldID: p.HoldID, Status: p.Status, Amount: p.AmountCents, Currency: p.Currency,
-		CheckoutURL: p.CheckoutURL, CreatedAt: p.CreatedAt.UTC(),
+		CheckoutURL: p.CheckoutURL, CreatedAt: p.CreatedAt.UTC(), OrderID: p.OrderID,
 	}
 	if p.ExpiresAt != nil {
 		at := p.ExpiresAt.UTC()

@@ -1,0 +1,947 @@
+package checkout
+
+import (
+	"context"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
+)
+
+// The webhook and the conversion (Step 5 design D4, D9, D10, D16, build
+// step 4; the decisions of 2026-12-15).
+
+// paying starts a payment with a checkout page for a new fan holding the
+// tickets, and returns the fan, the hold, the payment and its reference.
+func paying(t *testing.T, conn Conn, p *Payments, f fixture, name string, tickets ...int64) (int64, Hold, Payment, string) {
+	t.Helper()
+	userID, hold := heldFor(t, conn, f, name, tickets...)
+	payment, _, err := p.StartPayment(context.Background(), userID, hold.ID)
+	if err != nil || payment.CheckoutURL == nil {
+		t.Fatalf("StartPayment: %+v, %v; want a payment with a page", payment, err)
+	}
+	return userID, hold, payment, paymentReference(t, conn, payment.ID)
+}
+
+// paymentReference is a payment's reference (provider_payment_id).
+func paymentReference(t *testing.T, conn db.DBTX, paymentID int64) string {
+	t.Helper()
+	var ref string
+	if err := conn.QueryRow(context.Background(), `SELECT provider_payment_id FROM payments WHERE payment_id = $1`, paymentID).Scan(&ref); err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+// eventSeq makes event IDs no other test uses.
+var eventSeq = newFixtureTag()
+
+func eventID(name string) string { return "evt_" + eventSeq + "_" + name }
+
+// succeeded is a payment.succeeded event for the payment, paid now.
+func succeeded(id, ref string, cents int64) ProviderEvent {
+	paid := time.Now()
+	return ProviderEvent{ID: eventID(id), Type: EventPaymentSucceeded, Reference: ref, AmountCents: cents, Currency: "USD", PaidAt: &paid}
+}
+
+// otherEvent is an event of another type, without paid_at.
+func otherEvent(id, typ, ref string, cents int64) ProviderEvent {
+	return ProviderEvent{ID: eventID(id), Type: typ, Reference: ref, AmountCents: cents, Currency: "USD"}
+}
+
+// storedPayment is a payment as stored, for the tests.
+type storedPayment struct {
+	Status         string
+	CheckoutURL    *string
+	PaidAt         *time.Time
+	RefundDue      bool
+	Orders, Events int
+}
+
+func readPayment(t *testing.T, conn db.DBTX, paymentID int64) storedPayment {
+	t.Helper()
+	var p storedPayment
+	var refundDue *time.Time
+	err := conn.QueryRow(context.Background(), `
+SELECT payment_status, checkout_url, paid_at, refund_due_at,
+  (SELECT count(*) FROM orders o WHERE o.payment_id = p.payment_id),
+  (SELECT count(*) FROM payment_events e WHERE e.payment_id = p.payment_id)
+FROM payments p WHERE payment_id = $1`, paymentID).Scan(&p.Status, &p.CheckoutURL, &p.PaidAt, &refundDue, &p.Orders, &p.Events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.RefundDue = refundDue != nil
+	return p
+}
+
+// soldTicket is a ticket as the sale left it.
+type soldTicket struct {
+	Status         string
+	Owner, HoldID  *int64
+	HeldPrice      *string
+	Barcode        *string
+	SalePrice      *string // its ticket_orders row's
+	FromOrg, Order *int64
+}
+
+func readTicket(t *testing.T, conn db.DBTX, ticketID int64) soldTicket {
+	t.Helper()
+	var s soldTicket
+	err := conn.QueryRow(context.Background(), `
+SELECT t.ticket_status, t.owner_id, t.hold_id, t.held_price::text, t.barcode,
+  o.sale_price::text, o.from_org_id, o.order_id
+FROM tickets t LEFT JOIN ticket_orders o ON o.ticket_id = t.ticket_id
+WHERE t.ticket_id = $1`, ticketID).Scan(&s.Status, &s.Owner, &s.HoldID, &s.HeldPrice, &s.Barcode, &s.SalePrice, &s.FromOrg, &s.Order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+var ticketCodeFormat = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+
+// A success converts the hold, all in one transaction (5.0): the payment
+// succeeded with the signed paid_at (its page kept, no refund owed); one
+// paid order for the payment's total; each ticket sold to the fan with
+// its own 26-character code, its hold and held price cleared, and a
+// ticket_orders row at its held price sold by the event's organization;
+// the hold converted; the event recorded once; the seat cache cleared.
+// The same event again is a duplicate that changes nothing, and POST
+// /payments on the converted hold answers 200 with the payment (D7).
+func TestWebhookConvertsAPaidHold(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 2)
+	seats := &fakeSeatCache{}
+	p, err := NewPayments(NewRepository(tx), &fakeProvider{}, seats, testPaymentPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, hold, payment, ref := paying(t, tx, p, f, "buyer", f.tickets...)
+	ev := succeeded("convert", ref, payment.AmountCents)
+
+	result, err := p.HandleEvent(ctx, ev)
+	if err != nil || result != EventProcessed {
+		t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+	}
+	got := readPayment(t, tx, payment.ID)
+	if got.Status != paymentSucceeded || got.PaidAt == nil || got.PaidAt.Sub(*ev.PaidAt).Abs() > time.Microsecond ||
+		got.RefundDue || got.CheckoutURL == nil || got.Orders != 1 || got.Events != 1 {
+		t.Fatalf("the payment: %+v; want succeeded at the event's paid_at, its page kept, no refund, one order, one event", got)
+	}
+	var orderUser int64
+	var orderStatus, total string
+	if err := tx.QueryRow(ctx, `SELECT user_id, order_status, total_amount::text FROM orders WHERE payment_id = $1`, payment.ID).
+		Scan(&orderUser, &orderStatus, &total); err != nil || orderUser != userID || orderStatus != "paid" || total != "100.00" {
+		t.Errorf("the order: user %d, %s, %s, %v; want the fan's, paid, 100.00", orderUser, orderStatus, total, err)
+	}
+	var org int64
+	if err := tx.QueryRow(ctx, `SELECT org_id FROM events WHERE event_id = $1`, f.eventID).Scan(&org); err != nil {
+		t.Fatal(err)
+	}
+	codes := map[string]bool{}
+	for _, id := range f.tickets {
+		s := readTicket(t, tx, id)
+		if s.Status != "sold" || s.Owner == nil || *s.Owner != userID || s.HoldID != nil || s.HeldPrice != nil ||
+			s.Barcode == nil || !ticketCodeFormat.MatchString(*s.Barcode) || s.SalePrice == nil || *s.SalePrice != "50.00" ||
+			s.FromOrg == nil || *s.FromOrg != org || s.Order == nil {
+			t.Errorf("ticket %d: %+v; want sold to the fan, no hold or held price, a code, sold at 50.00 by the organization", id, s)
+			continue
+		}
+		codes[*s.Barcode] = true
+	}
+	if len(codes) != len(f.tickets) {
+		t.Errorf("ticket codes %v; want one each, all different", codes)
+	}
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusConverted {
+		t.Errorf("the hold: %s; want converted", st)
+	}
+	if clears := seats.take(); len(clears) != 1 || clears[0].eventID != f.eventID {
+		t.Errorf("seat cache clears %+v; want one for the event", clears)
+	}
+
+	again, err := p.HandleEvent(ctx, ev)
+	if err != nil || again != EventDuplicate {
+		t.Errorf("the same event again: %v, %v; want duplicate", again, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Orders != 1 || got.Events != 1 {
+		t.Errorf("after the duplicate: %+v; want still one order, one event", got)
+	}
+
+	var orderID int64
+	if err := tx.QueryRow(ctx, `SELECT order_id FROM orders WHERE payment_id = $1`, payment.ID).Scan(&orderID); err != nil {
+		t.Fatal(err)
+	}
+	paid, created, err := p.StartPayment(ctx, userID, hold.ID)
+	if err != nil || created || paid.ID != payment.ID || paid.Status != paymentSucceeded || paid.CheckoutURL == nil ||
+		paid.OrderID == nil || *paid.OrderID != orderID {
+		t.Errorf("POST /payments on the converted hold: %+v, created %v, %v; want 200 with the succeeded payment and order %d (D7)", paid, created, err, orderID)
+	}
+	if got, err := p.GetPayment(ctx, userID, payment.ID); err != nil || got.OrderID == nil || *got.OrderID != orderID {
+		t.Errorf("GET /payments: %+v, %v; want order_id %d", got, err, orderID)
+	}
+}
+
+// payment.failed (declined) and payment.expired fail a pending payment,
+// its page kept (it was an attempt); the hold stays active with its
+// tickets, so the fan can start another payment. An event that doesn't
+// apply to the payment's state (a decline of a failed payment, under
+// another ID) is recorded and ignored.
+func TestWebhookFailsAPayment(t *testing.T) {
+	for _, typ := range []string{EventPaymentFailed, EventPaymentExpired} {
+		t.Run(typ, func(t *testing.T) {
+			tx := testTx(t)
+			ctx := context.Background()
+			f := newFixture(t, tx, 1)
+			p := newTestPayments(t, tx, &fakeProvider{})
+			userID, hold, payment, ref := paying(t, tx, p, f, "declined", f.tickets[0])
+
+			if result, err := p.HandleEvent(ctx, otherEvent("fail-"+typ, typ, ref, payment.AmountCents)); err != nil || result != EventProcessed {
+				t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+			}
+			if got := readPayment(t, tx, payment.ID); got.Status != paymentFailed || got.CheckoutURL == nil || got.RefundDue || got.Events != 1 {
+				t.Fatalf("the payment: %+v; want failed, its page kept", got)
+			}
+			if st, _ := holdStatus(t, tx, hold.ID); st != statusActive {
+				t.Errorf("the hold: %s; want still active", st)
+			}
+			if state, _ := ticketState(t, tx, f.tickets[0]); state != "held" {
+				t.Errorf("the ticket: %s; want still held", state)
+			}
+			logs := captureLogs(t)
+			if result, err := p.HandleEvent(ctx, otherEvent("again-"+typ, typ, ref, payment.AmountCents)); err != nil || result != EventIgnored {
+				t.Errorf("another such event: %v, %v; want ignored", result, err)
+			}
+			if got := readPayment(t, tx, payment.ID); got.Status != paymentFailed || got.Events != 2 {
+				t.Errorf("after it: %+v; want still failed, the event recorded", got)
+			}
+			if !strings.Contains(logs.String(), "doesn't apply to the payment's state") {
+				t.Errorf("logs %q; want the ignored event logged", logs)
+			}
+			next, created, err := p.StartPayment(ctx, userID, hold.ID)
+			if err != nil || !created || next.ID == payment.ID {
+				t.Errorf("a new payment after the failure: %+v, created %v, %v; want a new one", next, created, err)
+			}
+		})
+	}
+}
+
+// payment.refunded (decision 2 of 2026-12-15, option B): on a pending
+// payment it is too early (409 event_too_early) and not stored, so the
+// provider's redelivery, after the success, is processed. Of a payment
+// that became an order (option A), the payment is refunded but the order
+// and its tickets stay as they are, logged at WARN; POST /payments on the
+// hold then answers 200 with the refunded payment.
+func TestWebhookRefund(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	p := newTestPayments(t, tx, &fakeProvider{})
+	userID, hold, payment, ref := paying(t, tx, p, f, "refunded", f.tickets[0])
+	refund := otherEvent("refund", EventPaymentRefunded, ref, payment.AmountCents)
+
+	_, err := p.HandleEvent(ctx, refund)
+	wantCode(t, err, "event_too_early")
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentPending || got.Events != 0 {
+		t.Fatalf("after the early refund: %+v; want still pending, the event not stored", got)
+	}
+	if _, err := p.HandleEvent(ctx, succeeded("refund-success", ref, payment.AmountCents)); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLogs(t)
+	if result, err := p.HandleEvent(ctx, refund); err != nil || result != EventProcessed {
+		t.Fatalf("the refund redelivered: %v, %v; want processed", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentRefunded || got.Orders != 1 || got.Events != 2 {
+		t.Errorf("the payment: %+v; want refunded, its order kept", got)
+	}
+	if s := readTicket(t, tx, f.tickets[0]); s.Status != "sold" || *s.Owner != userID {
+		t.Errorf("the ticket: %+v; want still sold to the fan", s)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "after its order was created") {
+		t.Errorf("logs %q; want a WARN that the order kept its tickets", logs)
+	}
+	if result, err := p.HandleEvent(ctx, otherEvent("refund-again", EventPaymentRefunded, ref, payment.AmountCents)); err != nil || result != EventIgnored {
+		t.Errorf("a second refund: %v, %v; want ignored", result, err)
+	}
+	// POST /payments on the converted hold still answers 200 with the
+	// payment that paid for it, read through its order: refunded now
+	// (review of build step 4, call 1).
+	paid, created, err := p.StartPayment(ctx, userID, hold.ID)
+	if err != nil || created || paid.ID != payment.ID || paid.Status != paymentRefunded || paid.OrderID == nil {
+		t.Errorf("POST /payments after the refund: %+v, created %v, %v; want 200, the refunded payment with its order_id", paid, created, err)
+	}
+}
+
+// A success that can't become an order still succeeds the payment, with
+// a refund owed (refund_due_at, decision 1 of 2026-12-15); a hold still
+// active ends and frees its tickets (released, or expired when past its
+// expiry); no order. Paid in time but delivered after the hold's expiry,
+// before the worker ran, it converts (D9: paid_at <= expires_at).
+func TestWebhookSuccessThatCantBecomeAnOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent)
+		convert bool
+		hold    string // the hold's status after
+		logs    string // ERROR or WARN
+		reason  string // logged
+	}{
+		{name: "the worker expired the hold", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			pastExpiry(t, tx, hold.ID)
+			if _, expired, err := NewExpirer(NewRepository(tx), nil).expire(context.Background(), hold.ID); err != nil || !expired {
+				t.Fatalf("expire: %v, %v", expired, err)
+			}
+		}, hold: statusExpired, logs: "level=WARN", reason: refundHoldEnded},
+		{name: "paid after the hold's expiry", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			exec(t, tx, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, hold.ID)
+		}, hold: statusExpired, logs: "level=WARN", reason: refundPaidLate},
+		{name: "paid in time, delivered late", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			exec(t, tx, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, hold.ID)
+			paid := time.Now().Add(-2 * time.Minute)
+			ev.PaidAt = &paid
+		}, convert: true, hold: statusConverted},
+		{name: "paid exactly at the hold's expiry", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			var expiresAt time.Time
+			if err := tx.QueryRow(context.Background(),
+				`UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1 RETURNING expires_at`, hold.ID).Scan(&expiresAt); err != nil {
+				t.Fatal(err)
+			}
+			ev.PaidAt = &expiresAt // D9: paid_at <= expires_at
+		}, convert: true, hold: statusConverted},
+		{name: "the event was cancelled", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
+		}, hold: statusReleased, logs: "level=WARN", reason: refundEventCancelled},
+		{name: "another amount", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			ev.AmountCents++
+		}, hold: statusReleased, logs: "level=ERROR", reason: refundAmountMismatch},
+		{name: "another currency", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			ev.Currency = "EUR"
+		}, hold: statusReleased, logs: "level=ERROR", reason: refundAmountMismatch},
+		{name: "the hold's tickets changed", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			exec(t, tx, `UPDATE tickets SET held_price = 1 WHERE hold_id = $1`, hold.ID)
+		}, hold: statusReleased, logs: "level=ERROR", reason: refundTicketsChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := testTx(t)
+			ctx := context.Background()
+			f := newFixture(t, tx, 1)
+			seats := &fakeSeatCache{}
+			p, err := NewPayments(NewRepository(tx), &fakeProvider{}, seats, testPaymentPolicy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, hold, payment, ref := paying(t, tx, p, f, "late", f.tickets[0])
+			ev := succeeded("cant-"+tc.name, ref, payment.AmountCents)
+			tc.setup(t, tx, f, hold, &ev)
+			logs := captureLogs(t)
+			if result, err := p.HandleEvent(ctx, ev); err != nil || result != EventProcessed {
+				t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+			}
+			got := readPayment(t, tx, payment.ID)
+			if st, _ := holdStatus(t, tx, hold.ID); st != tc.hold {
+				t.Errorf("the hold: %s; want %s", st, tc.hold)
+			}
+			ticket := readTicket(t, tx, f.tickets[0])
+			if tc.convert {
+				if got.Status != paymentSucceeded || got.RefundDue || got.Orders != 1 || ticket.Status != "sold" {
+					t.Errorf("payment %+v, ticket %+v; want converted", got, ticket)
+				}
+				return
+			}
+			if got.Status != paymentSucceeded || !got.RefundDue || got.PaidAt == nil || got.Orders != 0 {
+				t.Errorf("the payment: %+v; want succeeded, a refund owed, no order", got)
+			}
+			if ticket.Status != "available" || ticket.Order != nil {
+				t.Errorf("the ticket: %+v; want available, never sold", ticket)
+			}
+			if !strings.Contains(logs.String(), tc.logs) || !strings.Contains(logs.String(), "a refund is owed") ||
+				!strings.Contains(logs.String(), "reason="+tc.reason) || strings.Count(logs.String(), "a refund is owed") != 1 {
+				t.Errorf("logs %q; want one %s line, a refund owed, reason=%s", logs, tc.logs, tc.reason)
+			}
+			if tc.reason == refundTicketsChanged && !strings.Contains(logs.String(), "tickets_cents=100 payment_cents=5000") {
+				t.Errorf("logs %q; want the tickets' and the payment's cents", logs)
+			}
+			if tc.hold != statusExpired || tc.name == "paid after the hold's expiry" {
+				if clears := seats.take(); len(clears) != 1 {
+					t.Errorf("seat cache clears %+v; want one (the freed ticket)", clears)
+				}
+			}
+		})
+	}
+}
+
+// Money arriving on a payment we had already failed is owed back
+// (refund_due_at, paid_at); the status stays failed. The provider's
+// refund then refunds it.
+func TestWebhookSuccessOnAFailedPayment(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	p := newTestPayments(t, tx, &fakeProvider{})
+	_, hold, payment, ref := paying(t, tx, p, f, "gave_up", f.tickets[0])
+	if _, err := p.HandleEvent(ctx, otherEvent("gave-up-expired", EventPaymentExpired, ref, payment.AmountCents)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := p.HandleEvent(ctx, succeeded("gave-up-paid", ref, payment.AmountCents)); err != nil || result != EventProcessed {
+		t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentFailed || !got.RefundDue || got.PaidAt == nil || got.Orders != 0 {
+		t.Errorf("the payment: %+v; want failed, paid, a refund owed, no order", got)
+	}
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusActive {
+		t.Errorf("the hold: %s; want untouched (active)", st)
+	}
+	if result, err := p.HandleEvent(ctx, otherEvent("gave-up-refund", EventPaymentRefunded, ref, payment.AmountCents)); err != nil || result != EventProcessed {
+		t.Errorf("its refund: %v, %v; want processed", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentRefunded {
+		t.Errorf("after the refund: %+v; want refunded", got)
+	}
+	// A refund of a failed payment that owed nothing doesn't apply.
+	f2 := newFixture(t, tx, 1)
+	_, _, payment2, ref2 := paying(t, tx, p, f2, "nothing_owed", f2.tickets[0])
+	if _, err := p.HandleEvent(ctx, otherEvent("nothing-declined", EventPaymentFailed, ref2, payment2.AmountCents)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.HandleEvent(ctx, otherEvent("nothing-refund", EventPaymentRefunded, ref2, payment2.AmountCents))
+	wantCode(t, err, "event_too_early")
+	if got := readPayment(t, tx, payment2.ID); got.Status != paymentFailed || got.Events != 1 {
+		t.Errorf("after the refund owing nothing: %+v; want still failed, the refund not stored", got)
+	}
+}
+
+// The state machine (review of build step 4, call 2): payment.refunded
+// arriving before a late payment.succeeded, on a payment we had failed, is
+// too early (not stored); the success then owes the money back
+// (refund_due_at); the refund's redelivery marks it refunded, and nothing
+// is owed any more: one refund, the provider's, not a second one by the
+// refunds job.
+func TestWebhookRefundBeforeALateSuccess(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	p := newTestPayments(t, tx, &fakeProvider{})
+	_, _, payment, ref := paying(t, tx, p, f, "refund_first", f.tickets[0])
+	if _, err := p.HandleEvent(ctx, otherEvent("rf-expired", EventPaymentExpired, ref, payment.AmountCents)); err != nil {
+		t.Fatal(err)
+	}
+	refund := otherEvent("rf-refund", EventPaymentRefunded, ref, payment.AmountCents)
+	_, err := p.HandleEvent(ctx, refund)
+	wantCode(t, err, "event_too_early")
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentFailed || got.RefundDue || got.Events != 1 {
+		t.Fatalf("after the early refund: %+v; want still failed, nothing owed, the refund not stored", got)
+	}
+	if result, err := p.HandleEvent(ctx, succeeded("rf-paid", ref, payment.AmountCents)); err != nil || result != EventProcessed {
+		t.Fatalf("the late success: %v, %v; want processed", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentFailed || !got.RefundDue {
+		t.Fatalf("after the late success: %+v; want failed, a refund owed", got)
+	}
+	if result, err := p.HandleEvent(ctx, refund); err != nil || result != EventProcessed {
+		t.Fatalf("the refund redelivered: %v, %v; want processed", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentRefunded || got.Events != 3 {
+		t.Errorf("after the refund: %+v; want refunded, three events", got)
+	}
+	var owed int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM payments WHERE payment_id = $1 AND refund_due_at IS NOT NULL AND payment_status <> 'refunded'`,
+		payment.ID).Scan(&owed); err != nil || owed != 0 {
+		t.Errorf("owed %d, %v; want nothing left for the refunds job", owed, err)
+	}
+}
+
+// A second success under another event ID changes nothing (ignored).
+func TestWebhookSecondSuccessIsIgnored(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	p := newTestPayments(t, tx, &fakeProvider{})
+	_, _, payment, ref := paying(t, tx, p, f, "twice", f.tickets[0])
+	if _, err := p.HandleEvent(ctx, succeeded("first", ref, payment.AmountCents)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := p.HandleEvent(ctx, succeeded("second", ref, payment.AmountCents)); err != nil || result != EventIgnored {
+		t.Errorf("a second success: %v, %v; want ignored", result, err)
+	}
+	if got := readPayment(t, tx, payment.ID); got.Orders != 1 || got.RefundDue {
+		t.Errorf("after it: %+v; want one order, nothing owed", got)
+	}
+}
+
+// An unknown reference is recorded with no payment and ignored (2xx,
+// D16), a redelivery a duplicate; an unknown type is ignored and not
+// recorded; a success without paid_at is 400 invalid_event.
+func TestWebhookUnknownAndInvalidEvents(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	p := newTestPayments(t, tx, &fakeProvider{})
+	unknown := succeeded("unknown-ref", "pay_nobody", 100)
+	logs := captureLogs(t)
+	if result, err := p.HandleEvent(ctx, unknown); err != nil || result != EventIgnored {
+		t.Fatalf("an unknown reference: %v, %v; want ignored", result, err)
+	}
+	var stored int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM payment_events WHERE provider_event_id = $1 AND payment_id IS NULL`, unknown.ID).Scan(&stored); err != nil || stored != 1 {
+		t.Errorf("stored %d, %v; want the event recorded with no payment", stored, err)
+	}
+	if !strings.Contains(logs.String(), "no payment has this reference") {
+		t.Errorf("logs %q; want the unknown reference logged", logs)
+	}
+	if result, err := p.HandleEvent(ctx, unknown); err != nil || result != EventDuplicate {
+		t.Errorf("it again: %v, %v; want duplicate", result, err)
+	}
+	strange := otherEvent("strange", "payment.disputed", "pay_nobody", 100)
+	if result, err := p.HandleEvent(ctx, strange); err != nil || result != EventIgnored {
+		t.Errorf("an unknown type: %v, %v; want ignored", result, err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM payment_events WHERE provider_event_id = $1`, strange.ID).Scan(&stored); err != nil || stored != 0 {
+		t.Errorf("stored %d, %v; want an unknown type not recorded", stored, err)
+	}
+	// The shape checks are the handler's (webhookEvent.Validate,
+	// webhook_handler_test.go); a success without paid_at is the
+	// service's.
+	noPaidAt := succeeded("no-paid-at", "pay_x", 100)
+	noPaidAt.PaidAt = nil
+	_, err := p.HandleEvent(ctx, noPaidAt)
+	if e, ok := asCode(err); !ok || e != "invalid_event" {
+		t.Errorf("a success without paid_at: %v; want invalid_event", err)
+	}
+}
+
+// The webhook beating our own page storing (D7, final fixes item 8): the
+// success arrives while POST /payments is still waiting for the provider;
+// the page then can't be stored (no longer pending), and POST /payments
+// answers 200 with the succeeded payment, not 409.
+func TestStartPaymentAfterTheWebhookConverted(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	provider := &fakeProvider{}
+	p := newTestPayments(t, tx, provider)
+	userID, hold := heldFor(t, tx, f, "quick", f.tickets[0])
+	var hookErr error
+	provider.onCall = func() {
+		provider.onCall = nil
+		var id int64
+		if err := tx.QueryRow(ctx, `SELECT payment_id FROM payments WHERE hold_id = $1`, hold.ID).Scan(&id); err != nil {
+			hookErr = err
+			return
+		}
+		var cents int64
+		if err := tx.QueryRow(ctx, `SELECT (amount * 100)::bigint FROM payments WHERE payment_id = $1`, id).Scan(&cents); err != nil {
+			hookErr = err
+			return
+		}
+		_, hookErr = p.HandleEvent(ctx, succeeded("quick", paymentReference(t, tx, id), cents))
+	}
+	payment, created, err := p.StartPayment(ctx, userID, hold.ID)
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if err != nil || !created || payment.Status != paymentSucceeded || payment.OrderID == nil {
+		t.Errorf("POST /payments: %+v, created %v, %v; want the succeeded payment with its order_id", payment, created, err)
+	}
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusConverted {
+		t.Errorf("the hold: %s; want converted", st)
+	}
+}
+
+// asCode returns an apperr's code.
+func asCode(err error) (string, bool) {
+	e, ok := apperr.As(err)
+	if !ok {
+		return "", false
+	}
+	return e.Code, true
+}
+
+// The webhook racing the expiry worker (5.3), on committed rows: a hold
+// past its expiry, paid in time, its payment in progress. Whichever wins
+// the hold's lock, exactly one outcome: converted (sold, an order, nothing
+// owed) or expired by the worker (freed, no order, a refund owed). Never
+// both, never a seat sold and free. (D9's "the worker skips a paying hold"
+// is build step 5; until then the worker can win.)
+func TestWebhookRacesTheExpiryWorker(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	outcomes := map[string]int{}
+	for i := range 8 {
+		f := committedFixture(t, pool, 1)
+		p := newTestPayments(t, pool, &fakeProvider{})
+		_, hold, payment, ref := paying(t, pool, p, f, "race"+string(rune('a'+i)), f.tickets[0])
+		exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 second' WHERE hold_id = $1`, hold.ID)
+		paid := time.Now().Add(-time.Minute)
+		ev := succeeded("race-"+ref, ref, payment.AmountCents)
+		ev.PaidAt = &paid
+
+		var wg sync.WaitGroup
+		var webhookErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, webhookErr = p.HandleEvent(ctx, ev)
+		}()
+		go func() {
+			defer wg.Done()
+			if i%2 == 1 {
+				// Odd runs give the webhook a head start (its two reads
+				// before the hold's lock otherwise let the worker win
+				// every time), so both orders happen.
+				time.Sleep(time.Duration(i) * 5 * time.Millisecond)
+			}
+			// NOWAIT: a hold the webhook has locked is skipped (55P03).
+			_, _, _ = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+		}()
+		wg.Wait()
+		if webhookErr != nil {
+			t.Fatalf("run %d: the webhook: %v", i, webhookErr)
+		}
+		got := readPayment(t, pool, payment.ID)
+		st, _ := holdStatus(t, pool, hold.ID)
+		ticket := readTicket(t, pool, f.tickets[0])
+		converted := st == statusConverted && ticket.Status == "sold" && got.Orders == 1 && !got.RefundDue
+		expired := st == statusExpired && ticket.Status == "available" && got.Orders == 0 && got.RefundDue && got.Status == paymentSucceeded
+		if converted == expired {
+			t.Fatalf("run %d: hold %s, ticket %+v, payment %+v; want exactly one of converted or expired with a refund owed", i, st, ticket, got)
+		}
+		outcomes[st]++
+	}
+	t.Logf("outcomes: %v", outcomes) // which side won, run by run
+}
+
+// The same event delivered twice at once (5.3; fakepay's send_twice sends
+// one after the other, so this is in process): one is processed, the
+// other a duplicate; one order, one recorded event.
+func TestWebhookSameEventTwiceAtOnce(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	for i := range 5 {
+		f := committedFixture(t, pool, 1)
+		p := newTestPayments(t, pool, &fakeProvider{})
+		_, _, payment, ref := paying(t, pool, p, f, "twice"+string(rune('a'+i)), f.tickets[0])
+		ev := succeeded("twice-"+ref, ref, payment.AmountCents)
+		results := make([]EventResult, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for j := range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results[j], errs[j] = p.HandleEvent(ctx, ev)
+			}()
+		}
+		wg.Wait()
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("run %d: %v, %v", i, errs[0], errs[1])
+		}
+		if !(results[0] == EventProcessed && results[1] == EventDuplicate || results[0] == EventDuplicate && results[1] == EventProcessed) {
+			t.Errorf("run %d: results %v; want one processed, one duplicate", i, results)
+		}
+		if got := readPayment(t, pool, payment.ID); got.Orders != 1 || got.Events != 1 || got.Status != paymentSucceeded {
+			t.Errorf("run %d: the payment %+v; want succeeded, one order, one event", i, got)
+		}
+	}
+}
+
+// A success with another amount arriving while POST /payments still waits
+// for the provider (review of build step 4, item 3): the payment succeeds
+// with the money owed back, so its page can't be stored; POST /payments
+// answers 200 with the succeeded payment and a null order_id, and so does
+// GET /payments: succeeded with no order means the money will be refunded.
+func TestPaymentOrderIDNullWhenTheMoneyIsOwed(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	provider := &fakeProvider{}
+	p := newTestPayments(t, tx, provider)
+	userID, hold := heldFor(t, tx, f, "wrong_amount", f.tickets[0])
+	var hookErr error
+	provider.onCall = func() {
+		provider.onCall = nil
+		var id, cents int64
+		if err := tx.QueryRow(ctx, `SELECT payment_id, (amount * 100)::bigint FROM payments WHERE hold_id = $1`, hold.ID).Scan(&id, &cents); err != nil {
+			hookErr = err
+			return
+		}
+		_, hookErr = p.HandleEvent(ctx, succeeded("wrong-amount", paymentReference(t, tx, id), cents+1))
+	}
+	payment, _, err := p.StartPayment(ctx, userID, hold.ID)
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if err != nil || payment.Status != paymentSucceeded || payment.OrderID != nil || payment.CheckoutURL != nil {
+		t.Fatalf("POST /payments: %+v, %v; want 200, succeeded, no order_id, no page", payment, err)
+	}
+	if got := readPayment(t, tx, payment.ID); !got.RefundDue || got.Orders != 0 {
+		t.Errorf("the payment: %+v; want a refund owed, no order", got)
+	}
+	got, err := p.GetPayment(ctx, userID, payment.ID)
+	if err != nil || got.Status != paymentSucceeded || got.OrderID != nil {
+		t.Errorf("GET /payments: %+v, %v; want succeeded with a null order_id", got, err)
+	}
+}
+
+// The provider ending the payment (payment.failed) while POST /payments
+// still waits for its page (review of build step 4, item 7): the page is
+// never stored or handed out, and the 409 says the provider ended it, not
+// that the hold changed. The hold is untouched. The same when the provider
+// then refuses the session: the log says the provider had ended it.
+func TestStartPaymentWhenTheProviderEndedItFirst(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		name := "its page arrives"
+		if refuse {
+			name = "the session is refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			tx := testTx(t)
+			ctx := context.Background()
+			f := newFixture(t, tx, 1)
+			provider := &fakeProvider{}
+			if refuse {
+				provider.setErr(&ProviderRefusedError{Status: 400, Code: "session_too_short"})
+			}
+			p := newTestPayments(t, tx, provider)
+			userID, hold := heldFor(t, tx, f, "ended_first", f.tickets[0])
+			var hookErr error
+			provider.onCall = func() {
+				provider.onCall = nil
+				var id, cents int64
+				if err := tx.QueryRow(ctx, `SELECT payment_id, (amount * 100)::bigint FROM payments WHERE hold_id = $1`, hold.ID).Scan(&id, &cents); err != nil {
+					hookErr = err
+					return
+				}
+				_, hookErr = p.HandleEvent(ctx, otherEvent("ended-first", EventPaymentFailed, paymentReference(t, tx, id), cents))
+			}
+			logs := captureLogs(t)
+			_, _, err := p.StartPayment(ctx, userID, hold.ID)
+			if hookErr != nil {
+				t.Fatal(hookErr)
+			}
+			e := wantCode(t, err, "payment_not_started")
+			if e != nil && e.Message != errPaymentEndedByProvider.Message {
+				t.Errorf("message %q; want the provider's ending (%q)", e.Message, errPaymentEndedByProvider.Message)
+			}
+			if st, _ := holdStatus(t, tx, hold.ID); st != statusActive {
+				t.Errorf("the hold: %s; want untouched (active)", st)
+			}
+			if refuse && !strings.Contains(logs.String(), "the provider had already ended the payment") {
+				t.Errorf("logs %q; want the refusal logged as after the provider's ending", logs)
+			}
+		})
+	}
+}
+
+// A provider refusing the session after the webhook already settled the
+// payment (review of build step 4, item 7): the succeeded payment is
+// returned, and the log says it had succeeded, not that another call
+// stored its page.
+func TestRefusedAfterTheWebhookSucceeded(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	provider := &fakeProvider{}
+	p := newTestPayments(t, tx, provider)
+	userID, hold := heldFor(t, tx, f, "refused_paid", f.tickets[0])
+	provider.setErr(&ProviderRefusedError{Status: 400, Code: "session_too_short"})
+	var hookErr error
+	provider.onCall = func() {
+		provider.onCall = nil
+		var id, cents int64
+		if err := tx.QueryRow(ctx, `SELECT payment_id, (amount * 100)::bigint FROM payments WHERE hold_id = $1`, hold.ID).Scan(&id, &cents); err != nil {
+			hookErr = err
+			return
+		}
+		_, hookErr = p.HandleEvent(ctx, succeeded("refused-paid", paymentReference(t, tx, id), cents))
+	}
+	logs := captureLogs(t)
+	payment, _, err := p.StartPayment(ctx, userID, hold.ID)
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if err != nil || payment.Status != paymentSucceeded || payment.OrderID == nil {
+		t.Fatalf("POST /payments: %+v, %v; want the succeeded payment with its order", payment, err)
+	}
+	if !strings.Contains(logs.String(), "the payment had already succeeded") || strings.Contains(logs.String(), "stored the payment's page") {
+		t.Errorf("logs %q; want the success logged, not another call's page", logs)
+	}
+}
+
+// The webhook and the expiry worker in each order, made exact with the
+// webhook's hooks (5.3; review of build step 4, item 5), on committed
+// rows: a hold past its expiry, paid in time, its payment in progress.
+//   - The webhook holds the hold's lock: the worker can't take it
+//     (lock_timeout) and expires nothing; the webhook converts. Without
+//     the hold's FOR UPDATE, the worker would expire it under the webhook.
+//   - The worker ran between the webhook's unlocked lookup and its lock:
+//     the webhook, re-checking under the lock, finds the hold expired and
+//     owes the money back (hold_ended, WARN), selling nothing.
+func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	setup := func(t *testing.T, name string) (*Payments, fixture, Hold, Payment, ProviderEvent) {
+		f := committedFixture(t, pool, 1)
+		p := newTestPayments(t, pool, &fakeProvider{})
+		_, hold, payment, ref := paying(t, pool, p, f, name, f.tickets[0])
+		exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 second' WHERE hold_id = $1`, hold.ID)
+		paid := time.Now().Add(-time.Minute)
+		ev := succeeded("order-"+ref, ref, payment.AmountCents)
+		ev.PaidAt = &paid
+		return p, f, hold, payment, ev
+	}
+	t.Run("the webhook first", func(t *testing.T) {
+		p, f, hold, payment, ev := setup(t, "webhook_first")
+		workerExpired := false
+		var workerErr error
+		p.hooks.webhookBetweenLocks = func() {
+			p.hooks.webhookBetweenLocks = nil
+			_, workerExpired, workerErr = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+		}
+		if result, err := p.HandleEvent(ctx, ev); err != nil || result != EventProcessed {
+			t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+		}
+		if workerExpired {
+			t.Errorf("the worker expired the hold the webhook had locked (%v); want it to wait and give up", workerErr)
+		}
+		got := readPayment(t, pool, payment.ID)
+		st, _ := holdStatus(t, pool, hold.ID)
+		if st != statusConverted || got.Orders != 1 || got.RefundDue || readTicket(t, pool, f.tickets[0]).Status != "sold" {
+			t.Errorf("hold %s, payment %+v; want converted, sold, nothing owed", st, got)
+		}
+	})
+	t.Run("the worker first", func(t *testing.T) {
+		p, f, hold, payment, ev := setup(t, "worker_first")
+		workerExpired := false
+		var workerErr error
+		p.hooks.webhookAfterLookup = func() {
+			p.hooks.webhookAfterLookup = nil
+			_, workerExpired, workerErr = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+		}
+		logs := captureLogs(t)
+		if result, err := p.HandleEvent(ctx, ev); err != nil || result != EventProcessed {
+			t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+		}
+		if !workerExpired || workerErr != nil {
+			t.Fatalf("the worker: expired %v, %v; want it to expire the hold", workerExpired, workerErr)
+		}
+		got := readPayment(t, pool, payment.ID)
+		st, _ := holdStatus(t, pool, hold.ID)
+		if st != statusExpired || got.Status != paymentSucceeded || !got.RefundDue || got.Orders != 0 ||
+			readTicket(t, pool, f.tickets[0]).Status != "available" {
+			t.Errorf("hold %s, payment %+v; want expired, succeeded with a refund owed, nothing sold", st, got)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "reason="+refundHoldEnded) {
+			t.Errorf("logs %q; want a WARN with reason=%s", logs, refundHoldEnded)
+		}
+	})
+}
+
+// waitingOn returns the sqlc query name ("LockHold", "LockLivePayment") a
+// connection of this database is blocked on, waiting for a lock, or ""
+// once done reports the other side finished without ever waiting (or after
+// 5 s).
+func waitingOn(t *testing.T, pool db.DBTX, done <-chan struct{}) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var name string
+		err := pool.QueryRow(context.Background(), `
+SELECT substring(query FROM '^-- name: (\w+) ')
+FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'Lock'
+  AND (query LIKE '-- name: LockHold :%' OR query LIKE '-- name: LockLivePayment :%')
+LIMIT 1`).Scan(&name)
+		if err == nil {
+			return name
+		}
+		select {
+		case <-done:
+			return ""
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return ""
+}
+
+// The lock order hold → payment (5.3; review of build step 4, item 5):
+// while the webhook holds the hold's lock and hasn't taken the payment's,
+// a PATCH, a DELETE or a POST /payments on the hold must be waiting for
+// the hold's lock (LockHold), never for the payment's (LockLivePayment).
+// With the webhook's two locks reversed, or the hold's FOR UPDATE removed,
+// the other side would take the hold and wait on the payment instead (a
+// deadlock, in the reversed case). Once the webhook commits, the other
+// side finds the hold converted: PATCH is refused, DELETE leaves it as it
+// is (as for any ended hold), POST /payments answers 200 with the payment
+// and its order; the tickets stay sold.
+func TestWebhookLockOrderAgainstHoldChanges(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		other func(s *Service, p *Payments, userID int64, hold Hold, f fixture) (Payment, error)
+	}{
+		{"PATCH", func(s *Service, _ *Payments, userID int64, hold Hold, f fixture) (Payment, error) {
+			_, err := s.UpdateHold(ctx, UpdateHoldInput{UserID: userID, HoldID: hold.ID, Remove: []int64{f.tickets[1]}})
+			return Payment{}, err
+		}},
+		{"DELETE", func(s *Service, _ *Payments, userID int64, hold Hold, _ fixture) (Payment, error) {
+			return Payment{}, s.ReleaseHold(ctx, userID, hold.ID)
+		}},
+		{"POST /payments", func(_ *Service, p *Payments, userID int64, hold Hold, _ fixture) (Payment, error) {
+			payment, _, err := p.StartPayment(ctx, userID, hold.ID)
+			return payment, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := committedFixture(t, pool, 2)
+			p := newTestPayments(t, pool, &fakeProvider{})
+			s := newTestService(t, pool)
+			userID, hold, payment, ref := paying(t, pool, p, f, "lock_order", f.tickets...)
+			var (
+				waited   string
+				otherPay Payment
+				otherErr error
+			)
+			done := make(chan struct{})
+			p.hooks.webhookBetweenLocks = func() {
+				p.hooks.webhookBetweenLocks = nil
+				go func() {
+					defer close(done)
+					otherPay, otherErr = tc.other(s, p, userID, hold, f)
+				}()
+				waited = waitingOn(t, pool, done)
+			}
+			if result, err := p.HandleEvent(ctx, succeeded("lock-"+ref, ref, payment.AmountCents)); err != nil || result != EventProcessed {
+				t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
+			}
+			<-done
+			if waited != "LockHold" {
+				t.Errorf("the %s waited on %q; want the hold's lock (LockHold)", tc.name, waited)
+			}
+			if st, _ := holdStatus(t, pool, hold.ID); st != statusConverted {
+				t.Errorf("the hold: %s; want converted", st)
+			}
+			for _, id := range f.tickets {
+				if s := readTicket(t, pool, id); s.Status != "sold" || s.Owner == nil || *s.Owner != userID {
+					t.Errorf("ticket %d: %+v; want sold to the fan", id, s)
+				}
+			}
+			if tc.name == "POST /payments" {
+				if otherErr != nil || otherPay.ID != payment.ID || otherPay.Status != paymentSucceeded || otherPay.OrderID == nil {
+					t.Errorf("POST /payments: %+v, %v; want 200, the succeeded payment and its order", otherPay, otherErr)
+				}
+			} else if tc.name == "PATCH" && otherErr == nil {
+				t.Errorf("the PATCH succeeded on a converted hold; want it refused")
+			} else if tc.name == "DELETE" && otherErr != nil {
+				// DELETE on an ended hold leaves it as it is, answered
+				// like a release (repeating is safe): the tickets above
+				// stay sold.
+				t.Errorf("the DELETE: %v; want the converted hold left as it is (204)", otherErr)
+			}
+		})
+	}
+}

@@ -49,7 +49,7 @@ func TestPaymentsHandler(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
 	id := int64(got["payment_id"].(float64))
 	if rec.Code != http.StatusCreated || rec.Header().Get("Location") != "/api/v1/payments/"+strconv.FormatInt(id, 10) ||
-		keys(got) != "amount,checkout_url,created_at,currency,expires_at,hold_id,payment_id,status" ||
+		keys(got) != "amount,checkout_url,created_at,currency,expires_at,hold_id,order_id,payment_id,status" || got["order_id"] != nil ||
 		got["status"] != "pending" || got["amount"] != float64(5000) || got["currency"] != "USD" || got["checkout_url"] == nil {
 		t.Fatalf("POST: %d %s %s", rec.Code, rec.Header().Get("Location"), rec.Body)
 	}

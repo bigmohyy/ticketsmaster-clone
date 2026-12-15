@@ -266,8 +266,12 @@ func run() error {
 	if cfg.Payments.ProviderAPIKey == "" {
 		logger.Warn("PAYMENT_PROVIDER_API_KEY is empty: the payment provider will refuse every checkout session; set it to fakepay's FAKEPAY_API_KEY")
 	}
-	// POST /payments expires a hold it finds past its expiry, so it clears
-	// the seat cache like the holds do.
+	if len(cfg.Payments.WebhookSecret) == 0 {
+		logger.Warn("PAYMENT_WEBHOOK_SECRET is empty: the payment webhook will refuse every event, so no payment completes; set it to fakepay's FAKEPAY_SECRET")
+	}
+	// POST /payments expires a hold it finds past its expiry, and the
+	// webhook sells or frees a hold's tickets, so both clear the seat
+	// cache like the holds do.
 	payments, err := checkout.NewPayments(checkout.NewRepository(pool),
 		checkout.NewHTTPProvider("fakepay", cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, cfg.Payments.ProviderTimeout),
 		seatCache,
@@ -346,6 +350,7 @@ func run() error {
 			Auth:     auth.NewHandler(authService),
 			Holds:    checkout.NewHandler(holds),
 			Payments: checkout.NewPaymentsHandler(payments),
+			Webhooks: checkout.NewWebhookHandler(payments, cfg.Payments.WebhookSecret),
 			Sessions: auth.NewMiddleware(sessions),
 		}),
 
@@ -373,6 +378,7 @@ func run() error {
 			"trusted_proxies", len(cfg.TrustedProxies),
 			"rate_limit_global", cfg.RateLimit.Global.String(),
 			"rate_limit_concurrency", cfg.RateLimit.GlobalConcurrency,
+			"webhook_max_concurrent", cfg.RateLimit.WebhookConcurrency,
 			"rate_limit_anonymous", cfg.RateLimit.Anonymous.String(),
 			"rate_limit_user", cfg.RateLimit.User.String(),
 			"rate_limit_signup", cfg.RateLimit.Signup.String(),

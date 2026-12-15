@@ -33,6 +33,10 @@ type paymentRow struct {
 	CheckoutURL      *string
 	SessionExpiresAt *time.Time
 	CreatedAt        time.Time
+	// OrderID is the order the payment became, nil when none. Read by
+	// payment and holdOrderPayment only; nil elsewhere (a pending payment
+	// has none).
+	OrderID *int64
 }
 
 // lockLivePayment locks the hold's pending or succeeded payment, ok false
@@ -50,6 +54,35 @@ func (r *Repository) lockLivePayment(ctx context.Context, holdID int64) (payment
 		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
 		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt,
 	}, true, nil
+}
+
+// holdOrderPayment reads the payment that paid for a converted hold,
+// through its order, whatever its status now; ok false when the hold has
+// no order. Called under the hold's lock.
+func (r *Repository) holdOrderPayment(ctx context.Context, holdID int64) (paymentRow, bool, error) {
+	row, err := r.q.GetHoldOrderPayment(ctx, holdID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return paymentRow{}, false, nil
+	}
+	if err != nil {
+		return paymentRow{}, false, fmt.Errorf("get hold order payment: %w", err)
+	}
+	orderID := row.OrderID
+	return paymentRow{
+		ID: row.PaymentID, HoldID: row.HoldID, Reference: row.ProviderPaymentID, AmountCents: row.AmountCents,
+		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
+		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt, OrderID: &orderID,
+	}, true, nil
+}
+
+// paymentEndedByProvider says whether the provider ended the payment
+// (a stored payment.failed or payment.expired event).
+func (r *Repository) paymentEndedByProvider(ctx context.Context, paymentID int64) (bool, error) {
+	ended, err := r.q.PaymentEndedByProvider(ctx, &paymentID)
+	if err != nil {
+		return false, fmt.Errorf("payment ended by provider: %w", err)
+	}
+	return ended, nil
 }
 
 // holdPaymentCounts counts the hold's payments: attempts (those that got a
@@ -144,8 +177,8 @@ func (r *Repository) setCheckoutURL(ctx context.Context, paymentID int64, url st
 	return n == 1, nil
 }
 
-// payment reads one of the fan's payments, ok false when it doesn't exist
-// or is another fan's.
+// payment reads one of the fan's payments with its order (nil when none),
+// ok false when it doesn't exist or is another fan's.
 func (r *Repository) payment(ctx context.Context, paymentID, userID int64) (paymentRow, bool, error) {
 	row, err := r.q.GetPayment(ctx, db.GetPaymentParams{PaymentID: paymentID, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -157,6 +190,6 @@ func (r *Repository) payment(ctx context.Context, paymentID, userID int64) (paym
 	return paymentRow{
 		ID: row.PaymentID, HoldID: row.HoldID, Reference: row.ProviderPaymentID, AmountCents: row.AmountCents,
 		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
-		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt,
+		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt, OrderID: row.OrderID,
 	}, true, nil
 }

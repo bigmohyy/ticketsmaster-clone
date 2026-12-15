@@ -255,6 +255,35 @@ func (q *Queries) CreateHold(ctx context.Context, arg CreateHoldParams) (CreateH
 	return i, err
 }
 
+const createOrder = `-- name: CreateOrder :one
+INSERT INTO
+  orders (user_id, payment_id, total_amount)
+VALUES
+  (
+    $1,
+    $2,
+    $3::bigint::numeric / 100
+  )
+RETURNING
+  order_id
+`
+
+type CreateOrderParams struct {
+	UserID     int64
+	PaymentID  int64
+	TotalCents int64
+}
+
+// CreateOrder records the order a successful payment paid for: paid, its
+// total the payment's amount. orders.payment_id is unique: one order per
+// payment.
+func (q *Queries) CreateOrder(ctx context.Context, arg CreateOrderParams) (int64, error) {
+	row := q.db.QueryRow(ctx, createOrder, arg.UserID, arg.PaymentID, arg.TotalCents)
+	var order_id int64
+	err := row.Scan(&order_id)
+	return order_id, err
+}
+
 const createPayment = `-- name: CreatePayment :one
 INSERT INTO
   payments (
@@ -422,6 +451,27 @@ func (q *Queries) ExtendHoldForPayment(ctx context.Context, arg ExtendHoldForPay
 	return expires_at, err
 }
 
+const failPayment = `-- name: FailPayment :execrows
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  payment_id = $1
+  AND payment_status = 'pending'
+`
+
+// FailPayment records the provider's "declined" or "expired" for a pending
+// payment. checkout_url is kept (the payment did get a page, so it stays
+// an attempt, D7). No row unless pending.
+func (q *Queries) FailPayment(ctx context.Context, paymentID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, failPayment, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const failUnstartedHoldPayments = `-- name: FailUnstartedHoldPayments :execrows
 UPDATE payments
 SET
@@ -466,6 +516,38 @@ func (q *Queries) FailUnstartedPayment(ctx context.Context, paymentID int64) (in
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const findPaymentByReference = `-- name: FindPaymentByReference :one
+SELECT
+  payment_id,
+  hold_id
+FROM
+  payments
+WHERE
+  provider_id = $1
+  AND provider_payment_id = $2
+`
+
+type FindPaymentByReferenceParams struct {
+	ProviderID int64
+	Reference  string
+}
+
+type FindPaymentByReferenceRow struct {
+	PaymentID int64
+	HoldID    int64
+}
+
+// FindPaymentByReference finds the payment a provider event is about, by
+// our reference (provider_payment_id, D5), without a lock: the webhook
+// then locks its hold, then the payment (hold → payment), and re-checks
+// everything under those locks (5.3).
+func (q *Queries) FindPaymentByReference(ctx context.Context, arg FindPaymentByReferenceParams) (FindPaymentByReferenceRow, error) {
+	row := q.db.QueryRow(ctx, findPaymentByReference, arg.ProviderID, arg.Reference)
+	var i FindPaymentByReferenceRow
+	err := row.Scan(&i.PaymentID, &i.HoldID)
+	return i, err
 }
 
 const freeAllHoldTickets = `-- name: FreeAllHoldTickets :many
@@ -695,22 +777,78 @@ func (q *Queries) GetHold(ctx context.Context, arg GetHoldParams) (GetHoldRow, e
 	return i, err
 }
 
+const getHoldOrderPayment = `-- name: GetHoldOrderPayment :one
+SELECT
+  p.payment_id,
+  p.hold_id,
+  p.provider_payment_id,
+  (p.amount * 100)::bigint AS amount_cents,
+  p.currency,
+  p.payment_status,
+  p.checkout_url,
+  p.session_expires_at,
+  p.created_at,
+  o.order_id
+FROM
+  orders o
+  JOIN payments p ON p.payment_id = o.payment_id
+WHERE
+  p.hold_id = $1
+`
+
+type GetHoldOrderPaymentRow struct {
+	PaymentID         int64
+	HoldID            int64
+	ProviderPaymentID string
+	AmountCents       int64
+	Currency          string
+	PaymentStatus     string
+	CheckoutUrl       *string
+	SessionExpiresAt  *time.Time
+	CreatedAt         time.Time
+	OrderID           int64
+}
+
+// GetHoldOrderPayment reads the payment that paid for a converted hold,
+// through its order, whatever the payment's status now (a provider-side
+// refund after the order leaves it refunded): POST /payments' 200 on a
+// converted hold. Read under the hold's lock.
+func (q *Queries) GetHoldOrderPayment(ctx context.Context, holdID int64) (GetHoldOrderPaymentRow, error) {
+	row := q.db.QueryRow(ctx, getHoldOrderPayment, holdID)
+	var i GetHoldOrderPaymentRow
+	err := row.Scan(
+		&i.PaymentID,
+		&i.HoldID,
+		&i.ProviderPaymentID,
+		&i.AmountCents,
+		&i.Currency,
+		&i.PaymentStatus,
+		&i.CheckoutUrl,
+		&i.SessionExpiresAt,
+		&i.CreatedAt,
+		&i.OrderID,
+	)
+	return i, err
+}
+
 const getPayment = `-- name: GetPayment :one
 SELECT
-  payment_id,
-  hold_id,
-  provider_payment_id,
-  (amount * 100)::bigint AS amount_cents,
-  currency,
-  payment_status,
-  checkout_url,
-  session_expires_at,
-  created_at
+  p.payment_id,
+  p.hold_id,
+  p.provider_payment_id,
+  (p.amount * 100)::bigint AS amount_cents,
+  p.currency,
+  p.payment_status,
+  p.checkout_url,
+  p.session_expires_at,
+  p.created_at,
+  o.order_id
 FROM
-  payments
+  payments p
+  LEFT JOIN orders o ON o.payment_id = p.payment_id
 WHERE
-  payment_id = $1
-  AND user_id = $2
+  p.payment_id = $1
+  AND p.user_id = $2
 `
 
 type GetPaymentParams struct {
@@ -728,11 +866,13 @@ type GetPaymentRow struct {
 	CheckoutUrl       *string
 	SessionExpiresAt  *time.Time
 	CreatedAt         time.Time
+	OrderID           *int64
 }
 
 // GetPayment reads one of the fan's payments (GET /payments/{payment_id};
-// another fan's is not found). Our database only: we never poll the
-// provider.
+// another fan's is not found), with its order if it became one (null: no
+// order; a succeeded payment without one is money owed back). Our
+// database only: we never poll the provider.
 func (q *Queries) GetPayment(ctx context.Context, arg GetPaymentParams) (GetPaymentRow, error) {
 	row := q.db.QueryRow(ctx, getPayment, arg.PaymentID, arg.UserID)
 	var i GetPaymentRow
@@ -746,8 +886,27 @@ func (q *Queries) GetPayment(ctx context.Context, arg GetPaymentParams) (GetPaym
 		&i.CheckoutUrl,
 		&i.SessionExpiresAt,
 		&i.CreatedAt,
+		&i.OrderID,
 	)
 	return i, err
+}
+
+const getPaymentProviderID = `-- name: GetPaymentProviderID :one
+SELECT
+  provider_id
+FROM
+  payment_providers
+WHERE
+  provider_name = $1
+`
+
+// GetPaymentProviderID finds a provider's row by name (the webhook's
+// provider, "fakepay"): its events are deduplicated per provider (D4).
+func (q *Queries) GetPaymentProviderID(ctx context.Context, providerName string) (int64, error) {
+	row := q.db.QueryRow(ctx, getPaymentProviderID, providerName)
+	var provider_id int64
+	err := row.Scan(&provider_id)
+	return provider_id, err
 }
 
 const getTicketsForHold = `-- name: GetTicketsForHold :many
@@ -1139,6 +1298,97 @@ func (q *Queries) LockHoldForExpiry(ctx context.Context, holdID int64) (LockHold
 	return i, err
 }
 
+const lockHoldForWebhook = `-- name: LockHoldForWebhook :one
+SELECT
+  hold_id,
+  event_id,
+  user_id,
+  hold_status,
+  expires_at,
+  (
+    hold_status = 'active'
+    AND expires_at <= now()
+  )::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  hold_id = $1
+FOR UPDATE
+`
+
+type LockHoldForWebhookRow struct {
+	HoldID     int64
+	EventID    int64
+	UserID     int64
+	HoldStatus string
+	ExpiresAt  time.Time
+	PastExpiry bool
+}
+
+// LockHoldForWebhook locks a payment's hold for the webhook, which acts
+// for no fan (the hold is found through its payment). It waits for the
+// lock: a PATCH, a DELETE or the expiry worker holding it finishes first.
+// past_expiry is by Postgres's clock.
+func (q *Queries) LockHoldForWebhook(ctx context.Context, holdID int64) (LockHoldForWebhookRow, error) {
+	row := q.db.QueryRow(ctx, lockHoldForWebhook, holdID)
+	var i LockHoldForWebhookRow
+	err := row.Scan(
+		&i.HoldID,
+		&i.EventID,
+		&i.UserID,
+		&i.HoldStatus,
+		&i.ExpiresAt,
+		&i.PastExpiry,
+	)
+	return i, err
+}
+
+const lockHoldTicketsForSale = `-- name: LockHoldTicketsForSale :many
+SELECT
+  t.ticket_id,
+  (t.held_price * 100)::bigint AS held_price_cents,
+  s.section_id
+FROM
+  tickets t
+  JOIN seats s ON s.seat_id = t.seat_id
+WHERE
+  t.hold_id = $1
+  AND t.ticket_status = 'held'
+ORDER BY
+  t.ticket_id
+FOR UPDATE OF
+  t
+`
+
+type LockHoldTicketsForSaleRow struct {
+	TicketID       int64
+	HeldPriceCents int64
+	SectionID      int64
+}
+
+// LockHoldTicketsForSale locks a locked hold's held tickets, sorted by ID
+// (hold → payment → tickets by ID, 5.3), with their prices in cents and
+// their sections (for the seat cache).
+func (q *Queries) LockHoldTicketsForSale(ctx context.Context, holdID *int64) ([]LockHoldTicketsForSaleRow, error) {
+	rows, err := q.db.Query(ctx, lockHoldTicketsForSale, holdID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockHoldTicketsForSaleRow
+	for rows.Next() {
+		var i LockHoldTicketsForSaleRow
+		if err := rows.Scan(&i.TicketID, &i.HeldPriceCents, &i.SectionID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockLivePayment = `-- name: LockLivePayment :one
 
 SELECT
@@ -1195,6 +1445,55 @@ func (q *Queries) LockLivePayment(ctx context.Context, holdID int64) (LockLivePa
 	return i, err
 }
 
+const lockPayment = `-- name: LockPayment :one
+SELECT
+  payment_id,
+  hold_id,
+  user_id,
+  (amount * 100)::bigint AS amount_cents,
+  currency,
+  payment_status,
+  checkout_url,
+  paid_at,
+  refund_due_at
+FROM
+  payments
+WHERE
+  payment_id = $1
+FOR UPDATE
+`
+
+type LockPaymentRow struct {
+	PaymentID     int64
+	HoldID        int64
+	UserID        int64
+	AmountCents   int64
+	Currency      string
+	PaymentStatus string
+	CheckoutUrl   *string
+	PaidAt        *time.Time
+	RefundDueAt   *time.Time
+}
+
+// LockPayment locks one payment by ID for the webhook, after its hold's
+// lock (hold → payment).
+func (q *Queries) LockPayment(ctx context.Context, paymentID int64) (LockPaymentRow, error) {
+	row := q.db.QueryRow(ctx, lockPayment, paymentID)
+	var i LockPaymentRow
+	err := row.Scan(
+		&i.PaymentID,
+		&i.HoldID,
+		&i.UserID,
+		&i.AmountCents,
+		&i.Currency,
+		&i.PaymentStatus,
+		&i.CheckoutUrl,
+		&i.PaidAt,
+		&i.RefundDueAt,
+	)
+	return i, err
+}
+
 const lockTickets = `-- name: LockTickets :many
 SELECT
   ticket_id
@@ -1237,6 +1536,34 @@ func (q *Queries) LockTickets(ctx context.Context, arg LockTicketsParams) ([]int
 		return nil, err
 	}
 	return items, nil
+}
+
+const markFailedPaymentRefundDue = `-- name: MarkFailedPaymentRefundDue :execrows
+UPDATE payments
+SET
+  paid_at = COALESCE(paid_at, $1),
+  refund_due_at = COALESCE(refund_due_at, now()),
+  updated_at = now()
+WHERE
+  payment_id = $2
+  AND payment_status = 'failed'
+`
+
+type MarkFailedPaymentRefundDueParams struct {
+	PaidAt    *time.Time
+	PaymentID int64
+}
+
+// MarkFailedPaymentRefundDue records money that arrived on a payment we
+// had already failed (its session paid after we gave up on it): the status
+// stays failed (another payment may be the hold's live one now), paid_at
+// and refund_due_at are set once.
+func (q *Queries) MarkFailedPaymentRefundDue(ctx context.Context, arg MarkFailedPaymentRefundDueParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markFailedPaymentRefundDue, arg.PaidAt, arg.PaymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const nextHoldExpiry = `-- name: NextHoldExpiry :one
@@ -1313,6 +1640,174 @@ func (q *Queries) OpenWindowsForReleases(ctx context.Context, releaseIds []int64
 	return items, nil
 }
 
+const paymentEndedByProvider = `-- name: PaymentEndedByProvider :one
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      payment_events
+    WHERE
+      payment_id = $1
+      AND event_type IN ('payment.failed', 'payment.expired'))::boolean AS ended
+`
+
+// PaymentEndedByProvider says whether the provider ended the payment
+// (a stored payment.failed or payment.expired event), to tell the fan why
+// its page wasn't handed out.
+func (q *Queries) PaymentEndedByProvider(ctx context.Context, paymentID *int64) (bool, error) {
+	row := q.db.QueryRow(ctx, paymentEndedByProvider, paymentID)
+	var ended bool
+	err := row.Scan(&ended)
+	return ended, err
+}
+
+const recordPaymentEvent = `-- name: RecordPaymentEvent :execrows
+INSERT INTO
+  payment_events (
+    provider_id,
+    provider_event_id,
+    payment_id,
+    event_type
+  )
+VALUES
+  (
+    $1,
+    $2,
+    $3,
+    $4
+  )
+ON CONFLICT (provider_id, provider_event_id) DO NOTHING
+`
+
+type RecordPaymentEventParams struct {
+	ProviderID      int64
+	ProviderEventID string
+	PaymentID       *int64
+	EventType       string
+}
+
+// RecordPaymentEvent stores a provider event once (D4), in the same
+// transaction as the change it causes; payment_id is NULL for an event
+// whose reference we don't know. No row when the provider sent this event
+// before (its ID is the same across retries): the caller does nothing.
+func (q *Queries) RecordPaymentEvent(ctx context.Context, arg RecordPaymentEventParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordPaymentEvent,
+		arg.ProviderID,
+		arg.ProviderEventID,
+		arg.PaymentID,
+		arg.EventType,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordTicketSales = `-- name: RecordTicketSales :execrows
+INSERT INTO
+  ticket_orders (ticket_id, order_id, from_org_id, sale_price)
+SELECT
+  t.ticket_id,
+  $1,
+  e.org_id,
+  t.held_price
+FROM
+  tickets t
+  JOIN events e ON e.event_id = t.event_id
+WHERE
+  t.hold_id = $2
+  AND t.ticket_status = 'held'
+`
+
+type RecordTicketSalesParams struct {
+	OrderID int64
+	HoldID  *int64
+}
+
+// RecordTicketSales writes one ticket_orders row per held ticket of the
+// hold: a first-hand sale, sold by the event's organization, at the price
+// copied into the ticket when it was held. Before SellHoldTickets, which
+// clears that price.
+func (q *Queries) RecordTicketSales(ctx context.Context, arg RecordTicketSalesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordTicketSales, arg.OrderID, arg.HoldID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const refundPayment = `-- name: RefundPayment :execrows
+UPDATE payments
+SET
+  payment_status = 'refunded',
+  updated_at = now()
+WHERE
+  payment_id = $1
+  AND (
+    payment_status = 'succeeded'
+    OR (
+      payment_status = 'failed'
+      AND refund_due_at IS NOT NULL
+    )
+  )
+`
+
+// RefundPayment records the provider's refund: of a succeeded payment, or
+// of a failed one we owed money on (refund_due_at set). No row otherwise.
+func (q *Queries) RefundPayment(ctx context.Context, paymentID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, refundPayment, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const sellHoldTickets = `-- name: SellHoldTickets :execrows
+UPDATE tickets t
+SET
+  ticket_status = 'sold',
+  owner_id = $1,
+  barcode = v.code,
+  hold_id = NULL,
+  held_price = NULL,
+  updated_at = now()
+FROM
+  (
+    SELECT
+      unnest($3::bigint[]) AS ticket_id,
+      unnest($4::text[]) AS code
+  ) v
+WHERE
+  t.ticket_id = v.ticket_id
+  AND t.hold_id = $2
+  AND t.ticket_status = 'held'
+`
+
+type SellHoldTicketsParams struct {
+	OwnerID   *int64
+	HoldID    *int64
+	TicketIds []int64
+	Codes     []string
+}
+
+// SellHoldTickets sells the hold's held tickets to its fan (decided
+// 2026-12-15, option A): sold, the owner, each its ticket code (D10), and
+// hold_id and held_price cleared (the price lives on in ticket_orders), so
+// a sold ticket points at no hold. Call it with the tickets locked.
+func (q *Queries) SellHoldTickets(ctx context.Context, arg SellHoldTicketsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, sellHoldTickets,
+		arg.OwnerID,
+		arg.HoldID,
+		arg.TicketIds,
+		arg.Codes,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setLocalLockTimeout = `-- name: SetLocalLockTimeout :exec
 SELECT
   set_config('lock_timeout', $1::text, true)
@@ -1350,6 +1845,38 @@ type SetPaymentCheckoutURLParams struct {
 // stored. No row then.
 func (q *Queries) SetPaymentCheckoutURL(ctx context.Context, arg SetPaymentCheckoutURLParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setPaymentCheckoutURL, arg.CheckoutUrl, arg.PaymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const succeedPayment = `-- name: SucceedPayment :execrows
+UPDATE payments
+SET
+  payment_status = 'succeeded',
+  paid_at = $1,
+  refund_due_at = CASE
+    WHEN $2::boolean THEN now()
+  END,
+  updated_at = now()
+WHERE
+  payment_id = $3
+  AND payment_status = 'pending'
+`
+
+type SucceedPaymentParams struct {
+	PaidAt    *time.Time
+	RefundDue bool
+	PaymentID int64
+}
+
+// SucceedPayment records a pending payment's success with the provider's
+// paid_at (from the signed event, D9). refund_due marks money that can't
+// become an order: refund_due_at is set, and build step 5's refunds job
+// gives it back. checkout_url is never touched. No row unless pending.
+func (q *Queries) SucceedPayment(ctx context.Context, arg SucceedPaymentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, succeedPayment, arg.PaidAt, arg.RefundDue, arg.PaymentID)
 	if err != nil {
 		return 0, err
 	}

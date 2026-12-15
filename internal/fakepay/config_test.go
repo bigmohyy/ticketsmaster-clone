@@ -15,7 +15,7 @@ func env(m map[string]string) func(string) string {
 func validEnv() map[string]string {
 	return map[string]string{
 		"DATABASE_URL":        "postgres://u:p@localhost:5433/db",
-		"FAKEPAY_WEBHOOK_URL": "http://localhost:8081/api/v1/webhooks/payments",
+		"FAKEPAY_WEBHOOK_URL": "http://localhost:8081/api/v1/webhooks/fakepay",
 		"FAKEPAY_SECRET":      testSecret,
 		"FAKEPAY_API_KEY":     testAPIKey,
 	}

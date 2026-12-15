@@ -138,9 +138,6 @@ func TestCompleteSessionKnobsAndAtomicity(t *testing.T) {
 	}
 }
 
-// A paid session can be refunded (payment.refunded, without paid_at); a
-// second refund returns it unchanged and sends nothing; anything else is
-// 409 session_not_paid.
 // A service touches only its own endpoint's sessions (build step 3's last
 // review, item 2): another endpoint's service can't read, complete or
 // refund one (404 session_not_found), and the session is left as it was.
@@ -169,6 +166,9 @@ func TestSessionsBelongToTheirEndpoint(t *testing.T) {
 	}
 }
 
+// A paid session can be refunded (payment.refunded, without paid_at); a
+// second refund returns it unchanged and sends nothing; anything else is
+// 409 session_not_paid.
 func TestRefundSession(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()

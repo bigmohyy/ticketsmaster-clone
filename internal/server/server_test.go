@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -42,13 +43,14 @@ func testDeps(db Pinger) Deps {
 		Limiter:       ratelimit.NewMemory(1000),
 		GlobalLimiter: ratelimit.NewMemory(10),
 		RateLimit: config.RateLimitConfig{
-			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
-			GlobalConcurrency: 100,
-			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
-			User:              ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
-			Signup:            ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
-			Login:             ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
-			Holds:             ratelimit.Rule{Name: "holds", Limit: 20, Per: time.Minute},
+			Global:             ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
+			GlobalConcurrency:  100,
+			WebhookConcurrency: 10,
+			Anonymous:          ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
+			User:               ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
+			Signup:             ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
+			Login:              ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
+			Holds:              ratelimit.Rule{Name: "holds", Limit: 20, Per: time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
 		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
@@ -73,6 +75,7 @@ func testDeps(db Pinger) Deps {
 		panic(err)
 	}
 	deps.Payments = checkout.NewPaymentsHandler(payments)
+	deps.Webhooks = checkout.NewWebhookHandler(payments, nil)
 	return deps
 }
 
@@ -721,6 +724,129 @@ func TestStateChangingRequestsNeedAnAllowedOrigin(t *testing.T) {
 		}
 		assertErrorCode(t, rec, "origin_not_allowed")
 	}
+}
+
+// The payment webhook (build step 4) is the exception to the Origin check
+// and to the per-client and global rate limits (tier 0, 3.4): fakepay's
+// server sends no Origin and calls from one IP. Through the whole chain, a
+// POST with no Origin and no session, after both limits are used up,
+// reaches the handler, which refuses it for its signature (401
+// invalid_signature), not 403 or 429. Another path is refused by them.
+func TestWebhookSkipsTheOriginCheckAndTheRateLimits(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 1, Per: time.Hour}
+	deps.RateLimit.Global = ratelimit.Rule{Name: "global", Limit: 1, Per: time.Hour}
+	srv := New(deps)
+	send := func(method, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(`{}`)))
+		return rec
+	}
+	if rec := send(http.MethodPost, "/api/v1/auth/logout"); rec.Code != http.StatusForbidden {
+		t.Fatalf("logout without an Origin: %d; want 403", rec.Code)
+	}
+	if rec := send(http.MethodGet, "/does-not-exist"); rec.Code != http.StatusNotFound {
+		t.Fatalf("first GET: %d; want 404 (it uses up both limits)", rec.Code)
+	}
+	if rec := send(http.MethodGet, "/does-not-exist"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second GET: %d; want 429", rec.Code)
+	}
+	post := func(path string) *httptest.ResponseRecorder { return send(http.MethodPost, path) }
+	for i := range 3 {
+		rec := post(webhookPath)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("webhook %d: %d %s; want 401 from the handler (no Origin check, no rate limit)", i+1, rec.Code, rec.Body)
+		}
+		assertErrorCode(t, rec, "invalid_signature")
+	}
+}
+
+// readSignal is a request body that never ends (until closed), and says
+// when the handler first reads it: the request is then in progress.
+type readSignal struct {
+	*io.PipeReader
+	once    sync.Once
+	reading chan struct{}
+}
+
+func (r *readSignal) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.reading) })
+	return r.PipeReader.Read(p)
+}
+
+// The webhook has its own in-progress pool (WEBHOOK_MAX_CONCURRENT, review
+// of build step 4, item 4): with it full, the fans' routes still answer,
+// and with the fans' shared pool full, the webhook still answers. A
+// request is kept in progress by a body that never ends; hang returns once
+// its handler is reading it, so the pool is full before anything else is
+// sent (a probe sent earlier could take a slot for a moment and make a
+// hanging request be refused).
+func TestWebhookHasItsOwnConcurrencyPool(t *testing.T) {
+	const origin = "http://localhost:5173"
+	start := func(t *testing.T) (hang func(path, origin string), send func(method, path string) int) {
+		deps := testDeps(fakePinger{})
+		deps.CORS.AllowedOrigins = []string{origin}
+		deps.RateLimit.GlobalConcurrency = 1
+		deps.RateLimit.WebhookConcurrency = 2
+		srv := New(deps)
+		var wg sync.WaitGroup
+		t.Cleanup(wg.Wait) // after the pipes close (cleanups run last-in first-out)
+		hang = func(path, origin string) {
+			t.Helper()
+			pr, w := io.Pipe()
+			t.Cleanup(func() { _ = w.Close() })
+			body := &readSignal{PipeReader: pr, reading: make(chan struct{})}
+			req := httptest.NewRequest(http.MethodPost, path, body)
+			req.Header.Set("Content-Type", "application/json")
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(done)
+				srv.ServeHTTP(rec, req)
+			}()
+			select {
+			case <-body.reading:
+			case <-done:
+				t.Fatalf("%s ended without reading its body: %d %s", path, rec.Code, rec.Body)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s never read its body", path)
+			}
+		}
+		send = func(method, path string) int {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(`{}`)))
+			return rec.Code
+		}
+		return hang, send
+	}
+
+	t.Run("the webhook pool full", func(t *testing.T) {
+		hang, send := start(t)
+		hang(webhookPath, "")
+		hang(webhookPath, "")
+		if code := send(http.MethodPost, webhookPath); code != http.StatusTooManyRequests {
+			t.Errorf("a third webhook: %d; want 429 (its pool of 2 is full)", code)
+		}
+		if code := send(http.MethodGet, "/does-not-exist"); code != http.StatusNotFound {
+			t.Errorf("a fan's request: %d; want 404 (answered: the webhooks hold none of the shared pool)", code)
+		}
+	})
+	t.Run("the shared pool full", func(t *testing.T) {
+		hang, send := start(t)
+		hang("/api/v1/auth/signup", origin)
+		if code := send(http.MethodGet, "/does-not-exist"); code != http.StatusTooManyRequests {
+			t.Errorf("a second fan's request: %d; want 429 (the shared pool of 1 is full)", code)
+		}
+		if code := send(http.MethodPost, webhookPath); code != http.StatusUnauthorized {
+			t.Errorf("the webhook: %d; want 401 from its handler (answered: it isn't in the shared pool)", code)
+		}
+	})
 }
 
 func TestEveryResponseHasRequestID(t *testing.T) {

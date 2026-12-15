@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -18,6 +19,18 @@ import (
 // healthPaths are polled by platforms every few seconds. They are logged at
 // DEBUG while healthy and never rate limited.
 var healthPaths = []string{"/healthz", "/readyz"}
+
+// webhookPath is the payment provider's webhook (Step 5 design, build
+// step 4). The provider's server calls it without an Origin and from a few
+// IPs, so it skips the Origin check and the rate limits (tier 0, 3.4): its
+// signature proves where it comes from. It is also out of the shared
+// in-progress cap, with a pool of its own on its route
+// (WEBHOOK_MAX_CONCURRENT, routes.go; review of build step 4, item 4).
+const webhookPath = "/api/v1/webhooks/fakepay"
+
+// notLimited are the paths the per-client and global rate limits and the
+// shared in-progress cap skip.
+var notLimited = append(slices.Clone(healthPaths), webhookPath)
 
 // Shortcut for dependencies, holding everything the route needs from
 // outside, New fields are added as features arrive (services, auth, ...).
@@ -56,6 +69,8 @@ type Deps struct {
 	Holds   *checkout.Handler
 	// Payments serves POST and GET /payments (step 5).
 	Payments *checkout.PaymentsHandler
+	// Webhooks serves the payment provider's webhook (step 5).
+	Webhooks *checkout.WebhookHandler
 	// Sessions finds each request's logged-in fan (LoadSession) and guards
 	// the routes that need one (RequireUser). Required.
 	Sessions *auth.Middleware
@@ -69,8 +84,11 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Sessions == nil {
-		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments and Deps.Sessions are required") // a wiring bug in main
+	if deps.RateLimit.WebhookConcurrency <= 0 {
+		panic("server.New: Deps.RateLimit.WebhookConcurrency is required") // a wiring bug in main
+	}
+	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Sessions == nil {
+		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks and Deps.Sessions are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()
@@ -96,12 +114,13 @@ func New(deps Deps) http.Handler {
 	// CSRF protection: every POST, PUT, PATCH and DELETE must come from an
 	// allowed origin, before any other work is done for it (decided
 	// 2026-11-22, docs/api-design.md 3.4). After CORS, so its 403 carries
-	// CORS headers and the frontend can read it.
-	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins))
+	// CORS headers and the frontend can read it. The payment webhook is
+	// the one exception (signature-checked instead).
+	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins, webhookPath))
 	// At most RATE_LIMIT_GLOBAL_CONCURRENCY requests in progress, before any
 	// lookup: it bounds the work this server does at once, the session
-	// lookups below included.
-	r.Use(httpx.ConcurrencyLimit(rl.GlobalConcurrency, healthPaths...))
+	// lookups below included. The webhook has its own pool (routes.go).
+	r.Use(httpx.ConcurrencyLimit(rl.GlobalConcurrency, notLimited...))
 	// The logged-in fan, if any. A cookie this server didn't sign, or one
 	// past its own expiry, costs one HMAC and no read. With the cache Redis
 	// up, a signed one is answered from it (the session, or the "no
@@ -118,12 +137,12 @@ func New(deps Deps) http.Handler {
 	r.Use(deps.Sessions.LoadSession)
 	// After LoadSession: logged-in fans are limited per user
 	// (RATE_LIMIT_USER), everyone else per IP (RATE_LIMIT_ANONYMOUS).
-	r.Use(httpx.ClientLimit(deps.Limiter, rl.Anonymous, rl.User, healthPaths...))
+	r.Use(httpx.ClientLimit(deps.Limiter, rl.Anonymous, rl.User, notLimited...))
 	// The whole server's rate, after each client's own limit (decided
 	// 2026-11-26, after review): a request ClientLimit refused never takes
 	// a global token, so one client flooding the server can't empty the
 	// global bucket for every other fan. It counts admitted work only.
-	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, healthPaths...))
+	r.Use(httpx.GlobalLimit(deps.GlobalLimiter, rl.Global, notLimited...))
 	// Last: preflights have now been rate limited, so answer them (204)
 	// before routing, which has no OPTIONS routes.
 	r.Use(httpx.EndPreflight)

@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -27,8 +28,8 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
 		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD", "HOLD_SPIN_LIMIT",
-		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
-		"PAYMENT_MAX_ROWS_PER_HOLD",
+		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
+		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -75,7 +76,7 @@ func TestLoadLogLevel(t *testing.T) {
 		// A production config needs the session token secret and the
 		// payment provider.
 		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL, "SESSION_TOKEN_SECRET": testKeySecret,
-			"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
+			"PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 
 		cfg, err := Load()
 		if err != nil {
@@ -152,8 +153,8 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.Anonymous.Name != "client_anonymous" || rl.Anonymous.Limit != 600 || rl.Anonymous.Per != time.Minute {
 		t.Errorf("default Anonymous = %+v, want client_anonymous 600/1m", rl.Anonymous)
 	}
-	if rl.GlobalConcurrency != 500 || rl.MaxKeys != 100_000 {
-		t.Errorf("defaults: concurrency %d, max keys %d; want 500, 100000", rl.GlobalConcurrency, rl.MaxKeys)
+	if rl.GlobalConcurrency != 500 || rl.MaxKeys != 100_000 || rl.WebhookConcurrency != 10 {
+		t.Errorf("defaults: concurrency %d, max keys %d, webhook %d; want 500, 100000, 10", rl.GlobalConcurrency, rl.MaxKeys, rl.WebhookConcurrency)
 	}
 	if rl.User.Name != "client_user" || rl.User.Limit != 1200 || rl.User.Per != time.Minute {
 		t.Errorf("default User = %+v, want client_user 1200/1m", rl.User)
@@ -170,6 +171,7 @@ func TestLoadRateLimits(t *testing.T) {
 		"RATE_LIMIT_PASSWORD_CHANGE":    "3/2h",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY": "20",
 		"RATE_LIMIT_MAX_KEYS":           "1000",
+		"WEBHOOK_MAX_CONCURRENT":        "3",
 	})
 	cfg, err = Load()
 	if err != nil {
@@ -179,8 +181,14 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.Global.Limit != 50 || rl.Global.Per != time.Second || rl.Anonymous.Limit != 10 || rl.Anonymous.Per != time.Hour {
 		t.Errorf("overrides not applied: %+v", rl)
 	}
-	if rl.GlobalConcurrency != 20 || rl.MaxKeys != 1000 {
+	if rl.GlobalConcurrency != 20 || rl.MaxKeys != 1000 || rl.WebhookConcurrency != 3 {
 		t.Errorf("overrides not applied: %+v", rl)
+	}
+	for _, bad := range []string{"0", "1001", "-1", "ten"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "WEBHOOK_MAX_CONCURRENT": bad})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT") {
+			t.Errorf("WEBHOOK_MAX_CONCURRENT=%s: %v; want it refused", bad, err)
+		}
 	}
 	if rl.User.Limit != 20 || rl.User.Per != time.Hour {
 		t.Errorf("overrides not applied: user %+v", rl.User)
@@ -604,7 +612,7 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": tt.env, "SESSION_TOKEN_SECRET": tt.secret,
-				"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
+				"PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 			cfg, err := Load()
 			switch {
 			case tt.wantErr != "":
@@ -670,15 +678,15 @@ func TestLoadPayments(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
 	cfg, err := Load()
 	want := PaymentsConfig{ProviderURL: "http://localhost:8090", ProviderTimeout: 5 * time.Second, HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10}
-	if err != nil || cfg.Payments != want {
+	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Fatalf("defaults: %+v, %v; want %+v", cfg.Payments, err, want)
 	}
 
-	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example/", "PAYMENT_PROVIDER_API_KEY": "k",
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example/", "PAYMENT_PROVIDER_API_KEY": "k",
 		"HOLD_PAYMENT_EXTENSION": "1m", "HOLD_MAX_LIFETIME": "2h", "PAYMENT_MAX_ATTEMPTS_PER_HOLD": "20", "PAYMENT_MAX_ROWS_PER_HOLD": "25"})
 	cfg, err = Load()
-	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25}
-	if err != nil || cfg.Payments != want {
+	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", WebhookSecret: []byte("0123456789abcdef0123456789abcdef"), ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25}
+	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Errorf("the bounds: %+v, %v; want %+v", cfg.Payments, err, want)
 	}
 
@@ -692,7 +700,7 @@ func TestLoadPayments(t *testing.T) {
 	// inside it) is refused at startup, in every environment, without
 	// repeating it. Around it, they are trimmed (last review, item 3).
 	for _, key := range []string{"k-sec\rret", "k-sec\nret", "k-sec\r\nret", "k-sec\x7fret"} {
-		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
 		_, err := Load()
 		if err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header") {
 			t.Errorf("key %q: %v; want refused", key, err)
@@ -702,18 +710,50 @@ func TestLoadPayments(t *testing.T) {
 	}
 	// Trimmed like FAKEPAY_API_KEY: a leading space, a trailing line ending.
 	for _, key := range []string{" k-secret", "k-secret\r", "\tk-secret\r\n"} {
-		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
 		if cfg, err := Load(); err != nil || cfg.Payments.ProviderAPIKey != "k-secret" {
 			t.Errorf("key %q: %v, trimmed to %q; want k-secret", key, err, cfg.Payments.ProviderAPIKey)
 		}
 	}
-	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "   "})
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "   "})
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
 		t.Errorf("a key of spaces only: %v; want required (it is empty)", err)
 	}
-	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k with spaces\tand a tab"})
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k with spaces\tand a tab"})
 	if _, err := Load(); err != nil {
 		t.Errorf("a key with a space and a tab (valid in a header): %v; want accepted", err)
+	}
+
+	// PAYMENT_WEBHOOK_SECRET (build step 4): decoded like fakepay's
+	// FAKEPAY_SECRET (any base64, trimmed, at least 32 bytes); required
+	// with a provider URL and in production; optional with the default URL
+	// elsewhere. Never repeated in an error.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k",
+		"PAYMENT_WEBHOOK_SECRET": " MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\r\n"}) // unpadded, spaced
+	if cfg, err := Load(); err != nil || string(cfg.Payments.WebhookSecret) != "0123456789abcdef0123456789abcdef" {
+		t.Errorf("an unpadded, spaced secret: %q, %v; want decoded", cfg.Payments.WebhookSecret, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	if cfg, err := Load(); err != nil || cfg.Payments.WebhookSecret != nil {
+		t.Errorf("no secret with the default URL: %q, %v; want allowed, empty", cfg.Payments.WebhookSecret, err)
+	}
+	for _, tc := range []struct {
+		vars map[string]string
+		want string
+	}{
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_WEBHOOK_SECRET is required when PAYMENT_PROVIDER_URL is set"},
+		{map[string]string{"ENV": "production"}, "PAYMENT_WEBHOOK_SECRET is required in production"},
+		{map[string]string{"PAYMENT_WEBHOOK_SECRET": "c2hvcnQtc2VjcmV0"}, "PAYMENT_WEBHOOK_SECRET must decode to at least 32 bytes"},
+		{map[string]string{"PAYMENT_WEBHOOK_SECRET": "not base64 !!"}, "PAYMENT_WEBHOOK_SECRET must be base64 of at least 32 random bytes"},
+	} {
+		tc.vars["DATABASE_URL"] = validURL
+		setEnv(t, tc.vars)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v; want %q", tc.vars, err, tc.want)
+		} else if s := tc.vars["PAYMENT_WEBHOOK_SECRET"]; s != "" && strings.Contains(err.Error(), s) {
+			t.Errorf("%v: the error repeats the secret: %v", tc.vars, err)
+		}
 	}
 
 	setEnv(t, map[string]string{"ENV": "production", "DATABASE_URL": validURL})

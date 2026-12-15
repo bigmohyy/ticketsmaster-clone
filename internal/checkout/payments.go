@@ -44,6 +44,11 @@ var (
 	// never handed out.
 	errPaymentStopped = apperr.Conflict("payment_not_started",
 		"The payment was stopped: its hold was changed, released or expired while it was starting.")
+	// errPaymentEndedByProvider: the provider ended the payment (declined
+	// or expired: its payment.failed or payment.expired event) before its
+	// page was stored; the page is never handed out. The hold is untouched.
+	errPaymentEndedByProvider = apperr.Conflict("payment_not_started",
+		"The payment provider ended this payment before its page could be shown. Try again while your hold lasts, or release it.")
 )
 
 // providerRetryAfter is the Retry-After of 503 payment_provider_unavailable.
@@ -75,8 +80,8 @@ type PaymentPolicy struct {
 }
 
 // Payments runs the payments' business rules (Step 5 design): starting a
-// payment for a hold, and reading one. The webhook and the conversion
-// join it in build step 4.
+// payment for a hold, reading one, and applying the provider's events
+// (the webhook and the conversion, build step 4: webhook.go).
 type Payments struct {
 	repo         *Repository
 	provider     PaymentProvider
@@ -92,6 +97,21 @@ type paymentHooks struct {
 	// afterCommit runs after the payment's transaction committed, before
 	// the provider call (proves no lock is held during the call).
 	afterCommit func()
+	// webhookAfterLookup runs in HandleEvent after the unlocked reference
+	// lookup, before the transaction (proves the re-checks under the
+	// locks).
+	webhookAfterLookup func()
+	// webhookBetweenLocks runs in HandleEvent's transaction after the
+	// hold's lock, before the payment's (proves the lock order hold →
+	// payment, and that the hold is locked).
+	webhookBetweenLocks func()
+}
+
+// run calls hook when a test set it.
+func (paymentHooks) run(hook func()) {
+	if hook != nil {
+		hook()
+	}
 }
 
 // NewPayments returns the payments service.
@@ -125,21 +145,28 @@ type Payment struct {
 	// expiry (D6).
 	ExpiresAt *time.Time
 	CreatedAt time.Time
+	// OrderID is the order the payment became; nil when none. A succeeded
+	// payment without one is money the provider took that can't become an
+	// order: it is owed back (build step 4).
+	OrderID *int64
 }
 
 func newPaymentFromRow(p paymentRow) Payment {
 	return Payment{
 		ID: p.ID, HoldID: p.HoldID, Status: p.Status, AmountCents: p.AmountCents, Currency: p.Currency,
-		CheckoutURL: p.CheckoutURL, ExpiresAt: p.SessionExpiresAt, CreatedAt: p.CreatedAt,
+		CheckoutURL: p.CheckoutURL, ExpiresAt: p.SessionExpiresAt, CreatedAt: p.CreatedAt, OrderID: p.OrderID,
 	}
 }
 
 // StartPayment starts paying for one of the fan's holds (POST /payments,
 // Step 5 design 5.0-5.2). In one transaction, under the hold's lock (then
 // its payment's: the lock order hold → payment):
-//   - the hold must be the fan's (else 404 hold_not_found), active (else
-//     its 410), its event not cancelled (409 event_cancelled). The sale
-//     window and ticket_limit are not checked again (5.1);
+//   - the hold must be the fan's (else 404 hold_not_found); a converted
+//     hold answers 200 with the payment that paid for it, read through its
+//     order, whatever its status now (refunded by the provider after the
+//     order, included; D7, build step 4); else it must be active (else its 410), its event not
+//     cancelled (409 event_cancelled). The sale window and ticket_limit
+//     are not checked again (5.1);
 //   - a payment in progress (pending with a checkout page) is returned as
 //     it is, even past the hold's expiry: its outcome decides (D8, D9; as
 //     POST /holds answers hold_exists for such a hold). A pending payment
@@ -188,6 +215,19 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		if !ok {
 			return errHoldNotFound
 		}
+		if h.Status == statusConverted {
+			// Paid: 200 with the payment that paid for it, through its
+			// order, whatever its status now (D7, build step 4).
+			paid, ok, err := tx.holdOrderPayment(ctx, h.ID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("hold %d is converted without an order", h.ID)
+			}
+			row = paid
+			return nil
+		}
 		if h.Status != statusActive {
 			return endedError(h)
 		}
@@ -206,8 +246,9 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 			return err
 		}
 		if ok && live.Status != paymentPending {
-			// Succeeded, the hold still active: the conversion (build step
-			// 4) ends the hold in the same transaction, so this is a bug.
+			// Succeeded, the hold still active: the webhook ends the hold
+			// in the same transaction (converted, or ended when the money
+			// is owed back), so this is a bug.
 			return fmt.Errorf("hold %d is active with a %s payment %d", h.ID, live.Status, live.ID)
 		}
 		if ok && (live.CheckoutURL != nil || !h.PastExpiry) {
@@ -264,42 +305,43 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 	if p.hooks.afterCommit != nil {
 		p.hooks.afterCommit()
 	}
-	if row.CheckoutURL == nil {
-		url, err := p.openSession(ctx, userID, row)
+	if row.Status == paymentPending && row.CheckoutURL == nil {
+		row, err = p.openSession(ctx, userID, row)
 		if err != nil {
 			return Payment{}, false, err
 		}
-		row.CheckoutURL = &url
 	}
 	return newPaymentFromRow(row), created, nil
 }
 
-// openSession calls the provider for the payment's session and stores its
-// checkout URL. The provider answers a repeated reference with the same
-// session, so calling again after a lost answer is safe.
-func (p *Payments) openSession(ctx context.Context, userID int64, row paymentRow) (string, error) {
+// openSession calls the provider for the payment's session, stores its
+// checkout URL, and returns the payment as it now is. The provider answers
+// a repeated reference with the same session, so calling again after a
+// lost answer is safe.
+func (p *Payments) openSession(ctx context.Context, userID int64, row paymentRow) (paymentRow, error) {
 	if row.SessionExpiresAt == nil {
-		return "", fmt.Errorf("payment %d has no session expiry", row.ID)
+		return paymentRow{}, fmt.Errorf("payment %d has no session expiry", row.ID)
 	}
 	session, err := p.provider.CreateSession(ctx, ProviderSessionInput{
 		Reference: row.Reference, AmountCents: row.AmountCents, Currency: row.Currency, ExpiresAt: *row.SessionExpiresAt,
 	})
 	if errors.Is(err, ErrProviderUnavailable) {
-		return "", errProviderUnavailable(fmt.Errorf("payment %d: %w", row.ID, err))
+		return paymentRow{}, errProviderUnavailable(fmt.Errorf("payment %d: %w", row.ID, err))
 	}
 	var refused *ProviderRefusedError
 	if errors.As(err, &refused) {
 		return p.refused(ctx, userID, row, refused)
 	}
 	if err != nil {
-		return "", fmt.Errorf("payment %d: %w", row.ID, err)
+		return paymentRow{}, fmt.Errorf("payment %d: %w", row.ID, err)
 	}
 	stored, err := p.repo.setCheckoutURL(ctx, row.ID, session.URL)
 	if err != nil {
-		return "", err
+		return paymentRow{}, err
 	}
 	if stored {
-		return session.URL, nil
+		row.CheckoutURL = &session.URL
+		return row, nil
 	}
 	return p.pageAlreadySettled(ctx, userID, row.ID)
 }
@@ -310,40 +352,60 @@ func (p *Payments) openSession(ctx context.Context, userID int64, row paymentRow
 // as an attempt. Logged at WARN: a session ending too soon is the fan's bad
 // luck, but a bad API key refuses every payment. The log says what really
 // happened: failed, or another call's page returned, or already failed.
-func (p *Payments) refused(ctx context.Context, userID int64, row paymentRow, refused *ProviderRefusedError) (string, error) {
+func (p *Payments) refused(ctx context.Context, userID int64, row paymentRow, refused *ProviderRefusedError) (paymentRow, error) {
 	failed, err := p.repo.failUnstartedPayment(ctx, row.ID)
 	if err != nil {
-		return "", err
+		return paymentRow{}, err
 	}
 	attrs := []any{"payment_id", row.ID, "hold_id", row.HoldID, "status", refused.Status, "code", refused.Code}
 	if failed {
 		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment failed", attrs...)
-		return "", errPaymentRefused.WithCause(refused)
+		return paymentRow{}, errPaymentRefused.WithCause(refused)
 	}
-	url, err := p.pageAlreadySettled(ctx, userID, row.ID)
+	now, err := p.pageAlreadySettled(ctx, userID, row.ID)
 	switch {
+	case err == nil && now.Status == paymentSucceeded:
+		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already succeeded, which was returned", attrs...)
 	case err == nil:
 		slog.WarnContext(ctx, "payment provider refused a checkout session; another call had already stored the payment's page, which was returned", attrs...)
 	case err == errPaymentStopped: //nolint:errorlint // our own sentinel, never wrapped here
 		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already been failed by a change to its hold", attrs...)
+	case err == errPaymentEndedByProvider: //nolint:errorlint // our own sentinel, never wrapped here
+		slog.WarnContext(ctx, "payment provider refused a checkout session; the provider had already ended the payment", attrs...)
 	}
-	return url, err
+	return now, err
 }
 
 // pageAlreadySettled answers a payment whose page couldn't be stored or
-// whose failure couldn't be recorded: another call for it stored its page
-// first (the first page stands, returned), or it was failed meanwhile (its
-// hold changed, released or expired: 409 payment_not_started, the page never
-// handed out).
-func (p *Payments) pageAlreadySettled(ctx context.Context, userID, paymentID int64) (string, error) {
+// whose failure couldn't be recorded, with the payment as it now is:
+//   - another call for it stored its page first: the first page stands,
+//     returned;
+//   - it already succeeded (the webhook beat us): returned, 200, with its
+//     order_id, or null when the money is owed back (D7, build step 4);
+//   - the provider ended it (its payment.failed or payment.expired
+//     arrived first): 409 payment_not_started, errPaymentEndedByProvider;
+//   - it was failed by a change to its hold (changed, released or
+//     expired): 409 payment_not_started, errPaymentStopped.
+//
+// Either way, a page that wasn't stored is never handed out.
+func (p *Payments) pageAlreadySettled(ctx context.Context, userID, paymentID int64) (paymentRow, error) {
 	now, ok, err := p.repo.payment(ctx, paymentID, userID)
 	if err != nil {
-		return "", err
+		return paymentRow{}, err
 	}
-	if ok && now.Status == paymentPending && now.CheckoutURL != nil {
-		return *now.CheckoutURL, nil
+	if ok && (now.Status == paymentPending && now.CheckoutURL != nil || now.Status == paymentSucceeded) {
+		return now, nil
 	}
-	return "", errPaymentStopped
+	if ok && now.Status == paymentFailed {
+		ended, err := p.repo.paymentEndedByProvider(ctx, paymentID)
+		if err != nil {
+			return paymentRow{}, err
+		}
+		if ended {
+			return paymentRow{}, errPaymentEndedByProvider
+		}
+	}
+	return paymentRow{}, errPaymentStopped
 }
 
 // GetPayment returns one of the fan's payments (GET

@@ -9,7 +9,7 @@ import (
 
 func TestCheckOrigin(t *testing.T) {
 	allowed := []string{"http://localhost:5173", "https://tickets.example.com"}
-	handler := CheckOrigin(allowed, "/api/v1/webhooks/payments")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := CheckOrigin(allowed, "/api/v1/webhooks/fakepay")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -33,7 +33,7 @@ func TestCheckOrigin(t *testing.T) {
 		{"HEAD", http.MethodHead, "/x", "", 200},
 		{"a preflight", http.MethodOptions, "/x", "https://evil.example", 200},
 		// The payment webhook is called server to server, with no Origin.
-		{"the exempt webhook", http.MethodPost, "/api/v1/webhooks/payments", "", 200},
+		{"the exempt webhook", http.MethodPost, "/api/v1/webhooks/fakepay", "", 200},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

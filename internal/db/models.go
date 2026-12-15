@@ -126,6 +126,7 @@ type Payment struct {
 	CheckoutUrl       *string
 	SessionExpiresAt  *time.Time
 	PaidAt            *time.Time
+	RefundDueAt       *time.Time
 }
 
 type PaymentEvent struct {

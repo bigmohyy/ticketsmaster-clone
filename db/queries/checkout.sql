@@ -684,20 +684,281 @@ WHERE
 
 -- name: GetPayment :one
 -- GetPayment reads one of the fan's payments (GET /payments/{payment_id};
--- another fan's is not found). Our database only: we never poll the
--- provider.
+-- another fan's is not found), with its order if it became one (null: no
+-- order; a succeeded payment without one is money owed back). Our
+-- database only: we never poll the provider.
+SELECT
+  p.payment_id,
+  p.hold_id,
+  p.provider_payment_id,
+  (p.amount * 100)::bigint AS amount_cents,
+  p.currency,
+  p.payment_status,
+  p.checkout_url,
+  p.session_expires_at,
+  p.created_at,
+  o.order_id
+FROM
+  payments p
+  LEFT JOIN orders o ON o.payment_id = p.payment_id
+WHERE
+  p.payment_id = sqlc.arg (payment_id)
+  AND p.user_id = sqlc.arg (user_id);
+
+-- name: GetHoldOrderPayment :one
+-- GetHoldOrderPayment reads the payment that paid for a converted hold,
+-- through its order, whatever the payment's status now (a provider-side
+-- refund after the order leaves it refunded): POST /payments' 200 on a
+-- converted hold. Read under the hold's lock.
+SELECT
+  p.payment_id,
+  p.hold_id,
+  p.provider_payment_id,
+  (p.amount * 100)::bigint AS amount_cents,
+  p.currency,
+  p.payment_status,
+  p.checkout_url,
+  p.session_expires_at,
+  p.created_at,
+  o.order_id
+FROM
+  orders o
+  JOIN payments p ON p.payment_id = o.payment_id
+WHERE
+  p.hold_id = sqlc.arg (hold_id);
+
+-- name: PaymentEndedByProvider :one
+-- PaymentEndedByProvider says whether the provider ended the payment
+-- (a stored payment.failed or payment.expired event), to tell the fan why
+-- its page wasn't handed out.
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      payment_events
+    WHERE
+      payment_id = sqlc.arg (payment_id)
+      AND event_type IN ('payment.failed', 'payment.expired'))::boolean AS ended;
+
+-- name: GetPaymentProviderID :one
+-- GetPaymentProviderID finds a provider's row by name (the webhook's
+-- provider, "fakepay"): its events are deduplicated per provider (D4).
+SELECT
+  provider_id
+FROM
+  payment_providers
+WHERE
+  provider_name = sqlc.arg (provider_name);
+
+-- name: FindPaymentByReference :one
+-- FindPaymentByReference finds the payment a provider event is about, by
+-- our reference (provider_payment_id, D5), without a lock: the webhook
+-- then locks its hold, then the payment (hold → payment), and re-checks
+-- everything under those locks (5.3).
+SELECT
+  payment_id,
+  hold_id
+FROM
+  payments
+WHERE
+  provider_id = sqlc.arg (provider_id)
+  AND provider_payment_id = sqlc.arg (reference);
+
+-- name: LockHoldForWebhook :one
+-- LockHoldForWebhook locks a payment's hold for the webhook, which acts
+-- for no fan (the hold is found through its payment). It waits for the
+-- lock: a PATCH, a DELETE or the expiry worker holding it finishes first.
+-- past_expiry is by Postgres's clock.
+SELECT
+  hold_id,
+  event_id,
+  user_id,
+  hold_status,
+  expires_at,
+  (
+    hold_status = 'active'
+    AND expires_at <= now()
+  )::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  hold_id = sqlc.arg (hold_id)
+FOR UPDATE;
+
+-- name: LockPayment :one
+-- LockPayment locks one payment by ID for the webhook, after its hold's
+-- lock (hold → payment).
 SELECT
   payment_id,
   hold_id,
-  provider_payment_id,
+  user_id,
   (amount * 100)::bigint AS amount_cents,
   currency,
   payment_status,
   checkout_url,
-  session_expires_at,
-  created_at
+  paid_at,
+  refund_due_at
 FROM
   payments
 WHERE
   payment_id = sqlc.arg (payment_id)
-  AND user_id = sqlc.arg (user_id);
+FOR UPDATE;
+
+-- name: RecordPaymentEvent :execrows
+-- RecordPaymentEvent stores a provider event once (D4), in the same
+-- transaction as the change it causes; payment_id is NULL for an event
+-- whose reference we don't know. No row when the provider sent this event
+-- before (its ID is the same across retries): the caller does nothing.
+INSERT INTO
+  payment_events (
+    provider_id,
+    provider_event_id,
+    payment_id,
+    event_type
+  )
+VALUES
+  (
+    sqlc.arg (provider_id),
+    sqlc.arg (provider_event_id),
+    sqlc.narg (payment_id),
+    sqlc.arg (event_type)
+  )
+ON CONFLICT (provider_id, provider_event_id) DO NOTHING;
+
+-- name: SucceedPayment :execrows
+-- SucceedPayment records a pending payment's success with the provider's
+-- paid_at (from the signed event, D9). refund_due marks money that can't
+-- become an order: refund_due_at is set, and build step 5's refunds job
+-- gives it back. checkout_url is never touched. No row unless pending.
+UPDATE payments
+SET
+  payment_status = 'succeeded',
+  paid_at = sqlc.arg (paid_at),
+  refund_due_at = CASE
+    WHEN sqlc.arg (refund_due)::boolean THEN now()
+  END,
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND payment_status = 'pending';
+
+-- name: MarkFailedPaymentRefundDue :execrows
+-- MarkFailedPaymentRefundDue records money that arrived on a payment we
+-- had already failed (its session paid after we gave up on it): the status
+-- stays failed (another payment may be the hold's live one now), paid_at
+-- and refund_due_at are set once.
+UPDATE payments
+SET
+  paid_at = COALESCE(paid_at, sqlc.arg (paid_at)),
+  refund_due_at = COALESCE(refund_due_at, now()),
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND payment_status = 'failed';
+
+-- name: FailPayment :execrows
+-- FailPayment records the provider's "declined" or "expired" for a pending
+-- payment. checkout_url is kept (the payment did get a page, so it stays
+-- an attempt, D7). No row unless pending.
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND payment_status = 'pending';
+
+-- name: RefundPayment :execrows
+-- RefundPayment records the provider's refund: of a succeeded payment, or
+-- of a failed one we owed money on (refund_due_at set). No row otherwise.
+UPDATE payments
+SET
+  payment_status = 'refunded',
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND (
+    payment_status = 'succeeded'
+    OR (
+      payment_status = 'failed'
+      AND refund_due_at IS NOT NULL
+    )
+  );
+
+-- name: LockHoldTicketsForSale :many
+-- LockHoldTicketsForSale locks a locked hold's held tickets, sorted by ID
+-- (hold → payment → tickets by ID, 5.3), with their prices in cents and
+-- their sections (for the seat cache).
+SELECT
+  t.ticket_id,
+  (t.held_price * 100)::bigint AS held_price_cents,
+  s.section_id
+FROM
+  tickets t
+  JOIN seats s ON s.seat_id = t.seat_id
+WHERE
+  t.hold_id = sqlc.arg (hold_id)
+  AND t.ticket_status = 'held'
+ORDER BY
+  t.ticket_id
+FOR UPDATE OF
+  t;
+
+-- name: CreateOrder :one
+-- CreateOrder records the order a successful payment paid for: paid, its
+-- total the payment's amount. orders.payment_id is unique: one order per
+-- payment.
+INSERT INTO
+  orders (user_id, payment_id, total_amount)
+VALUES
+  (
+    sqlc.arg (user_id),
+    sqlc.arg (payment_id),
+    sqlc.arg (total_cents)::bigint::numeric / 100
+  )
+RETURNING
+  order_id;
+
+-- name: RecordTicketSales :execrows
+-- RecordTicketSales writes one ticket_orders row per held ticket of the
+-- hold: a first-hand sale, sold by the event's organization, at the price
+-- copied into the ticket when it was held. Before SellHoldTickets, which
+-- clears that price.
+INSERT INTO
+  ticket_orders (ticket_id, order_id, from_org_id, sale_price)
+SELECT
+  t.ticket_id,
+  sqlc.arg (order_id),
+  e.org_id,
+  t.held_price
+FROM
+  tickets t
+  JOIN events e ON e.event_id = t.event_id
+WHERE
+  t.hold_id = sqlc.arg (hold_id)
+  AND t.ticket_status = 'held';
+
+-- name: SellHoldTickets :execrows
+-- SellHoldTickets sells the hold's held tickets to its fan (decided
+-- 2026-12-15, option A): sold, the owner, each its ticket code (D10), and
+-- hold_id and held_price cleared (the price lives on in ticket_orders), so
+-- a sold ticket points at no hold. Call it with the tickets locked.
+UPDATE tickets t
+SET
+  ticket_status = 'sold',
+  owner_id = sqlc.arg (owner_id),
+  barcode = v.code,
+  hold_id = NULL,
+  held_price = NULL,
+  updated_at = now()
+FROM
+  (
+    SELECT
+      unnest(sqlc.arg (ticket_ids)::bigint[]) AS ticket_id,
+      unnest(sqlc.arg (codes)::text[]) AS code
+  ) v
+WHERE
+  t.ticket_id = v.ticket_id
+  AND t.hold_id = sqlc.arg (hold_id)
+  AND t.ticket_status = 'held';

@@ -424,11 +424,19 @@ SELECT
 FROM
   fakepay.sessions
 WHERE
-  id = $1
+  endpoint_id = $1
+  AND id = $2
 `
 
-func (q *Queries) GetSession(ctx context.Context, id string) (FakepaySession, error) {
-	row := q.db.QueryRow(ctx, getSession, id)
+type GetSessionParams struct {
+	EndpointID int64
+	ID         string
+}
+
+// GetSession reads one of this endpoint's sessions: another endpoint's is
+// not found (build step 3's last review, item 2).
+func (q *Queries) GetSession(ctx context.Context, arg GetSessionParams) (FakepaySession, error) {
+	row := q.db.QueryRow(ctx, getSession, arg.EndpointID, arg.ID)
 	var i FakepaySession
 	err := row.Scan(
 		&i.ID,
@@ -594,9 +602,15 @@ SELECT
 FROM
   fakepay.sessions s
 WHERE
-  s.id = $1
+  s.endpoint_id = $1
+  AND s.id = $2
 FOR UPDATE
 `
+
+type LockSessionParams struct {
+	EndpointID int64
+	ID         string
+}
 
 type LockSessionRow struct {
 	FakepaySession FakepaySession
@@ -604,9 +618,9 @@ type LockSessionRow struct {
 }
 
 // LockSession reads a session for a change, with now() (the
-// transaction's start) to judge its expiry by.
-func (q *Queries) LockSession(ctx context.Context, id string) (LockSessionRow, error) {
-	row := q.db.QueryRow(ctx, lockSession, id)
+// transaction's start) to judge its expiry by. Only this endpoint's.
+func (q *Queries) LockSession(ctx context.Context, arg LockSessionParams) (LockSessionRow, error) {
+	row := q.db.QueryRow(ctx, lockSession, arg.EndpointID, arg.ID)
 	var i LockSessionRow
 	err := row.Scan(
 		&i.FakepaySession.ID,
@@ -767,15 +781,17 @@ SET
     ELSE paid_at
   END
 WHERE
-  id = $2
+  endpoint_id = $2
+  AND id = $3
 RETURNING
   id, endpoint_id, reference, amount_cents, currency, status, paid_at, expires_at, created_at,
   now()::timestamptz AS event_at
 `
 
 type SetSessionStatusParams struct {
-	Status string
-	ID     string
+	Status     string
+	EndpointID int64
+	ID         string
 }
 
 type SetSessionStatusRow struct {
@@ -792,9 +808,10 @@ type SetSessionStatusRow struct {
 }
 
 // SetSessionStatus moves a locked session to status; paid sets paid_at
-// now. Returns the session and now() (the event's time).
+// now. Returns the session and now() (the event's time). Only this
+// endpoint's: no row for another's.
 func (q *Queries) SetSessionStatus(ctx context.Context, arg SetSessionStatusParams) (SetSessionStatusRow, error) {
-	row := q.db.QueryRow(ctx, setSessionStatus, arg.Status, arg.ID)
+	row := q.db.QueryRow(ctx, setSessionStatus, arg.Status, arg.EndpointID, arg.ID)
 	var i SetSessionStatusRow
 	err := row.Scan(
 		&i.ID,

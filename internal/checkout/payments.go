@@ -180,7 +180,7 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		failed       int64             // its payment failed without a page, logged after the commit
 	)
 	err = inTxRetrying(ctx, p.repo, func(tx *Repository) error {
-		created, expiredEvent, freed, failed = false, 0, nil, 0 // a retry starts over
+		row, created, expiredEvent, freed, failed = paymentRow{}, false, 0, nil, 0 // a retry starts over
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
 			return err

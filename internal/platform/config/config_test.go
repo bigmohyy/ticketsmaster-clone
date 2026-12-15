@@ -688,9 +688,10 @@ func TestLoadPayments(t *testing.T) {
 		t.Errorf("HOLD_DURATION=1h alone: max lifetime %s, %v; want 1h", cfg.Payments.HoldMaxLifetime, err)
 	}
 
-	// A key the Authorization header can't carry (a copied line ending, a
-	// DEL) is refused at startup, in every environment, without repeating it.
-	for _, key := range []string{"k-secret\r", "k-secret\n", "k-sec\x7fret"} {
+	// A key the Authorization header can't carry (a line break or a DEL
+	// inside it) is refused at startup, in every environment, without
+	// repeating it. Around it, they are trimmed (last review, item 3).
+	for _, key := range []string{"k-sec\rret", "k-sec\nret", "k-sec\r\nret", "k-sec\x7fret"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
 		_, err := Load()
 		if err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header") {
@@ -698,6 +699,17 @@ func TestLoadPayments(t *testing.T) {
 		} else if strings.Contains(err.Error(), "k-sec") {
 			t.Errorf("key %q: the error repeats the key: %v", key, err)
 		}
+	}
+	// Trimmed like FAKEPAY_API_KEY: a leading space, a trailing line ending.
+	for _, key := range []string{" k-secret", "k-secret\r", "\tk-secret\r\n"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
+		if cfg, err := Load(); err != nil || cfg.Payments.ProviderAPIKey != "k-secret" {
+			t.Errorf("key %q: %v, trimmed to %q; want k-secret", key, err, cfg.Payments.ProviderAPIKey)
+		}
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "   "})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
+		t.Errorf("a key of spaces only: %v; want required (it is empty)", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k with spaces\tand a tab"})
 	if _, err := Load(); err != nil {

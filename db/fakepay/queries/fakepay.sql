@@ -61,28 +61,33 @@ WHERE
   AND reference = $2;
 
 -- name: GetSession :one
+-- GetSession reads one of this endpoint's sessions: another endpoint's is
+-- not found (build step 3's last review, item 2).
 SELECT
   *
 FROM
   fakepay.sessions
 WHERE
-  id = $1;
+  endpoint_id = sqlc.arg (endpoint_id)
+  AND id = sqlc.arg (id);
 
 -- name: LockSession :one
 -- LockSession reads a session for a change, with now() (the
--- transaction's start) to judge its expiry by.
+-- transaction's start) to judge its expiry by. Only this endpoint's.
 SELECT
   sqlc.embed(s),
   now()::timestamptz AS now
 FROM
   fakepay.sessions s
 WHERE
-  s.id = $1
+  s.endpoint_id = sqlc.arg (endpoint_id)
+  AND s.id = sqlc.arg (id)
 FOR UPDATE;
 
 -- name: SetSessionStatus :one
 -- SetSessionStatus moves a locked session to status; paid sets paid_at
--- now. Returns the session and now() (the event's time).
+-- now. Returns the session and now() (the event's time). Only this
+-- endpoint's: no row for another's.
 UPDATE fakepay.sessions
 SET
   status = sqlc.arg (status),
@@ -91,7 +96,8 @@ SET
     ELSE paid_at
   END
 WHERE
-  id = sqlc.arg (id)
+  endpoint_id = sqlc.arg (endpoint_id)
+  AND id = sqlc.arg (id)
 RETURNING
   *,
   now()::timestamptz AS event_at;

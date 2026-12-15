@@ -509,12 +509,14 @@ func Load() (Config, error) {
 		// The API key travels in every call.
 		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must be an https URL in production (ENV=production)"))
 	}
-	cfg.Payments.ProviderAPIKey = os.Getenv("PAYMENT_PROVIDER_API_KEY")
+	// Trimmed like fakepay's FAKEPAY_API_KEY (last review, item 3), so a
+	// stray space or line ending around the same key still matches.
+	cfg.Payments.ProviderAPIKey = strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER_API_KEY"))
 	switch {
 	case cfg.Payments.ProviderAPIKey != "" && !httpguts.ValidHeaderFieldValue(cfg.Payments.ProviderAPIKey):
-		// It travels in the Authorization header: a stray \r or \n (a
-		// copied line ending) would fail every call. The key itself is
-		// never in the message.
+		// It travels in the Authorization header: a line break or another
+		// control character inside it (trimmed around it) would fail every
+		// call. The key itself is never in the message.
 		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header (a line break?)"))
 	case cfg.Payments.ProviderAPIKey != "":
 	case cfg.Env == "production":

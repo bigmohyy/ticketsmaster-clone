@@ -246,7 +246,7 @@ func (s *Service) byReference(ctx context.Context, in CreateSessionInput) (Sessi
 
 // GetSession returns a session, or 404 session_not_found.
 func (s *Service) GetSession(ctx context.Context, id string) (Session, error) {
-	row, err := s.q.GetSession(ctx, id)
+	row, err := s.q.GetSession(ctx, fpdb.GetSessionParams{EndpointID: s.endpointID, ID: id})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, errSessionNotFound
 	}
@@ -286,7 +286,7 @@ func (s *Service) CompleteSession(ctx context.Context, id, outcome string, knobs
 	var done Session
 	err := database.WithTx(ctx, s.conn, func(tx pgx.Tx) error {
 		q := fpdb.New(tx)
-		locked, err := q.LockSession(ctx, id)
+		locked, err := q.LockSession(ctx, fpdb.LockSessionParams{EndpointID: s.endpointID, ID: id})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errSessionNotFound
 		}
@@ -317,7 +317,7 @@ func (s *Service) RefundSession(ctx context.Context, id string) (Session, error)
 	var done Session
 	err := database.WithTx(ctx, s.conn, func(tx pgx.Tx) error {
 		q := fpdb.New(tx)
-		locked, err := q.LockSession(ctx, id)
+		locked, err := q.LockSession(ctx, fpdb.LockSessionParams{EndpointID: s.endpointID, ID: id})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errSessionNotFound
 		}
@@ -376,7 +376,7 @@ func (s *Service) ExpireDue(ctx context.Context) (int, error) {
 // changeStatus sets a locked session's status and queues the event that
 // reports it, in the caller's transaction.
 func (s *Service) changeStatus(ctx context.Context, q *fpdb.Queries, id, status, eventType string, knobs Knobs) (Session, error) {
-	row, err := q.SetSessionStatus(ctx, fpdb.SetSessionStatusParams{ID: id, Status: status})
+	row, err := q.SetSessionStatus(ctx, fpdb.SetSessionStatusParams{EndpointID: s.endpointID, ID: id, Status: status})
 	if err != nil {
 		return Session{}, err
 	}

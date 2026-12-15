@@ -141,6 +141,34 @@ func TestCompleteSessionKnobsAndAtomicity(t *testing.T) {
 // A paid session can be refunded (payment.refunded, without paid_at); a
 // second refund returns it unchanged and sends nothing; anything else is
 // 409 session_not_paid.
+// A service touches only its own endpoint's sessions (build step 3's last
+// review, item 2): another endpoint's service can't read, complete or
+// refund one (404 session_not_found), and the session is left as it was.
+func TestSessionsBelongToTheirEndpoint(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	mine := newTestService(t, tx, "http://merchant.test/webhook")
+	other := newTestService(t, tx, "http://other.test/webhook")
+	session := openSession(t, mine, "pay_mine", 12950)
+
+	_, err := other.GetSession(ctx, session.ID)
+	wantCode(t, err, "session_not_found")
+	_, err = other.CompleteSession(ctx, session.ID, OutcomeSucceeded, Knobs{})
+	wantCode(t, err, "session_not_found")
+	if got, err := mine.GetSession(ctx, session.ID); err != nil || got.Status != StatusOpen || len(events(t, tx, session.ID)) != 0 {
+		t.Fatalf("after another endpoint's complete: %+v, %v, %d events; want open, none", got, err, len(events(t, tx, session.ID)))
+	}
+
+	if _, err := mine.CompleteSession(ctx, session.ID, OutcomeSucceeded, Knobs{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.RefundSession(ctx, session.ID)
+	wantCode(t, err, "session_not_found")
+	if got, err := mine.GetSession(ctx, session.ID); err != nil || got.Status != StatusPaid || len(events(t, tx, session.ID)) != 1 {
+		t.Errorf("after another endpoint's refund: %+v, %v, %d events; want paid, one event", got, err, len(events(t, tx, session.ID)))
+	}
+}
+
 func TestRefundSession(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()

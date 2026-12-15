@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
@@ -46,6 +47,8 @@ type Config struct {
 	CORS CORSConfig
 
 	Holds HoldsConfig
+
+	Payments PaymentsConfig
 
 	// RequestTimeout is how long one request may take before its context is
 	// cancelled, stopping its database work. Always less than WriteTimeout,
@@ -80,6 +83,64 @@ type HoldsConfig struct {
 	// maxHoldSpinPeriod. (HOLD_SPIN_LIMIT, default 5/1h)
 	SpinLimit ratelimit.Rule
 }
+
+// PaymentsConfig configures payments (docs/api-design.md, Step 5 design
+// 5.6). API settings only.
+type PaymentsConfig struct {
+	// ProviderURL is the payment provider's merchant API (cmd/fakepay).
+	// Required in production; elsewhere it defaults to fakepay on this
+	// machine. (PAYMENT_PROVIDER_URL, default http://localhost:8090)
+	ProviderURL string
+	// ProviderAPIKey is sent to the provider as "Authorization: Bearer"
+	// (fakepay's FAKEPAY_API_KEY, the same value). Required whenever
+	// PAYMENT_PROVIDER_URL is set, in every environment, and in
+	// production; only with the default URL may it be empty (fakepay then
+	// refuses every session, and the API logs a warning at startup).
+	// Never logged. (PAYMENT_PROVIDER_API_KEY)
+	ProviderAPIKey string
+	// ProviderTimeout bounds one call to the provider: the constant
+	// PaymentProviderTimeout, not a setting. REQUEST_TIMEOUT must be
+	// longer by at least providerTimeoutMargin, so a slow provider is a
+	// 503 the fan can retry, not a request timeout.
+	ProviderTimeout time.Duration
+	// HoldExtension: starting a payment extends the hold to now + this,
+	// and the provider session ends then too (D6). Between 1m and
+	// HoldMaxLifetime. (HOLD_PAYMENT_EXTENSION, default 5m)
+	HoldExtension time.Duration
+	// HoldMaxLifetime caps any hold at its created_at + this: the
+	// extension never goes past it. At least HOLD_DURATION, at most 2h.
+	// (HOLD_MAX_LIFETIME, default 30m, or HOLD_DURATION when longer)
+	HoldMaxLifetime time.Duration
+	// MaxAttemptsPerHold bounds the hold's payments that got a checkout
+	// page, 1 to 20 (D7; also limits card testing).
+	// (PAYMENT_MAX_ATTEMPTS_PER_HOLD, default 3)
+	MaxAttemptsPerHold int
+	// MaxRowsPerHold bounds all of a hold's payment rows, with a page or
+	// not, from MaxAttemptsPerHold to 100: payments failed before their
+	// page aren't attempts, and this keeps their number finite.
+	// (PAYMENT_MAX_ROWS_PER_HOLD, default 10)
+	MaxRowsPerHold int
+}
+
+// The bounds of the payment settings.
+const (
+	minHoldPaymentExtension = time.Minute
+	maxHoldMaxLifetime      = 2 * time.Hour
+	maxPaymentAttempts      = 20
+	maxPaymentRows          = 100
+	defaultProviderURL      = "http://localhost:8090"
+	defaultHoldMaxLifetime  = 30 * time.Minute
+)
+
+// PaymentProviderTimeout bounds one call to the payment provider
+// (PaymentsConfig.ProviderTimeout).
+const PaymentProviderTimeout = 5 * time.Second
+
+// providerTimeoutMargin is how much longer than PaymentProviderTimeout
+// REQUEST_TIMEOUT must be: the time POST /payments spends before and
+// after the provider call (its transaction, storing the checkout URL)
+// and writing the 503.
+const providerTimeoutMargin = 2 * time.Second
 
 // The bounds of HOLD_DURATION: under a minute, a fan can't finish paying;
 // over an hour, a fan who walked away keeps seats from everyone else.
@@ -430,8 +491,81 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("HOLD_SPIN_LIMIT's count must be between 1 and %d, got %d", maxHoldSpinLimit, n))
 	}
 
+	// Payments.
+	cfg.Payments.ProviderURL = strings.TrimRight(os.Getenv("PAYMENT_PROVIDER_URL"), "/")
+	providerURLSet := cfg.Payments.ProviderURL != ""
+	if !providerURLSet {
+		if cfg.Env == "production" {
+			errs = append(errs, errors.New("PAYMENT_PROVIDER_URL is required in production (ENV=production)"))
+		}
+		cfg.Payments.ProviderURL = defaultProviderURL
+	} else if u, err := url.Parse(cfg.Payments.ProviderURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must be an http or https URL"))
+	} else if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		// The client appends paths to it: a query or fragment would
+		// swallow them, and credentials belong in PAYMENT_PROVIDER_API_KEY.
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"))
+	} else if u.Scheme != "https" && cfg.Env == "production" {
+		// The API key travels in every call.
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must be an https URL in production (ENV=production)"))
+	}
+	cfg.Payments.ProviderAPIKey = os.Getenv("PAYMENT_PROVIDER_API_KEY")
+	switch {
+	case cfg.Payments.ProviderAPIKey != "" && !httpguts.ValidHeaderFieldValue(cfg.Payments.ProviderAPIKey):
+		// It travels in the Authorization header: a stray \r or \n (a
+		// copied line ending) would fail every call. The key itself is
+		// never in the message.
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header (a line break?)"))
+	case cfg.Payments.ProviderAPIKey != "":
+	case cfg.Env == "production":
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY is required in production (ENV=production)"))
+	case providerURLSet:
+		// A provider chosen on purpose without its key would refuse every
+		// payment: a mistake, in every environment.
+		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set"))
+	}
+	cfg.Payments.ProviderTimeout = PaymentProviderTimeout
+	cfg.Payments.HoldExtension = getDuration(&errs, "HOLD_PAYMENT_EXTENSION", "5m")
+	// HOLD_MAX_LIFETIME defaults to 30m, or HOLD_DURATION when that is
+	// longer (a valid one only), so a long HOLD_DURATION alone is still a
+	// valid setting.
+	lifetimeDefault := defaultHoldMaxLifetime
+	if holdDurationValid && cfg.Holds.Duration > lifetimeDefault {
+		lifetimeDefault = cfg.Holds.Duration
+	}
+	cfg.Payments.HoldMaxLifetime = getDuration(&errs, "HOLD_MAX_LIFETIME", lifetimeDefault.String())
+	if d := cfg.Payments.HoldExtension; d != 0 && d < minHoldPaymentExtension {
+		errs = append(errs, fmt.Errorf("HOLD_PAYMENT_EXTENSION must be at least %s, got %s", minHoldPaymentExtension, d))
+	}
+	// Separate checks, so every problem is reported together.
+	if d := cfg.Payments.HoldMaxLifetime; d != 0 {
+		if d > maxHoldMaxLifetime {
+			errs = append(errs, fmt.Errorf("HOLD_MAX_LIFETIME must be at most %s, got %s", maxHoldMaxLifetime, d))
+		}
+		if holdDurationValid && d < cfg.Holds.Duration {
+			errs = append(errs, fmt.Errorf("HOLD_MAX_LIFETIME (%s) must be at least HOLD_DURATION (%s)", d, cfg.Holds.Duration))
+		}
+		if cfg.Payments.HoldExtension > d {
+			errs = append(errs, fmt.Errorf("HOLD_PAYMENT_EXTENSION (%s) must not be longer than HOLD_MAX_LIFETIME (%s)", cfg.Payments.HoldExtension, d))
+		}
+	}
+	cfg.Payments.MaxAttemptsPerHold = getPositiveInt(&errs, "PAYMENT_MAX_ATTEMPTS_PER_HOLD", 3)
+	if n := cfg.Payments.MaxAttemptsPerHold; n > maxPaymentAttempts {
+		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ATTEMPTS_PER_HOLD must be between 1 and %d, got %d", maxPaymentAttempts, n))
+	}
+	cfg.Payments.MaxRowsPerHold = getPositiveInt(&errs, "PAYMENT_MAX_ROWS_PER_HOLD", 10)
+	if n := cfg.Payments.MaxRowsPerHold; n > maxPaymentRows {
+		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ROWS_PER_HOLD must be between 1 and %d, got %d", maxPaymentRows, n))
+	} else if n >= 1 && n < cfg.Payments.MaxAttemptsPerHold {
+		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ROWS_PER_HOLD (%d) must be at least PAYMENT_MAX_ATTEMPTS_PER_HOLD (%d)", n, cfg.Payments.MaxAttemptsPerHold))
+	}
+
 	// REQUEST_TIMEOUT: optional, a duration like "10s".
 	cfg.RequestTimeout = getRequestTimeout(&errs, getEnv("REQUEST_TIMEOUT", "10s"))
+	if min := PaymentProviderTimeout + providerTimeoutMargin; cfg.RequestTimeout > 0 && cfg.RequestTimeout <= min {
+		errs = append(errs, fmt.Errorf("REQUEST_TIMEOUT must be longer than %s (the payment provider's %s timeout plus %s), got %s",
+			min, PaymentProviderTimeout, providerTimeoutMargin, cfg.RequestTimeout))
+	}
 
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))

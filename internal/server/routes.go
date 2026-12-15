@@ -63,5 +63,15 @@ func registerRoutes(r chi.Router, deps Deps) {
 			r.With(holdChanges).Patch("/holds/{hold_id}", deps.Holds.UpdateHold)
 			r.Delete("/holds/{hold_id}", deps.Holds.ReleaseHold)
 		})
+
+		// Payments (docs/api-design.md, Step 5 design): the logged-in fan's
+		// own; another fan's payment answers 404. The per-user bucket of
+		// POST /payments (RATE_LIMIT_PAYMENTS, D13) comes with build step 7;
+		// until then the per-client limit applies.
+		r.Group(func(r chi.Router) {
+			r.Use(deps.Sessions.RequireUser)
+			r.Post("/payments", deps.Payments.StartPayment)
+			r.Get("/payments/{payment_id}", deps.Payments.GetPayment)
+		})
 	})
 }

@@ -1,0 +1,162 @@
+package checkout
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+)
+
+// eventCancelled is a cancelled event's events.event_status.
+const eventCancelled = "cancelled"
+
+// Payment statuses (the payments.payment_status column; Step 5 design D4).
+const (
+	paymentPending   = "pending"
+	paymentSucceeded = "succeeded"
+	paymentFailed    = "failed"
+	paymentRefunded  = "refunded"
+)
+
+// paymentRow is a payment as stored.
+type paymentRow struct {
+	ID               int64
+	HoldID           int64
+	Reference        string // provider_payment_id: our own pay_<random>
+	AmountCents      int64
+	Currency         string
+	Status           string
+	CheckoutURL      *string
+	SessionExpiresAt *time.Time
+	CreatedAt        time.Time
+}
+
+// lockLivePayment locks the hold's pending or succeeded payment, ok false
+// when it has none. Called after the hold's lock.
+func (r *Repository) lockLivePayment(ctx context.Context, holdID int64) (paymentRow, bool, error) {
+	row, err := r.q.LockLivePayment(ctx, holdID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return paymentRow{}, false, nil
+	}
+	if err != nil {
+		return paymentRow{}, false, fmt.Errorf("lock live payment: %w", err)
+	}
+	return paymentRow{
+		ID: row.PaymentID, HoldID: row.HoldID, Reference: row.ProviderPaymentID, AmountCents: row.AmountCents,
+		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
+		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt,
+	}, true, nil
+}
+
+// holdPaymentCounts counts the hold's payments: attempts (those that got a
+// checkout page) and rows (all of them).
+func (r *Repository) holdPaymentCounts(ctx context.Context, holdID int64) (attempts, rows int, err error) {
+	n, err := r.q.CountHoldPayments(ctx, holdID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count hold payments: %w", err)
+	}
+	return int(n.Attempts), int(n.PaymentRows), nil
+}
+
+// failUnstartedHoldPayments fails the hold's payments still pending
+// without a page (the expiry worker, expiring the hold), and says how many.
+func (r *Repository) failUnstartedHoldPayments(ctx context.Context, holdID int64) (int64, error) {
+	n, err := r.q.FailUnstartedHoldPayments(ctx, holdID)
+	if err != nil {
+		return 0, fmt.Errorf("fail unstarted payments of hold %d: %w", holdID, err)
+	}
+	return n, nil
+}
+
+// failUnstartedPayment marks the payment failed if it is still pending
+// without a checkout page; ok false when it wasn't (it has a page now, or
+// was settled).
+func (r *Repository) failUnstartedPayment(ctx context.Context, paymentID int64) (bool, error) {
+	n, err := r.q.FailUnstartedPayment(ctx, paymentID)
+	if err != nil {
+		return false, fmt.Errorf("fail unstarted payment: %w", err)
+	}
+	return n == 1, nil
+}
+
+// holdAmountCents is what a payment for the locked hold would charge.
+func (r *Repository) holdAmountCents(ctx context.Context, holdID int64) (int64, error) {
+	cents, err := r.q.HoldAmountCents(ctx, &holdID)
+	if err != nil {
+		return 0, fmt.Errorf("hold amount: %w", err)
+	}
+	return cents, nil
+}
+
+// extendHoldForPayment extends a locked active hold for its payment and
+// returns its new expires_at (ExtendHoldForPayment).
+func (r *Repository) extendHoldForPayment(ctx context.Context, holdID int64, extension, maxLifetime time.Duration) (time.Time, error) {
+	expiresAt, err := r.q.ExtendHoldForPayment(ctx, db.ExtendHoldForPaymentParams{
+		HoldID: holdID, ExtensionMs: extension.Milliseconds(), MaxLifetimeMs: maxLifetime.Milliseconds(),
+	})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("extend hold for payment: %w", err)
+	}
+	return expiresAt, nil
+}
+
+// newPayment is what createPayment stores.
+type newPayment struct {
+	UserID, HoldID   int64
+	Reference        string
+	Currency         string
+	SessionExpiresAt time.Time
+	ProviderName     string
+}
+
+// createPayment inserts a pending payment for a locked hold, its amount
+// the hold's held prices.
+func (r *Repository) createPayment(ctx context.Context, p newPayment) (paymentRow, error) {
+	expires := p.SessionExpiresAt
+	row, err := r.q.CreatePayment(ctx, db.CreatePaymentParams{
+		UserID: p.UserID, HoldID: p.HoldID, Reference: p.Reference, Currency: p.Currency,
+		SessionExpiresAt: &expires, ProviderName: p.ProviderName,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return paymentRow{}, fmt.Errorf("create payment: the payment provider %q isn't in payment_providers", p.ProviderName)
+	}
+	if err != nil {
+		return paymentRow{}, fmt.Errorf("create payment: %w", err)
+	}
+	return paymentRow{
+		ID: row.PaymentID, HoldID: p.HoldID, Reference: p.Reference, AmountCents: row.AmountCents,
+		Currency: p.Currency, Status: paymentPending, SessionExpiresAt: &expires, CreatedAt: row.CreatedAt,
+	}, nil
+}
+
+// setCheckoutURL records the provider's checkout page while the payment
+// is pending without one; ok false otherwise (another call stored its page
+// first, or the payment was failed meanwhile).
+func (r *Repository) setCheckoutURL(ctx context.Context, paymentID int64, url string) (bool, error) {
+	n, err := r.q.SetPaymentCheckoutURL(ctx, db.SetPaymentCheckoutURLParams{PaymentID: paymentID, CheckoutUrl: &url})
+	if err != nil {
+		return false, fmt.Errorf("set checkout url: %w", err)
+	}
+	return n == 1, nil
+}
+
+// payment reads one of the fan's payments, ok false when it doesn't exist
+// or is another fan's.
+func (r *Repository) payment(ctx context.Context, paymentID, userID int64) (paymentRow, bool, error) {
+	row, err := r.q.GetPayment(ctx, db.GetPaymentParams{PaymentID: paymentID, UserID: userID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return paymentRow{}, false, nil
+	}
+	if err != nil {
+		return paymentRow{}, false, fmt.Errorf("get payment: %w", err)
+	}
+	return paymentRow{
+		ID: row.PaymentID, HoldID: row.HoldID, Reference: row.ProviderPaymentID, AmountCents: row.AmountCents,
+		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
+		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt,
+	}, true, nil
+}

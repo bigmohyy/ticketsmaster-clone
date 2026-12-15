@@ -43,12 +43,13 @@ const (
 // DeliveryPolicy is how events are sent and retried (decided 2026-12-14,
 // (e); a time cutoff since the first review): an event is retried for
 // RetryWindow from when it was first due, waiting RetryBase after the first
-// failure and doubling, each wait at most RetryMax, ±20% jitter, then
-// exhausted; each attempt takes at most Timeout. The endpoint is disabled
+// failure and doubling, each wait at most RetryMax, jitter shortening
+// it by up to 20% (never lengthening it: polish round), then exhausted; each attempt takes at most Timeout. The endpoint is disabled
 // at the first failed delivery more than DisableAfter after the first
 // failure since its last success (second review: measured time, not a
-// count; DisableAfter < RetryWindow, so a failing event always gets
-// there), and enabled again only by hand (POST /endpoint/enable, or a
+// count; DisableAfter is at most RetryWindow − RetryMax, and no wait is
+// longer than RetryMax, so a failing event always gets there before its
+// window ends), and enabled again only by hand (POST /endpoint/enable, or a
 // restart).
 type DeliveryPolicy struct {
 	RetryWindow  time.Duration
@@ -370,12 +371,14 @@ func (d *Deliverer) record(ctx context.Context, ev fpdb.ClaimDueEventRow, out ou
 }
 
 // backoff is the wait after the attempt-th failed attempt: RetryBase
-// doubled attempt-1 times, at most RetryMax, then ±20% jitter.
+// doubled attempt-1 times, at most RetryMax, then jitter that only
+// shortens it: a random wait in (0.8 × wait, wait], so no wait is ever
+// longer than RetryMax, which LoadConfig's bound on DisableAfter relies on.
 func (d *Deliverer) backoff(attempt int) time.Duration {
 	wait := d.policy.RetryBase
 	for i := 1; i < attempt && wait < d.policy.RetryMax; i++ {
 		wait *= 2
 	}
 	wait = min(wait, d.policy.RetryMax)
-	return time.Duration(float64(wait) * (0.8 + 0.4*d.jitter()))
+	return time.Duration(float64(wait) * (1 - 0.2*d.jitter()))
 }

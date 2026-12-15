@@ -116,9 +116,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	// A failing event retries until its window ends, so with the disable
 	// time inside the window it always reaches it: a failing run ends in a
 	// success (failing_since cleared) or a disable, never a leftover count.
-	if cfg.Delivery.DisableAfter >= cfg.Delivery.RetryWindow {
-		errs = append(errs, fmt.Errorf("FAKEPAY_DISABLE_AFTER (%s) must be shorter than FAKEPAY_RETRY_WINDOW (%s)",
-			cfg.Delivery.DisableAfter, cfg.Delivery.RetryWindow))
+	// At least one longest wait (RetryMax) before the window's end, so the
+	// disable doesn't hang on the window's very last attempt.
+	if latest := cfg.Delivery.RetryWindow - cfg.Delivery.RetryMax; cfg.Delivery.DisableAfter > latest {
+		errs = append(errs, fmt.Errorf("FAKEPAY_DISABLE_AFTER (%s) must be at most FAKEPAY_RETRY_WINDOW (%s) minus FAKEPAY_RETRY_MAX (%s)",
+			cfg.Delivery.DisableAfter, cfg.Delivery.RetryWindow, cfg.Delivery.RetryMax))
 	}
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))

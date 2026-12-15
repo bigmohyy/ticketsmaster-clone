@@ -18,6 +18,9 @@ SET
   failing_since = NULL;
 
 -- name: GetEndpointDisabled :one
+-- GetEndpointDisabled reports whether the endpoint is disabled: POST
+-- /events/{id}/resend answers 409 endpoint_disabled then, instead of
+-- queueing an event that would wait unsent until its window ends.
 SELECT
   disabled
 FROM

@@ -67,6 +67,12 @@ func testDeps(db Pinger) Deps {
 		panic(err)
 	}
 	deps.Holds = checkout.NewHandler(holds)
+	payments, err := checkout.NewPayments(checkout.NewRepository(nil), checkout.NewHTTPProvider("fakepay", "http://provider.invalid", "", time.Second), nil,
+		checkout.PaymentPolicy{HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10})
+	if err != nil {
+		panic(err)
+	}
+	deps.Payments = checkout.NewPaymentsHandler(payments)
 	return deps
 }
 

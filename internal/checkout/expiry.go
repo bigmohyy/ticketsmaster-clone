@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -201,15 +202,16 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 // longer than the lock timeout, returns lock_not_available (isLockTimeout).
 func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired bool, err error) {
 	var (
-		eventID int64
-		tickets []ticketInSection
+		eventID   int64
+		tickets   []ticketInSection
+		unstarted int64 // payments failed without a page, logged after the commit
 	)
 	lockTimeout, err := lockTimeoutSetting(e.lockTimeout)
 	if err != nil {
 		return 0, false, err
 	}
 	err = inTxRetrying(ctx, e.repo, func(tx *Repository) error {
-		tickets, expired = nil, false // a retry starts over
+		tickets, expired, unstarted = nil, false, 0 // a retry starts over
 		if err := tx.q.SetLocalLockTimeout(ctx, lockTimeout); err != nil {
 			return fmt.Errorf("set lock timeout: %w", err)
 		}
@@ -218,6 +220,12 @@ func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired 
 			return err
 		}
 		if err := tx.endHold(ctx, holdID, statusExpired); err != nil {
+			return err
+		}
+		// Payments that never got a page can't start any more: failed
+		// with the hold, before its tickets (hold → payment → tickets).
+		// One with a page is left for its webhook (build step 5, D9).
+		if unstarted, err = tx.failUnstartedHoldPayments(ctx, holdID); err != nil {
 			return err
 		}
 		if tickets, err = tx.freeAllHoldTickets(ctx, holdID); err != nil {
@@ -230,6 +238,9 @@ func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired 
 		return 0, false, err
 	}
 	if expired {
+		if unstarted > 0 {
+			slog.InfoContext(ctx, "expired a hold whose payment never opened its checkout page; the payment failed", "hold_id", holdID, "payments", unstarted)
+		}
 		e.seats.forget(ctx, eventID, tickets)
 	}
 	return len(tickets), expired, nil

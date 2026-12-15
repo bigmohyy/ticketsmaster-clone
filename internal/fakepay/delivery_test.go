@@ -116,7 +116,7 @@ func elapse(t *testing.T, tx pgx.Tx, endpointID int64, by time.Duration) {
 }
 
 // deliverySetup is a merchant, a service and a deliverer on an endpoint
-// sending to it, the jitter fixed at its middle (no change), the signing
+// sending to it, the jitter fixed at zero (the full wait), the signing
 // clock controlled by the test.
 func deliverySetup(t *testing.T) (*merchant, *Service, *Deliverer, pgx.Tx, *time.Time) {
 	t.Helper()
@@ -128,7 +128,7 @@ func deliverySetup(t *testing.T) (*merchant, *Service, *Deliverer, pgx.Tx, *time
 	d := NewDeliverer(tx, s.endpointID, testPolicy)
 	clock := time.Now()
 	d.now = func() time.Time { return clock }
-	d.jitter = func() float64 { return 0.5 }
+	d.jitter = func() float64 { return 0 }
 	return m, s, d, tx, &clock
 }
 
@@ -196,7 +196,7 @@ func TestDeliverySignsAndDelivers(t *testing.T) {
 }
 
 // A failure (a non-2xx, a redirect: never followed) is retried after the
-// backoff, 1 s then 2 s (the jitter at its middle), each attempt signed
+// backoff, 1 s then 2 s (the jitter at zero), each attempt signed
 // afresh with the same event ID, for as long as the retry window lasts
 // (decided in review: a time cutoff, not a number of attempts): a wait
 // that would end past the window is cut to the window's end, for a last
@@ -287,7 +287,7 @@ func TestDeliveryWindowStopsUnrecordedAttempts(t *testing.T) {
 }
 
 // The backoff doubles from RetryBase up to RetryMax (2 minutes by
-// default), ±20% jitter.
+// default), and jitter only shortens it, by up to 20% (polish round).
 func TestBackoff(t *testing.T) {
 	d := &Deliverer{policy: DeliveryPolicy{RetryBase: time.Second, RetryMax: 2 * time.Minute}}
 	for _, tc := range []struct {
@@ -295,13 +295,33 @@ func TestBackoff(t *testing.T) {
 		jitter  float64
 		want    time.Duration
 	}{
-		{1, 0.5, time.Second}, {2, 0.5, 2 * time.Second}, {4, 0.5, 8 * time.Second},
-		{7, 0.5, 64 * time.Second}, {8, 0.5, 2 * time.Minute}, {30, 0.5, 2 * time.Minute},
-		{1, 0, 800 * time.Millisecond}, {1, 0.999999, 1200 * time.Millisecond},
+		{1, 0, time.Second}, {2, 0, 2 * time.Second}, {4, 0, 8 * time.Second},
+		{7, 0, 64 * time.Second}, {8, 0, 2 * time.Minute}, {30, 0, 2 * time.Minute},
+		{1, 0.5, 900 * time.Millisecond}, {1, 0.999999, 800 * time.Millisecond},
+		{8, 0.999999, 96 * time.Second},
 	} {
 		d.jitter = func() float64 { return tc.jitter }
 		if got := d.backoff(tc.attempt); got.Round(time.Millisecond) != tc.want {
 			t.Errorf("backoff(%d) with jitter %v = %s, want %s", tc.attempt, tc.jitter, got, tc.want)
+		}
+	}
+}
+
+// No wait is ever longer than RetryMax, whatever the attempt and the
+// jitter: at the cap a wait is random in [0.8 × RetryMax, RetryMax]. The
+// bound DisableAfter ≤ RetryWindow − RetryMax relies on it (polish round).
+func TestBackoffNeverExceedsRetryMax(t *testing.T) {
+	d := &Deliverer{policy: defaultPolicy}
+	for _, j := range []float64{0, 1e-9, 0.25, 0.5, 0.75, 0.999999999} {
+		d.jitter = func() float64 { return j }
+		for attempt := 1; attempt <= 40; attempt++ {
+			got := d.backoff(attempt)
+			if got > defaultPolicy.RetryMax || got <= 0 {
+				t.Fatalf("backoff(%d) with jitter %v = %s; want in (0, %s]", attempt, j, got, defaultPolicy.RetryMax)
+			}
+			if attempt >= 8 && got < defaultPolicy.RetryMax*8/10 {
+				t.Errorf("backoff(%d) with jitter %v = %s; want at least 0.8 × %s at the cap", attempt, j, got, defaultPolicy.RetryMax)
+			}
 		}
 	}
 }
@@ -385,10 +405,38 @@ func TestEndpointDisabledAfterFailingForDisableAfter(t *testing.T) {
 // delivery is always disabled, at the first failed retry more than
 // DisableAfter after its first failure, while its event is still inside
 // its window (time passes by elapse). The review's call 1.
+//
+// Also with DisableAfter at its bound (RetryWindow − RetryMax, 8 min) and
+// the jitter at both ends (the full wait, the shortest): the endpoint is
+// still disabled before the event's window ends (polish round).
 func TestFailingEndpointIsDisabledAtTheFirstRetryAfterDisableAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disableAfter time.Duration
+		jitter       float64
+	}{
+		{"default, full waits", defaultPolicy.DisableAfter, 0},
+		{"default, shortest waits", defaultPolicy.DisableAfter, 0.999999},
+		{"at the bound, full waits", defaultPolicy.RetryWindow - defaultPolicy.RetryMax, 0},
+		{"at the bound, shortest waits", defaultPolicy.RetryWindow - defaultPolicy.RetryMax, 0.999999},
+		{"at the bound, middle waits", defaultPolicy.RetryWindow - defaultPolicy.RetryMax, 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failUntilDisabled(t, tc.disableAfter, tc.jitter)
+		})
+	}
+}
+
+// failUntilDisabled sends one event to an endpoint failing every delivery,
+// with the default waits and the given DisableAfter and jitter, until the
+// endpoint is disabled; time passes by elapse.
+func failUntilDisabled(t *testing.T, disableAfter time.Duration, jitter float64) {
+	t.Helper()
 	m, s, d, tx, _ := deliverySetup(t)
 	d.policy, s.retryWindow = defaultPolicy, defaultPolicy.RetryWindow
+	d.policy.DisableAfter = disableAfter
 	d.policy.Timeout = testPolicy.Timeout // the waits are the defaults'; a run's deadline fits the tests'
+	d.jitter = func() float64 { return jitter }
 	m.set(http.StatusServiceUnavailable)
 	session := paidSession(t, s, "pay_disable", Knobs{})
 	var elapsed time.Duration
@@ -405,15 +453,18 @@ func TestFailingEndpointIsDisabledAtTheFirstRetryAfterDisableAfter(t *testing.T)
 			t.Fatal(err)
 		}
 		ev := events(t, tx, session.ID)[0]
-		if disabled != (elapsed > defaultPolicy.DisableAfter) {
+		if disabled != (elapsed > disableAfter) {
 			t.Fatalf("attempt %d, %s after the first failure: disabled %v; want disabled exactly once past %s",
-				attempt, elapsed, disabled, defaultPolicy.DisableAfter)
+				attempt, elapsed, disabled, disableAfter)
 		}
 		if disabled {
-			if ev.Status != "pending" || result.Retrying != 1 {
-				t.Errorf("disabled at %s: the event %+v, %+v; want it still retrying inside its window", elapsed, ev, result)
+			if ev.Status != "pending" || result.Retrying != 1 || elapsed >= defaultPolicy.RetryWindow {
+				t.Errorf("disabled at %s: the event %+v, %+v; want it still retrying inside its %s window", elapsed, ev, result, defaultPolicy.RetryWindow)
 			}
 			return
+		}
+		if ev.DueIn > defaultPolicy.RetryMax {
+			t.Fatalf("attempt %d: the next wait %s; want at most RetryMax %s", attempt, ev.DueIn, defaultPolicy.RetryMax)
 		}
 		elapse(t, tx, s.endpointID, ev.DueIn)
 		elapsed += ev.DueIn

@@ -259,6 +259,26 @@ func run() error {
 		return err
 	}
 
+	// Payments (step 5): the provider is fakepay's merchant API, its row in
+	// payment_providers "fakepay". Without an API key (allowed only with
+	// the default URL, outside production) fakepay refuses every session:
+	// said once, here.
+	if cfg.Payments.ProviderAPIKey == "" {
+		logger.Warn("PAYMENT_PROVIDER_API_KEY is empty: the payment provider will refuse every checkout session; set it to fakepay's FAKEPAY_API_KEY")
+	}
+	// POST /payments expires a hold it finds past its expiry, so it clears
+	// the seat cache like the holds do.
+	payments, err := checkout.NewPayments(checkout.NewRepository(pool),
+		checkout.NewHTTPProvider("fakepay", cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, cfg.Payments.ProviderTimeout),
+		seatCache,
+		checkout.PaymentPolicy{
+			HoldExtension: cfg.Payments.HoldExtension, HoldMaxLifetime: cfg.Payments.HoldMaxLifetime,
+			MaxAttemptsPerHold: cfg.Payments.MaxAttemptsPerHold, MaxRowsPerHold: cfg.Payments.MaxRowsPerHold,
+		})
+	if err != nil {
+		return err
+	}
+
 	// The event page's data, kept in this server's memory for a second
 	// (decided 2026-11-27, after review): its five queries run about once a
 	// second per event, however many fans load the page. The hold terms
@@ -325,6 +345,7 @@ func run() error {
 			}, time.Now)),
 			Auth:     auth.NewHandler(authService),
 			Holds:    checkout.NewHandler(holds),
+			Payments: checkout.NewPaymentsHandler(payments),
 			Sessions: auth.NewMiddleware(sessions),
 		}),
 

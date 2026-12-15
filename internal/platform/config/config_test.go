@@ -27,6 +27,8 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"LOGIN_LOCKOUT_FAILURES", "LOGIN_LOCKOUT_DURATION", "LOGIN_CHALLENGE_FAILURES", "LOGIN_CHALLENGE_WINDOW",
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
 		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD", "HOLD_SPIN_LIMIT",
+		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
+		"PAYMENT_MAX_ROWS_PER_HOLD",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -70,8 +72,10 @@ func TestLoadLogLevel(t *testing.T) {
 		{"development", "error", slog.LevelError},
 	}
 	for _, tt := range tests {
-		// A production config needs the session token secret.
-		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL, "SESSION_TOKEN_SECRET": testKeySecret})
+		// A production config needs the session token secret and the
+		// payment provider.
+		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL, "SESSION_TOKEN_SECRET": testKeySecret,
+			"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 
 		cfg, err := Load()
 		if err != nil {
@@ -300,7 +304,7 @@ func TestLoadCORSMaxAge(t *testing.T) {
 }
 
 func TestLoadRequestTimeout(t *testing.T) {
-	for raw, want := range map[string]time.Duration{"": 10 * time.Second, "500ms": 500 * time.Millisecond, "14s": 14 * time.Second} {
+	for raw, want := range map[string]time.Duration{"": 10 * time.Second, "7001ms": 7001 * time.Millisecond, "14s": 14 * time.Second} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
 		cfg, err := Load()
 		if err != nil {
@@ -311,8 +315,9 @@ func TestLoadRequestTimeout(t *testing.T) {
 		}
 	}
 
-	// 15s and more would reach the server's WriteTimeout.
-	for _, raw := range []string{"0s", "-1s", "15s", "1m", "10", "soon"} {
+	// 15s and more would reach the server's WriteTimeout; 7s and less
+	// leaves no room past the payment provider's 5s timeout.
+	for _, raw := range []string{"0s", "-1s", "500ms", "7s", "15s", "1m", "10", "soon"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
 			t.Errorf("REQUEST_TIMEOUT=%s: err = %v, want a REQUEST_TIMEOUT error", raw, err)
@@ -598,7 +603,8 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 		"not base64":             {"development", "not base64 at all!!", "SESSION_TOKEN_SECRET must be at least 32", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": tt.env, "SESSION_TOKEN_SECRET": tt.secret})
+			setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": tt.env, "SESSION_TOKEN_SECRET": tt.secret,
+				"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 			cfg, err := Load()
 			switch {
 			case tt.wantErr != "":
@@ -652,6 +658,109 @@ func TestLoadWorker(t *testing.T) {
 	for _, want := range []string{"ENV must be", "DATABASE_URL is required", "REDIS_URL is invalid", "LOG_LEVEL must be"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("LoadWorker err %v, want it to report %q", err, want)
+		}
+	}
+}
+
+// The payment settings (Step 5 design 5.6): their defaults; the provider's
+// URL and API key required in production only (elsewhere fakepay on this
+// machine, and an empty key allowed); the bounds of each, reported
+// together.
+func TestLoadPayments(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	cfg, err := Load()
+	want := PaymentsConfig{ProviderURL: "http://localhost:8090", ProviderTimeout: 5 * time.Second, HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10}
+	if err != nil || cfg.Payments != want {
+		t.Fatalf("defaults: %+v, %v; want %+v", cfg.Payments, err, want)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example/", "PAYMENT_PROVIDER_API_KEY": "k",
+		"HOLD_PAYMENT_EXTENSION": "1m", "HOLD_MAX_LIFETIME": "2h", "PAYMENT_MAX_ATTEMPTS_PER_HOLD": "20", "PAYMENT_MAX_ROWS_PER_HOLD": "25"})
+	cfg, err = Load()
+	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25}
+	if err != nil || cfg.Payments != want {
+		t.Errorf("the bounds: %+v, %v; want %+v", cfg.Payments, err, want)
+	}
+
+	// HOLD_MAX_LIFETIME's default follows a longer HOLD_DURATION.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "1h"})
+	if cfg, err := Load(); err != nil || cfg.Payments.HoldMaxLifetime != time.Hour {
+		t.Errorf("HOLD_DURATION=1h alone: max lifetime %s, %v; want 1h", cfg.Payments.HoldMaxLifetime, err)
+	}
+
+	// A key the Authorization header can't carry (a copied line ending, a
+	// DEL) is refused at startup, in every environment, without repeating it.
+	for _, key := range []string{"k-secret\r", "k-secret\n", "k-sec\x7fret"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header") {
+			t.Errorf("key %q: %v; want refused", key, err)
+		} else if strings.Contains(err.Error(), "k-sec") {
+			t.Errorf("key %q: the error repeats the key: %v", key, err)
+		}
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k with spaces\tand a tab"})
+	if _, err := Load(); err != nil {
+		t.Errorf("a key with a space and a tab (valid in a header): %v; want accepted", err)
+	}
+
+	setEnv(t, map[string]string{"ENV": "production", "DATABASE_URL": validURL})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_URL is required in production") ||
+		!strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required in production") {
+		t.Errorf("production without them: %v; want both required", err)
+	}
+
+	for _, tc := range []struct {
+		vars map[string]string
+		want string
+	}{
+		{map[string]string{"PAYMENT_PROVIDER_URL": "ftp://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an http or https URL"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an http or https URL"},
+		{map[string]string{"ENV": "production", "PAYMENT_PROVIDER_URL": "https://", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an http or https URL"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https:///sessions", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an http or https URL"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://:443", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an http or https URL"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://user:pw@pay.example", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://pay.example/api?x=1", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://pay.example/api?", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"},
+		{map[string]string{"PAYMENT_PROVIDER_URL": "https://pay.example/api#top", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"},
+		{map[string]string{"PAYMENT_MAX_ROWS_PER_HOLD": "101"}, "PAYMENT_MAX_ROWS_PER_HOLD must be between 1 and 100, got 101"},
+		{map[string]string{"PAYMENT_MAX_ROWS_PER_HOLD": "0"}, "PAYMENT_MAX_ROWS_PER_HOLD"},
+		{map[string]string{"PAYMENT_MAX_ROWS_PER_HOLD": "2"}, "PAYMENT_MAX_ROWS_PER_HOLD (2) must be at least PAYMENT_MAX_ATTEMPTS_PER_HOLD (3)"},
+		// A URL set on purpose needs its key, in every environment.
+		{map[string]string{"PAYMENT_PROVIDER_URL": "http://localhost:8090"}, "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set"},
+		{map[string]string{"ENV": "production", "PAYMENT_PROVIDER_URL": "http://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"}, "PAYMENT_PROVIDER_URL must be an https URL in production"},
+		{map[string]string{"HOLD_PAYMENT_EXTENSION": "59s"}, "HOLD_PAYMENT_EXTENSION must be at least 1m0s"},
+		{map[string]string{"HOLD_MAX_LIFETIME": "2h1m"}, "HOLD_MAX_LIFETIME must be at most 2h0m0s"},
+		{map[string]string{"HOLD_MAX_LIFETIME": "9m"}, "HOLD_MAX_LIFETIME (9m0s) must be at least HOLD_DURATION (10m0s)"},
+		{map[string]string{"HOLD_DURATION": "1h", "HOLD_MAX_LIFETIME": "45m"}, "HOLD_MAX_LIFETIME (45m0s) must be at least HOLD_DURATION (1h0m0s)"},
+		{map[string]string{"HOLD_DURATION": "5m", "HOLD_MAX_LIFETIME": "10m", "HOLD_PAYMENT_EXTENSION": "11m"}, "HOLD_PAYMENT_EXTENSION (11m0s) must not be longer than HOLD_MAX_LIFETIME (10m0s)"},
+		{map[string]string{"PAYMENT_MAX_ATTEMPTS_PER_HOLD": "21"}, "PAYMENT_MAX_ATTEMPTS_PER_HOLD must be between 1 and 20, got 21"},
+		{map[string]string{"PAYMENT_MAX_ATTEMPTS_PER_HOLD": "0"}, "PAYMENT_MAX_ATTEMPTS_PER_HOLD"},
+	} {
+		tc.vars["DATABASE_URL"] = validURL
+		setEnv(t, tc.vars)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v; want %q", tc.vars, err, tc.want)
+		}
+	}
+
+	// The lifetime's problems are reported together, not the first only.
+	for _, tc := range []struct {
+		vars map[string]string
+		want []string
+	}{
+		{map[string]string{"HOLD_MAX_LIFETIME": "3h", "HOLD_PAYMENT_EXTENSION": "4h"},
+			[]string{"HOLD_MAX_LIFETIME must be at most 2h0m0s", "HOLD_PAYMENT_EXTENSION (4h0m0s) must not be longer than HOLD_MAX_LIFETIME (3h0m0s)"}},
+		{map[string]string{"HOLD_DURATION": "1h", "HOLD_MAX_LIFETIME": "45m", "HOLD_PAYMENT_EXTENSION": "50m"},
+			[]string{"HOLD_MAX_LIFETIME (45m0s) must be at least HOLD_DURATION (1h0m0s)", "HOLD_PAYMENT_EXTENSION (50m0s) must not be longer than HOLD_MAX_LIFETIME (45m0s)"}},
+	} {
+		tc.vars["DATABASE_URL"] = validURL
+		setEnv(t, tc.vars)
+		_, err := Load()
+		for _, want := range tc.want {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%v: %v; want %q among them", tc.vars, err, want)
+			}
 		}
 	}
 }

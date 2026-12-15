@@ -386,6 +386,9 @@ WHERE
   id = $1
 `
 
+// GetEndpointDisabled reports whether the endpoint is disabled: POST
+// /events/{id}/resend answers 409 endpoint_disabled then, instead of
+// queueing an event that would wait unsent until its window ends.
 func (q *Queries) GetEndpointDisabled(ctx context.Context, id int64) (bool, error) {
 	row := q.db.QueryRow(ctx, getEndpointDisabled, id)
 	var disabled bool

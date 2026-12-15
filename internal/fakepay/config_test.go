@@ -74,7 +74,7 @@ func TestLoadConfigReportsEveryProblem(t *testing.T) {
 	}
 }
 
-// FAKEPAY_DISABLE_AFTER must be shorter than FAKEPAY_RETRY_WINDOW (second
+// FAKEPAY_DISABLE_AFTER must be at most FAKEPAY_RETRY_WINDOW minus FAKEPAY_RETRY_MAX (second
 // review, call 1): a failing event retries until its window ends, so it
 // always reaches the disable time, and a failing run always ends in a
 // success or a disable.
@@ -83,8 +83,10 @@ func TestLoadConfigDisableAfterInsideTheWindow(t *testing.T) {
 		disableAfter, window string
 		ok                   bool
 	}{
+		// The window minus RETRY_MAX (2m by default).
 		{"5m", "10m", true},
-		{"9m59s", "10m", true},
+		{"8m", "10m", true},
+		{"8m1s", "10m", false},
 		{"10m", "10m", false},
 		{"11m", "10m", false},
 		{"1h", "", false}, // against the default window
@@ -96,7 +98,7 @@ func TestLoadConfigDisableAfterInsideTheWindow(t *testing.T) {
 		if tc.ok && (err != nil || cfg.Delivery.DisableAfter != want) {
 			t.Errorf("DISABLE_AFTER %s, window %q: %+v, %v; want accepted", tc.disableAfter, tc.window, cfg.Delivery, err)
 		}
-		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "FAKEPAY_DISABLE_AFTER") || !strings.Contains(err.Error(), "shorter than FAKEPAY_RETRY_WINDOW")) {
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "FAKEPAY_DISABLE_AFTER") || !strings.Contains(err.Error(), "at most FAKEPAY_RETRY_WINDOW (") || !strings.Contains(err.Error(), "minus FAKEPAY_RETRY_MAX")) {
 			t.Errorf("DISABLE_AFTER %s, window %q: %v; want refused, naming both", tc.disableAfter, tc.window, err)
 		}
 	}

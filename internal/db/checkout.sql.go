@@ -134,6 +134,36 @@ func (q *Queries) ClaimTickets(ctx context.Context, arg ClaimTicketsParams) ([]C
 	return items, nil
 }
 
+const countHoldPayments = `-- name: CountHoldPayments :one
+SELECT
+  (count(*) FILTER (WHERE checkout_url IS NOT NULL))::int AS attempts,
+  count(*)::int AS payment_rows
+FROM
+  payments
+WHERE
+  hold_id = $1
+`
+
+type CountHoldPaymentsRow struct {
+	Attempts    int32
+	PaymentRows int32
+}
+
+// CountHoldPayments counts the hold's payments two ways. attempts: those
+// that got a checkout page, at most PAYMENT_MAX_ATTEMPTS_PER_HOLD (D7;
+// also limits card testing); a payment failed before it had a page (the
+// provider refused it, or the hold was changed, released or expired first) never
+// reached the fan and isn't an attempt (review of build step 3, item 1).
+// payment_rows: every row, at most PAYMENT_MAX_ROWS_PER_HOLD, so a loop of
+// unstarted payments can't grow the table without bound (last round,
+// item 3); a 503's retry reuses its row and adds none.
+func (q *Queries) CountHoldPayments(ctx context.Context, holdID int64) (CountHoldPaymentsRow, error) {
+	row := q.db.QueryRow(ctx, countHoldPayments, holdID)
+	var i CountHoldPaymentsRow
+	err := row.Scan(&i.Attempts, &i.PaymentRows)
+	return i, err
+}
+
 const countTicketsTowardLimit = `-- name: CountTicketsTowardLimit :one
 SELECT
   (
@@ -225,6 +255,77 @@ func (q *Queries) CreateHold(ctx context.Context, arg CreateHoldParams) (CreateH
 	return i, err
 }
 
+const createPayment = `-- name: CreatePayment :one
+INSERT INTO
+  payments (
+    user_id,
+    hold_id,
+    provider_id,
+    provider_payment_id,
+    amount,
+    currency,
+    session_expires_at
+  )
+SELECT
+  $1,
+  $2,
+  p.provider_id,
+  $3,
+  (
+    SELECT
+      sum(t.held_price)
+    FROM
+      tickets t
+    WHERE
+      t.hold_id = $2
+      AND t.ticket_status = 'held'
+  ),
+  $4,
+  $5
+FROM
+  payment_providers p
+WHERE
+  p.provider_name = $6
+RETURNING
+  payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  created_at
+`
+
+type CreatePaymentParams struct {
+	UserID           int64
+	HoldID           int64
+	Reference        string
+	Currency         string
+	SessionExpiresAt *time.Time
+	ProviderName     string
+}
+
+type CreatePaymentRow struct {
+	PaymentID   int64
+	AmountCents int64
+	CreatedAt   time.Time
+}
+
+// CreatePayment starts a pending payment for a locked hold: the amount is
+// the sum of the prices copied into its held tickets; the provider by
+// name; provider_payment_id our own reference (pay_<random>, D5), sent to
+// the provider as its idempotency key. No row when the provider name is
+// unknown.
+func (q *Queries) CreatePayment(ctx context.Context, arg CreatePaymentParams) (CreatePaymentRow, error) {
+	row := q.db.QueryRow(ctx, createPayment,
+		arg.UserID,
+		arg.HoldID,
+		arg.Reference,
+		arg.Currency,
+		arg.SessionExpiresAt,
+		arg.ProviderName,
+	)
+	var i CreatePaymentRow
+	err := row.Scan(&i.PaymentID, &i.AmountCents, &i.CreatedAt)
+	return i, err
+}
+
 const endHold = `-- name: EndHold :execrows
 UPDATE holds
 SET
@@ -284,6 +385,87 @@ func (q *Queries) EventInRushPeriod(ctx context.Context, arg EventInRushPeriodPa
 	var in_period bool
 	err := row.Scan(&in_period)
 	return in_period, err
+}
+
+const extendHoldForPayment = `-- name: ExtendHoldForPayment :one
+UPDATE holds
+SET
+  expires_at = GREATEST(
+    expires_at,
+    LEAST(
+      now() + $1::bigint * interval '1 millisecond',
+      created_at + $2::bigint * interval '1 millisecond'
+    )
+  ),
+  updated_at = now()
+WHERE
+  hold_id = $3
+  AND hold_status = 'active'
+RETURNING
+  expires_at
+`
+
+type ExtendHoldForPaymentParams struct {
+	ExtensionMs   int64
+	MaxLifetimeMs int64
+	HoldID        int64
+}
+
+// ExtendHoldForPayment extends a locked active hold for its payment (D6):
+// to now + extension, never past created_at + max_lifetime, and never
+// shorter than it already is. Returns the new expires_at, which the
+// provider session shares.
+func (q *Queries) ExtendHoldForPayment(ctx context.Context, arg ExtendHoldForPaymentParams) (time.Time, error) {
+	row := q.db.QueryRow(ctx, extendHoldForPayment, arg.ExtensionMs, arg.MaxLifetimeMs, arg.HoldID)
+	var expires_at time.Time
+	err := row.Scan(&expires_at)
+	return expires_at, err
+}
+
+const failUnstartedHoldPayments = `-- name: FailUnstartedHoldPayments :execrows
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  hold_id = $1
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL
+`
+
+// FailUnstartedHoldPayments marks failed the hold's payments still pending
+// without a checkout page, when the expiry worker expires the hold (in
+// the same transaction, under the hold's lock): they could never start
+// now. A payment with a page is left for its webhook (build step 5, D9).
+func (q *Queries) FailUnstartedHoldPayments(ctx context.Context, holdID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, failUnstartedHoldPayments, holdID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const failUnstartedPayment = `-- name: FailUnstartedPayment :execrows
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  payment_id = $1
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL
+`
+
+// FailUnstartedPayment marks a payment failed while it is pending without
+// a checkout page (the provider never opened its session, or refused it).
+// Only such a payment: one with a page is in progress, and only its
+// webhook settles it (third review, D8).
+func (q *Queries) FailUnstartedPayment(ctx context.Context, paymentID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, failUnstartedPayment, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const freeAllHoldTickets = `-- name: FreeAllHoldTickets :many
@@ -513,6 +695,61 @@ func (q *Queries) GetHold(ctx context.Context, arg GetHoldParams) (GetHoldRow, e
 	return i, err
 }
 
+const getPayment = `-- name: GetPayment :one
+SELECT
+  payment_id,
+  hold_id,
+  provider_payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  currency,
+  payment_status,
+  checkout_url,
+  session_expires_at,
+  created_at
+FROM
+  payments
+WHERE
+  payment_id = $1
+  AND user_id = $2
+`
+
+type GetPaymentParams struct {
+	PaymentID int64
+	UserID    int64
+}
+
+type GetPaymentRow struct {
+	PaymentID         int64
+	HoldID            int64
+	ProviderPaymentID string
+	AmountCents       int64
+	Currency          string
+	PaymentStatus     string
+	CheckoutUrl       *string
+	SessionExpiresAt  *time.Time
+	CreatedAt         time.Time
+}
+
+// GetPayment reads one of the fan's payments (GET /payments/{payment_id};
+// another fan's is not found). Our database only: we never poll the
+// provider.
+func (q *Queries) GetPayment(ctx context.Context, arg GetPaymentParams) (GetPaymentRow, error) {
+	row := q.db.QueryRow(ctx, getPayment, arg.PaymentID, arg.UserID)
+	var i GetPaymentRow
+	err := row.Scan(
+		&i.PaymentID,
+		&i.HoldID,
+		&i.ProviderPaymentID,
+		&i.AmountCents,
+		&i.Currency,
+		&i.PaymentStatus,
+		&i.CheckoutUrl,
+		&i.SessionExpiresAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getTicketsForHold = `-- name: GetTicketsForHold :many
 SELECT
   t.ticket_id,
@@ -574,6 +811,25 @@ func (q *Queries) GetTicketsForHold(ctx context.Context, ticketIds []int64) ([]G
 		return nil, err
 	}
 	return items, nil
+}
+
+const holdAmountCents = `-- name: HoldAmountCents :one
+SELECT
+  (COALESCE(sum(held_price), 0) * 100)::bigint AS amount_cents
+FROM
+  tickets
+WHERE
+  hold_id = $1
+  AND ticket_status = 'held'
+`
+
+// HoldAmountCents sums the prices copied into a locked hold's tickets: what
+// a payment for it would charge (0 when they are all free).
+func (q *Queries) HoldAmountCents(ctx context.Context, holdID *int64) (int64, error) {
+	row := q.db.QueryRow(ctx, holdAmountCents, holdID)
+	var amount_cents int64
+	err := row.Scan(&amount_cents)
+	return amount_cents, err
 }
 
 const holdSpinRetryIn = `-- name: HoldSpinRetryIn :one
@@ -883,6 +1139,62 @@ func (q *Queries) LockHoldForExpiry(ctx context.Context, holdID int64) (LockHold
 	return i, err
 }
 
+const lockLivePayment = `-- name: LockLivePayment :one
+
+SELECT
+  payment_id,
+  hold_id,
+  provider_payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  currency,
+  payment_status,
+  checkout_url,
+  session_expires_at,
+  created_at
+FROM
+  payments
+WHERE
+  hold_id = $1
+  AND payment_status IN ('pending', 'succeeded')
+FOR UPDATE
+`
+
+type LockLivePaymentRow struct {
+	PaymentID         int64
+	HoldID            int64
+	ProviderPaymentID string
+	AmountCents       int64
+	Currency          string
+	PaymentStatus     string
+	CheckoutUrl       *string
+	SessionExpiresAt  *time.Time
+	CreatedAt         time.Time
+}
+
+// Payments (step 5, docs/api-design.md "Step 5 design"). The lock order
+// everywhere: the hold row, then its payment, then tickets by ID (5.3).
+// Every time is Postgres's now(), as for holds.
+// LockLivePayment locks the hold's pending or succeeded payment, if any
+// (at most one: payments_one_live_per_hold_idx). Taken after the hold's
+// lock: POST /payments, and PATCH, DELETE and POST /holds' stale-hold path
+// (D8: whether a payment is in progress).
+func (q *Queries) LockLivePayment(ctx context.Context, holdID int64) (LockLivePaymentRow, error) {
+	row := q.db.QueryRow(ctx, lockLivePayment, holdID)
+	var i LockLivePaymentRow
+	err := row.Scan(
+		&i.PaymentID,
+		&i.HoldID,
+		&i.ProviderPaymentID,
+		&i.AmountCents,
+		&i.Currency,
+		&i.PaymentStatus,
+		&i.CheckoutUrl,
+		&i.SessionExpiresAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const lockTickets = `-- name: LockTickets :many
 SELECT
   ticket_id
@@ -1013,4 +1325,33 @@ SELECT
 func (q *Queries) SetLocalLockTimeout(ctx context.Context, lockTimeout string) error {
 	_, err := q.db.Exec(ctx, setLocalLockTimeout, lockTimeout)
 	return err
+}
+
+const setPaymentCheckoutURL = `-- name: SetPaymentCheckoutURL :execrows
+UPDATE payments
+SET
+  checkout_url = $1,
+  updated_at = now()
+WHERE
+  payment_id = $2
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL
+`
+
+type SetPaymentCheckoutURLParams struct {
+	CheckoutUrl *string
+	PaymentID   int64
+}
+
+// SetPaymentCheckoutURL records the provider's checkout page, after the
+// provider call (outside the hold's lock, D5). Only the first URL stands,
+// and only while the payment is still pending: a page that arrives after
+// the payment was failed (its hold released or changed meanwhile) is never
+// stored. No row then.
+func (q *Queries) SetPaymentCheckoutURL(ctx context.Context, arg SetPaymentCheckoutURLParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPaymentCheckoutURL, arg.CheckoutUrl, arg.PaymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -169,6 +169,7 @@ func committedFixture(t *testing.T, pool *pgxpool.Pool, seats int) fixture {
 	t.Cleanup(func() {
 		_, err := pool.Exec(context.Background(), fmt.Sprintf(`
 DELETE FROM tickets WHERE event_id IN (SELECT event_id FROM events WHERE event_name = '%[1]s');
+DELETE FROM payments WHERE hold_id IN (SELECT hold_id FROM holds WHERE event_id IN (SELECT event_id FROM events WHERE event_name = '%[1]s'));
 DELETE FROM holds WHERE event_id IN (SELECT event_id FROM events WHERE event_name = '%[1]s');
 DELETE FROM users WHERE email LIKE '%[1]s-%%';
 DELETE FROM events WHERE event_name = '%[1]s';

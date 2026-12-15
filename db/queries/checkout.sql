@@ -522,3 +522,182 @@ ORDER BY
 -- is left for the next run instead of holding the run up.
 SELECT
   set_config('lock_timeout', sqlc.arg (lock_timeout)::text, true);
+
+-- Payments (step 5, docs/api-design.md "Step 5 design"). The lock order
+-- everywhere: the hold row, then its payment, then tickets by ID (5.3).
+-- Every time is Postgres's now(), as for holds.
+
+-- name: LockLivePayment :one
+-- LockLivePayment locks the hold's pending or succeeded payment, if any
+-- (at most one: payments_one_live_per_hold_idx). Taken after the hold's
+-- lock: POST /payments, and PATCH, DELETE and POST /holds' stale-hold path
+-- (D8: whether a payment is in progress).
+SELECT
+  payment_id,
+  hold_id,
+  provider_payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  currency,
+  payment_status,
+  checkout_url,
+  session_expires_at,
+  created_at
+FROM
+  payments
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND payment_status IN ('pending', 'succeeded')
+FOR UPDATE;
+
+-- name: CountHoldPayments :one
+-- CountHoldPayments counts the hold's payments two ways. attempts: those
+-- that got a checkout page, at most PAYMENT_MAX_ATTEMPTS_PER_HOLD (D7;
+-- also limits card testing); a payment failed before it had a page (the
+-- provider refused it, or the hold was changed, released or expired first) never
+-- reached the fan and isn't an attempt (review of build step 3, item 1).
+-- payment_rows: every row, at most PAYMENT_MAX_ROWS_PER_HOLD, so a loop of
+-- unstarted payments can't grow the table without bound (last round,
+-- item 3); a 503's retry reuses its row and adds none.
+SELECT
+  (count(*) FILTER (WHERE checkout_url IS NOT NULL))::int AS attempts,
+  count(*)::int AS payment_rows
+FROM
+  payments
+WHERE
+  hold_id = sqlc.arg (hold_id);
+
+-- name: FailUnstartedHoldPayments :execrows
+-- FailUnstartedHoldPayments marks failed the hold's payments still pending
+-- without a checkout page, when the expiry worker expires the hold (in
+-- the same transaction, under the hold's lock): they could never start
+-- now. A payment with a page is left for its webhook (build step 5, D9).
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL;
+
+-- name: FailUnstartedPayment :execrows
+-- FailUnstartedPayment marks a payment failed while it is pending without
+-- a checkout page (the provider never opened its session, or refused it).
+-- Only such a payment: one with a page is in progress, and only its
+-- webhook settles it (third review, D8).
+UPDATE payments
+SET
+  payment_status = 'failed',
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL;
+
+-- name: HoldAmountCents :one
+-- HoldAmountCents sums the prices copied into a locked hold's tickets: what
+-- a payment for it would charge (0 when they are all free).
+SELECT
+  (COALESCE(sum(held_price), 0) * 100)::bigint AS amount_cents
+FROM
+  tickets
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND ticket_status = 'held';
+
+-- name: ExtendHoldForPayment :one
+-- ExtendHoldForPayment extends a locked active hold for its payment (D6):
+-- to now + extension, never past created_at + max_lifetime, and never
+-- shorter than it already is. Returns the new expires_at, which the
+-- provider session shares.
+UPDATE holds
+SET
+  expires_at = GREATEST(
+    expires_at,
+    LEAST(
+      now() + sqlc.arg (extension_ms)::bigint * interval '1 millisecond',
+      created_at + sqlc.arg (max_lifetime_ms)::bigint * interval '1 millisecond'
+    )
+  ),
+  updated_at = now()
+WHERE
+  hold_id = sqlc.arg (hold_id)
+  AND hold_status = 'active'
+RETURNING
+  expires_at;
+
+-- name: CreatePayment :one
+-- CreatePayment starts a pending payment for a locked hold: the amount is
+-- the sum of the prices copied into its held tickets; the provider by
+-- name; provider_payment_id our own reference (pay_<random>, D5), sent to
+-- the provider as its idempotency key. No row when the provider name is
+-- unknown.
+INSERT INTO
+  payments (
+    user_id,
+    hold_id,
+    provider_id,
+    provider_payment_id,
+    amount,
+    currency,
+    session_expires_at
+  )
+SELECT
+  sqlc.arg (user_id),
+  sqlc.arg (hold_id),
+  p.provider_id,
+  sqlc.arg (reference),
+  (
+    SELECT
+      sum(t.held_price)
+    FROM
+      tickets t
+    WHERE
+      t.hold_id = sqlc.arg (hold_id)
+      AND t.ticket_status = 'held'
+  ),
+  sqlc.arg (currency),
+  sqlc.arg (session_expires_at)
+FROM
+  payment_providers p
+WHERE
+  p.provider_name = sqlc.arg (provider_name)
+RETURNING
+  payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  created_at;
+
+-- name: SetPaymentCheckoutURL :execrows
+-- SetPaymentCheckoutURL records the provider's checkout page, after the
+-- provider call (outside the hold's lock, D5). Only the first URL stands,
+-- and only while the payment is still pending: a page that arrives after
+-- the payment was failed (its hold released or changed meanwhile) is never
+-- stored. No row then.
+UPDATE payments
+SET
+  checkout_url = sqlc.arg (checkout_url),
+  updated_at = now()
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND payment_status = 'pending'
+  AND checkout_url IS NULL;
+
+-- name: GetPayment :one
+-- GetPayment reads one of the fan's payments (GET /payments/{payment_id};
+-- another fan's is not found). Our database only: we never poll the
+-- provider.
+SELECT
+  payment_id,
+  hold_id,
+  provider_payment_id,
+  (amount * 100)::bigint AS amount_cents,
+  currency,
+  payment_status,
+  checkout_url,
+  session_expires_at,
+  created_at
+FROM
+  payments
+WHERE
+  payment_id = sqlc.arg (payment_id)
+  AND user_id = sqlc.arg (user_id);

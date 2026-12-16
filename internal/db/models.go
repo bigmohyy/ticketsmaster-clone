@@ -136,6 +136,7 @@ type PaymentEvent struct {
 	PaymentID       *int64
 	EventType       string
 	ReceivedAt      time.Time
+	Outcome         string
 }
 
 type PaymentProvider struct {

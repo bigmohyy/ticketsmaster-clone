@@ -41,10 +41,13 @@ func (r startPaymentRequest) Validate() error {
 	return nil
 }
 
-// StartPayment handles POST /api/v1/payments: 201 with a new payment and
-// its URL in Location; 200 with the hold's pending payment when one exists
-// already (a repeat), or, for a hold already paid for (converted), the
-// payment that paid for it. The fan is then sent to checkout_url.
+// StartPayment handles POST /api/v1/payments: 201 with its URL in
+// Location when this request created the payment row, whatever the
+// payment's status by the time it answers (the webhook may have succeeded
+// it before its page was stored: follow-up of build step 4, item 6); 200
+// when it found one: the hold's pending payment (a repeat), or, for a hold
+// already paid for (converted), the payment that paid for it. The fan is
+// then sent to checkout_url.
 func (h *PaymentsHandler) StartPayment(w http.ResponseWriter, r *http.Request) {
 	userID, ok := reqctx.UserID(r.Context())
 	if !ok {

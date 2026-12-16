@@ -3,9 +3,12 @@ package checkout
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,20 +48,21 @@ func eventBody(id, typ, ref string, cents int64, paidAt *time.Time) string {
 // tolerance, a changed body (401 invalid_signature); no secret configured
 // (401 for everything). Then: a body over 64 KiB (400 body_too_large),
 // signed garbage (400 invalid_json), a success without paid_at (400
-// invalid_event), a refund before its success (409 event_too_early).
+// invalid_event). A refund before its success is parked (200 "parked",
+// follow-up of build step 4, item 2) and applied with the success.
 func TestWebhookHandler(t *testing.T) {
 	tx := testTx(t)
 	f := newFixture(t, tx, 1)
 	p := newTestPayments(t, tx, &fakeProvider{})
-	h := NewWebhookHandler(p, webhookSecret)
+	h := NewWebhookHandler(p, webhookSecret, 10)
 	_, hold, payment, ref := paying(t, tx, p, f, "http_buyer", f.tickets[0])
 	now := time.Now()
 	sign := func(body string) string { return webhooksig.Sign(webhookSecret, now, []byte(body)) }
 
 	refund := eventBody(eventID("http-refund"), EventPaymentRefunded, ref, payment.AmountCents, nil)
 	rec := postWebhook(h, refund, sign(refund))
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"event_too_early"`) {
-		t.Errorf("a refund before its success: %d %s; want 409 event_too_early", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"result":"parked"}` {
+		t.Errorf("a refund before its success: %d %s; want 200 parked", rec.Code, rec.Body)
 	}
 
 	paid := now.Add(-time.Second)
@@ -85,7 +89,7 @@ func TestWebhookHandler(t *testing.T) {
 	// No secret configured: everything refused, even an event signed with
 	// an empty key (which an HMAC with no key would accept).
 	for name, sig := range map[string]string{"signed": sign(success), "signed with an empty key": webhooksig.Sign(nil, now, []byte(success))} {
-		if rec := postWebhook(NewWebhookHandler(p, nil), success, sig); rec.Code != http.StatusUnauthorized {
+		if rec := postWebhook(NewWebhookHandler(p, nil, 10), success, sig); rec.Code != http.StatusUnauthorized {
 			t.Errorf("no secret configured, %s: %d; want 401", name, rec.Code)
 		}
 	}
@@ -97,12 +101,15 @@ func TestWebhookHandler(t *testing.T) {
 	if st, _ := holdStatus(t, tx, hold.ID); st != statusConverted {
 		t.Errorf("the hold: %s; want converted", st)
 	}
+	if got := readPayment(t, tx, payment.ID); got.Status != paymentRefunded {
+		t.Errorf("the payment: %+v; want refunded by the parked refund", got)
+	}
 	if rec := postWebhook(h, success, sign(success)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"duplicate"`) {
 		t.Errorf("its redelivery: %d %s; want 200 duplicate", rec.Code, rec.Body)
 	}
-	// The refund redelivered after its success is processed now.
-	if rec := postWebhook(h, refund, sign(refund)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"processed"`) {
-		t.Errorf("the refund redelivered: %d %s; want 200 processed", rec.Code, rec.Body)
+	// The parked refund redelivered: stored already, a duplicate.
+	if rec := postWebhook(h, refund, sign(refund)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"duplicate"`) {
+		t.Errorf("the refund redelivered: %d %s; want 200 duplicate", rec.Code, rec.Body)
 	}
 
 	big := `{"id":"` + strings.Repeat("x", 64<<10) + `"}` // the decided 64 KiB, not the constant: a test of it
@@ -119,10 +126,103 @@ func TestWebhookHandler(t *testing.T) {
 	}
 }
 
+// bodyReading is a request body that never ends until closed, and says
+// when its handler starts reading it.
+type bodyReading struct {
+	*io.PipeReader
+	once    sync.Once
+	reading chan struct{}
+}
+
+func (b *bodyReading) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.reading) })
+	return b.PipeReader.Read(p)
+}
+
+// The webhook's own pool (WEBHOOK_MAX_CONCURRENT) is taken only around
+// applying a signed event (follow-up of build step 4, item 1): reading a
+// body and checking its signature hold no slot. With a pool of 1:
+//   - bodies that never end don't keep a signed event out;
+//   - with the slot applying an event, another signed event gets 429
+//     webhook_busy with Retry-After, a forged one still its 401, and once
+//     the slot is free a signed event is applied again.
+func TestWebhookPoolTakenOnlyToApplyAnEvent(t *testing.T) {
+	signed := func(id string) (string, string) {
+		body := eventBody(id, EventPaymentFailed, "pay_pool", 100, nil)
+		return body, webhooksig.Sign(webhookSecret, time.Now(), []byte(body))
+	}
+	t.Run("bodies that never end", func(t *testing.T) {
+		h := NewWebhookHandler(nil, webhookSecret, 1)
+		h.handle = func(context.Context, ProviderEvent) (EventResult, error) { return EventProcessed, nil }
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		for range 3 {
+			pr, pw := io.Pipe()
+			defer pw.Close() // before wg.Wait: deferred calls run last-in first-out
+			body := &bodyReading{PipeReader: pr, reading: make(chan struct{})}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.Receive(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/fakepay", body))
+			}()
+			select {
+			case <-body.reading:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a slow body was never read")
+			}
+		}
+		body, sig := signed(eventID("pool-slow"))
+		if rec := postWebhook(h, body, sig); rec.Code != http.StatusOK {
+			t.Errorf("a signed event behind 3 bodies still being read: %d %s; want 200 (the pool of 1 free)", rec.Code, rec.Body)
+		}
+	})
+	t.Run("the slot applying an event", func(t *testing.T) {
+		h := NewWebhookHandler(nil, webhookSecret, 1)
+		applying, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		h.handle = func(context.Context, ProviderEvent) (EventResult, error) {
+			if calls.Add(1) == 1 {
+				close(applying)
+				<-release
+			}
+			return EventProcessed, nil
+		}
+		done := make(chan *httptest.ResponseRecorder)
+		go func() {
+			body, sig := signed(eventID("pool-first"))
+			done <- postWebhook(h, body, sig)
+		}()
+		select {
+		case <-applying:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the first event was never applied")
+		}
+		body, sig := signed(eventID("pool-second"))
+		rec := postWebhook(h, body, sig)
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":"webhook_busy"`) || rec.Header().Get("Retry-After") != "1" {
+			t.Errorf("a second signed event: %d %s, Retry-After %q; want 429 webhook_busy, Retry-After 1", rec.Code, rec.Body, rec.Header().Get("Retry-After"))
+		}
+		if rec := postWebhook(h, body, "t=1,v1=00"); rec.Code != http.StatusUnauthorized {
+			t.Errorf("a forged event: %d; want 401 (no slot needed to refuse it)", rec.Code)
+		}
+		close(release)
+		if rec := <-done; rec.Code != http.StatusOK {
+			t.Errorf("the first event: %d %s; want 200", rec.Code, rec.Body)
+		}
+		body, sig = signed(eventID("pool-third"))
+		if rec := postWebhook(h, body, sig); rec.Code != http.StatusOK {
+			t.Errorf("a signed event after the slot freed: %d %s; want 200", rec.Code, rec.Body)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("events applied: %d; want 2 (the busy one refused before applying)", got)
+		}
+	})
+}
+
 // Refused signatures are logged at most once per 10 seconds (anyone can
 // call the URL), with the skipped count on the next line.
 func TestWebhookHandlerThrottlesRefusalLogs(t *testing.T) {
-	h := NewWebhookHandler(nil, webhookSecret)
+	h := NewWebhookHandler(nil, webhookSecret, 10)
 	logs := captureLogs(t)
 	for range 5 {
 		if rec := postWebhook(h, `{}`, ""); rec.Code != http.StatusUnauthorized {
@@ -141,7 +241,7 @@ func TestWebhookOverHTTPConverts(t *testing.T) {
 	tx := testTx(t)
 	f := newFixture(t, tx, 2)
 	p := newTestPayments(t, tx, &fakeProvider{})
-	srv := httptest.NewServer(http.HandlerFunc(NewWebhookHandler(p, webhookSecret).Receive))
+	srv := httptest.NewServer(http.HandlerFunc(NewWebhookHandler(p, webhookSecret, 10).Receive))
 	defer srv.Close()
 	userID, hold, payment, ref := paying(t, tx, p, f, "e2e", f.tickets...)
 	paid := time.Now()
@@ -209,7 +309,7 @@ func TestWebhookEventValidate(t *testing.T) {
 
 	// Over HTTP: signed but shapeless, refused before the service (which
 	// would look up the reference).
-	h := NewWebhookHandler(nil, webhookSecret)
+	h := NewWebhookHandler(nil, webhookSecret, 10)
 	body := eventBody("", EventPaymentFailed, "pay_x", 100, nil)
 	rec := postWebhook(h, body, webhooksig.Sign(webhookSecret, time.Now(), []byte(body)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"invalid_event"`) {

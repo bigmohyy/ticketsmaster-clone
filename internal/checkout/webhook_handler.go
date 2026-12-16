@@ -1,6 +1,7 @@
 package checkout
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,29 +24,51 @@ var (
 	errWebhookBodyTooBig = apperr.Invalid("body_too_large", "The webhook body is too large.")
 	errWebhookBodyUnread = apperr.Invalid("invalid_body", "The webhook body could not be read.")
 	errWebhookJSON       = apperr.Invalid("invalid_json", "The webhook body is not a JSON event.")
+	// errWebhookBusy: every WEBHOOK_MAX_CONCURRENT slot is applying an
+	// event; the provider retries (follow-up of build step 4, item 1).
+	errWebhookBusy = apperr.TooManyRequests("webhook_busy",
+		"Too many events are being applied at once. Send this one again shortly.", time.Second)
 )
 
 // WebhookHandler serves the payment provider's webhook (POST
 // /api/v1/webhooks/fakepay, Step 5 design D3, D16). It needs no session,
-// skips the Origin check and the rate limits (tier 0, 3.4): the provider's
-// signature proves where it comes from.
+// skips the Origin check, the rate limits and the shared in-progress cap
+// (tier 0, 3.4): the provider's signature proves where it comes from. It
+// has an in-progress cap of its own, WEBHOOK_MAX_CONCURRENT, taken only
+// around applying a signed event (follow-up of build step 4, item 1).
 type WebhookHandler struct {
 	payments *Payments
 	secret   []byte // PAYMENT_WEBHOOK_SECRET; empty: every event refused
-	now      func() time.Time
+	// slots holds one token per event being applied (HandleEvent): reading
+	// a body and checking its signature take none, so a slow or forged
+	// request never keeps a signed event out.
+	slots chan struct{}
+	// handle applies an event: Payments.HandleEvent (tests replace it).
+	handle func(context.Context, ProviderEvent) (EventResult, error)
+	now    func() time.Time
 	// refusals logs refused signatures, at most one line per 10 s: anyone
 	// can call the URL.
 	refusals *logging.Throttled
 }
 
-// NewWebhookHandler returns the webhook's handler. With no secret
-// (allowed outside production, with the default provider URL), every
-// event is refused with 401: main warns about it at startup.
-func NewWebhookHandler(payments *Payments, secret []byte) *WebhookHandler {
-	return &WebhookHandler{
+// NewWebhookHandler returns the webhook's handler, applying at most
+// maxConcurrent events at once (WEBHOOK_MAX_CONCURRENT; it panics below 1:
+// a wiring bug). With no secret (allowed outside production, with the
+// default provider URL), every event is refused with 401: main warns about
+// it at startup.
+func NewWebhookHandler(payments *Payments, secret []byte, maxConcurrent int) *WebhookHandler {
+	if maxConcurrent < 1 {
+		panic("checkout.NewWebhookHandler: maxConcurrent must be at least 1") // a wiring bug in main
+	}
+	h := &WebhookHandler{
 		payments: payments, secret: secret, now: time.Now,
+		slots:    make(chan struct{}, maxConcurrent),
 		refusals: logging.NewThrottled(logging.ThrottleEvery, time.Now),
 	}
+	if payments != nil {
+		h.handle = payments.HandleEvent
+	}
+	return h
 }
 
 // webhookEvent is the provider's event body (fakepay's (h)): {"id",
@@ -91,15 +114,18 @@ type webhookResponse struct {
 // over the raw bytes before any parsing (D3: 401 invalid_signature when
 // missing, malformed, outside the 5-minute tolerance or wrong), then
 // parsed (400 invalid_json), its shape checked (Validate: 400
-// invalid_event) and applied (Payments.HandleEvent).
+// invalid_event) and applied (Payments.HandleEvent) in one of the
+// WEBHOOK_MAX_CONCURRENT slots, taken without waiting only now: all of it
+// before runs outside the cap, so a slow body or a forged signature never
+// holds a slot; with none free, 429 webhook_busy with Retry-After.
 //
 // It reads the raw bytes itself instead of httpx.DecodeJSON: the
 // signature covers the exact bytes sent, so they must be kept and checked
 // before any parsing; and a provider's body may carry fields we don't
 // know (DecodeJSON refuses them) and needn't say Content-Type JSON. 200 when
-// processed, already processed or ignored; 400 for an event that can't be
-// meant; 409 event_too_early for one that must come again later; 5xx only
-// for our own failures, so the provider retries.
+// processed, already processed, parked or ignored; 400 for an event that
+// can't be meant; 429 webhook_busy and 5xx (our own failures) for one the
+// provider must send again.
 func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes))
 	if err != nil {
@@ -131,7 +157,14 @@ func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	result, err := h.payments.HandleEvent(r.Context(), ProviderEvent{
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		httpx.WriteError(w, r, errWebhookBusy)
+		return
+	}
+	result, err := h.handle(r.Context(), ProviderEvent{
 		ID: ev.ID, Type: ev.Type, Reference: ev.Data.Reference,
 		AmountCents: ev.Data.AmountCents, Currency: ev.Data.Currency, PaidAt: ev.Data.PaidAt,
 	})

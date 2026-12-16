@@ -206,11 +206,13 @@ const maxCORSMaxAge = 24 * time.Hour
 type RateLimitConfig struct {
 	Global            ratelimit.Rule // all clients together            (RATE_LIMIT_GLOBAL)
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
-	// WebhookConcurrency caps the payment webhook's requests in progress,
+	// WebhookConcurrency caps the payment webhook's events being applied,
 	// 1 to 1000, a pool of its own: the webhook is out of
 	// GlobalConcurrency, so a flood of fans can't stall the provider's
 	// events, nor a burst of events the fans (review of build step 4, item
-	// 4). Over it: 429 with Retry-After, which the provider retries.
+	// 4). Taken only around applying a signed event, never while reading a
+	// body or checking its signature (follow-up, item 1). Over it: 429
+	// webhook_busy with Retry-After, which the provider retries.
 	// (WEBHOOK_MAX_CONCURRENT, default 10)
 	WebhookConcurrency int
 	Anonymous          ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)

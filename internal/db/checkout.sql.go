@@ -10,6 +10,39 @@ import (
 	"time"
 )
 
+const applyParkedRefunds = `-- name: ApplyParkedRefunds :execrows
+UPDATE payment_events e
+SET
+  outcome = CASE
+    WHEN e.payment_event_id = (
+      SELECT
+        min(p.payment_event_id)
+      FROM
+        payment_events p
+      WHERE
+        p.payment_id = $1
+        AND p.outcome = 'parked'
+    ) THEN 'applied'
+    ELSE 'ignored'
+  END
+WHERE
+  e.payment_id = $1
+  AND e.outcome = 'parked'
+`
+
+// ApplyParkedRefunds settles a payment's parked refunds when its success
+// is applied, under the payment's lock (every event of a payment is stored
+// under it, so none is added meanwhile): the oldest becomes applied, any
+// other ignored (the provider refunds a payment once). The count says
+// whether there was one: the caller then refunds the payment.
+func (q *Queries) ApplyParkedRefunds(ctx context.Context, paymentID *int64) (int64, error) {
+	result, err := q.db.Exec(ctx, applyParkedRefunds, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const claimTickets = `-- name: ClaimTickets :many
 WITH
   locked AS MATERIALIZED (
@@ -1649,17 +1682,39 @@ SELECT
       payment_events
     WHERE
       payment_id = $1
-      AND event_type IN ('payment.failed', 'payment.expired'))::boolean AS ended
+      AND event_type IN ('payment.failed', 'payment.expired')
+      AND outcome = 'applied')::boolean AS ended
 `
 
 // PaymentEndedByProvider says whether the provider ended the payment
-// (a stored payment.failed or payment.expired event), to tell the fan why
-// its page wasn't handed out.
+// (a stored payment.failed or payment.expired event that was applied: one
+// ignored because the payment had already ended doesn't count), to tell
+// the fan why its page wasn't handed out.
 func (q *Queries) PaymentEndedByProvider(ctx context.Context, paymentID *int64) (bool, error) {
 	row := q.db.QueryRow(ctx, paymentEndedByProvider, paymentID)
 	var ended bool
 	err := row.Scan(&ended)
 	return ended, err
+}
+
+const paymentHasOrder = `-- name: PaymentHasOrder :one
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      orders
+    WHERE
+      payment_id = $1)::boolean AS has_order
+`
+
+// PaymentHasOrder says whether the payment itself became an order (a
+// hold's order belongs to the one payment that converted it).
+func (q *Queries) PaymentHasOrder(ctx context.Context, paymentID int64) (bool, error) {
+	row := q.db.QueryRow(ctx, paymentHasOrder, paymentID)
+	var has_order bool
+	err := row.Scan(&has_order)
+	return has_order, err
 }
 
 const recordPaymentEvent = `-- name: RecordPaymentEvent :execrows
@@ -1668,14 +1723,16 @@ INSERT INTO
     provider_id,
     provider_event_id,
     payment_id,
-    event_type
+    event_type,
+    outcome
   )
 VALUES
   (
     $1,
     $2,
     $3,
-    $4
+    $4,
+    $5
   )
 ON CONFLICT (provider_id, provider_event_id) DO NOTHING
 `
@@ -1685,18 +1742,22 @@ type RecordPaymentEventParams struct {
 	ProviderEventID string
 	PaymentID       *int64
 	EventType       string
+	Outcome         string
 }
 
 // RecordPaymentEvent stores a provider event once (D4), in the same
-// transaction as the change it causes; payment_id is NULL for an event
-// whose reference we don't know. No row when the provider sent this event
-// before (its ID is the same across retries): the caller does nothing.
+// transaction as the change it causes, with what it did (outcome:
+// applied, ignored or parked; SetPaymentEventOutcome corrects it once the
+// transaction knows); payment_id is NULL for an event whose reference we
+// don't know. No row when the provider sent this event before (its ID is
+// the same across retries): the caller does nothing.
 func (q *Queries) RecordPaymentEvent(ctx context.Context, arg RecordPaymentEventParams) (int64, error) {
 	result, err := q.db.Exec(ctx, recordPaymentEvent,
 		arg.ProviderID,
 		arg.ProviderEventID,
 		arg.PaymentID,
 		arg.EventType,
+		arg.Outcome,
 	)
 	if err != nil {
 		return 0, err
@@ -1845,6 +1906,32 @@ type SetPaymentCheckoutURLParams struct {
 // stored. No row then.
 func (q *Queries) SetPaymentCheckoutURL(ctx context.Context, arg SetPaymentCheckoutURLParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setPaymentCheckoutURL, arg.CheckoutUrl, arg.PaymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPaymentEventOutcome = `-- name: SetPaymentEventOutcome :execrows
+UPDATE payment_events
+SET
+  outcome = $1
+WHERE
+  provider_id = $2
+  AND provider_event_id = $3
+`
+
+type SetPaymentEventOutcomeParams struct {
+	Outcome         string
+	ProviderID      int64
+	ProviderEventID string
+}
+
+// SetPaymentEventOutcome records what a stored event did, in the
+// transaction that stored it (an event ignored or parked under the
+// payment's lock).
+func (q *Queries) SetPaymentEventOutcome(ctx context.Context, arg SetPaymentEventOutcomeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPaymentEventOutcome, arg.Outcome, arg.ProviderID, arg.ProviderEventID)
 	if err != nil {
 		return 0, err
 	}

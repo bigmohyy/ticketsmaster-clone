@@ -90,20 +90,63 @@ func (r *Repository) lockPayment(ctx context.Context, paymentID int64) (lockedPa
 	}, nil
 }
 
-// recordPaymentEvent stores a provider event once; false when it was
-// stored before (a redelivery). paymentID 0 stores it with no payment.
-func (r *Repository) recordPaymentEvent(ctx context.Context, providerID int64, eventID string, paymentID int64, eventType string) (bool, error) {
+// What a stored provider event did (payment_events.outcome, follow-up of
+// build step 4, item 2).
+const (
+	outcomeApplied = "applied" // it changed the payment (a parked refund: later)
+	outcomeIgnored = "ignored" // nothing changed
+	outcomeParked  = "parked"  // a refund waiting for the payment's success
+)
+
+// recordPaymentEvent stores a provider event once, with its outcome;
+// false when it was stored before (a redelivery). paymentID 0 stores it
+// with no payment.
+func (r *Repository) recordPaymentEvent(ctx context.Context, providerID int64, eventID string, paymentID int64, eventType, outcome string) (bool, error) {
 	var payment *int64
 	if paymentID != 0 {
 		payment = &paymentID
 	}
 	n, err := r.q.RecordPaymentEvent(ctx, db.RecordPaymentEventParams{
-		ProviderID: providerID, ProviderEventID: eventID, PaymentID: payment, EventType: eventType,
+		ProviderID: providerID, ProviderEventID: eventID, PaymentID: payment, EventType: eventType, Outcome: outcome,
 	})
 	if err != nil {
 		return false, fmt.Errorf("record payment event: %w", err)
 	}
 	return n == 1, nil
+}
+
+// setPaymentEventOutcome records what an event stored in this transaction
+// did.
+func (r *Repository) setPaymentEventOutcome(ctx context.Context, providerID int64, eventID, outcome string) error {
+	n, err := r.q.SetPaymentEventOutcome(ctx, db.SetPaymentEventOutcomeParams{
+		ProviderID: providerID, ProviderEventID: eventID, Outcome: outcome,
+	})
+	if err != nil {
+		return fmt.Errorf("set payment event outcome: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("bug: set payment event outcome: event %q not stored", eventID)
+	}
+	return nil
+}
+
+// applyParkedRefunds settles the payment's parked refunds (the oldest
+// applied, any other ignored) and says whether it had one.
+func (r *Repository) applyParkedRefunds(ctx context.Context, paymentID int64) (bool, error) {
+	n, err := r.q.ApplyParkedRefunds(ctx, &paymentID)
+	if err != nil {
+		return false, fmt.Errorf("apply parked refunds: %w", err)
+	}
+	return n > 0, nil
+}
+
+// paymentHasOrder says whether the payment itself became an order.
+func (r *Repository) paymentHasOrder(ctx context.Context, paymentID int64) (bool, error) {
+	has, err := r.q.PaymentHasOrder(ctx, paymentID)
+	if err != nil {
+		return false, fmt.Errorf("payment has order: %w", err)
+	}
+	return has, nil
 }
 
 // succeedPayment records a pending payment's success; refundDue marks

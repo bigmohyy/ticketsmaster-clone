@@ -350,7 +350,7 @@ func run() error {
 			Auth:     auth.NewHandler(authService),
 			Holds:    checkout.NewHandler(holds),
 			Payments: checkout.NewPaymentsHandler(payments),
-			Webhooks: checkout.NewWebhookHandler(payments, cfg.Payments.WebhookSecret),
+			Webhooks: checkout.NewWebhookHandler(payments, cfg.Payments.WebhookSecret, cfg.RateLimit.WebhookConcurrency),
 			Sessions: auth.NewMiddleware(sessions),
 		}),
 

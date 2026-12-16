@@ -24,8 +24,9 @@ var healthPaths = []string{"/healthz", "/readyz"}
 // step 4). The provider's server calls it without an Origin and from a few
 // IPs, so it skips the Origin check and the rate limits (tier 0, 3.4): its
 // signature proves where it comes from. It is also out of the shared
-// in-progress cap, with a pool of its own on its route
-// (WEBHOOK_MAX_CONCURRENT, routes.go; review of build step 4, item 4).
+// in-progress cap, with a pool of its own in its handler
+// (WEBHOOK_MAX_CONCURRENT, checkout.WebhookHandler: taken only around
+// applying a signed event; follow-up of build step 4, item 1).
 const webhookPath = "/api/v1/webhooks/fakepay"
 
 // notLimited are the paths the per-client and global rate limits and the
@@ -84,9 +85,6 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.RateLimit.WebhookConcurrency <= 0 {
-		panic("server.New: Deps.RateLimit.WebhookConcurrency is required") // a wiring bug in main
-	}
 	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Sessions == nil {
 		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks and Deps.Sessions are required") // a wiring bug in main
 	}
@@ -119,7 +117,7 @@ func New(deps Deps) http.Handler {
 	r.Use(httpx.CheckOrigin(deps.CORS.AllowedOrigins, webhookPath))
 	// At most RATE_LIMIT_GLOBAL_CONCURRENCY requests in progress, before any
 	// lookup: it bounds the work this server does at once, the session
-	// lookups below included. The webhook has its own pool (routes.go).
+	// lookups below included. The webhook has its own pool (its handler).
 	r.Use(httpx.ConcurrencyLimit(rl.GlobalConcurrency, notLimited...))
 	// The logged-in fan, if any. A cookie this server didn't sign, or one
 	// past its own expiry, costs one HMAC and no read. With the cache Redis

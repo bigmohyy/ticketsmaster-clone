@@ -78,8 +78,10 @@ func registerRoutes(r chi.Router, deps Deps) {
 		// fakepay's server, no session; it skips the Origin check, the rate
 		// limits and the shared in-progress cap (webhookPath, server.go)
 		// and proves itself with its signature. Its own in-progress cap,
-		// WEBHOOK_MAX_CONCURRENT, keeps a burst of events from taking the
-		// fans' database connections.
-		r.With(httpx.ConcurrencyLimit(deps.RateLimit.WebhookConcurrency)).Post("/webhooks/fakepay", deps.Webhooks.Receive)
+		// WEBHOOK_MAX_CONCURRENT, lives in the handler and is taken only
+		// around applying a signed event (follow-up of build step 4, item
+		// 1): a burst of events can't take the fans' database connections,
+		// and a slow or forged request holds no slot.
+		r.Post("/webhooks/fakepay", deps.Webhooks.Receive)
 	})
 }

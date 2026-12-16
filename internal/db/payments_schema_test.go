@@ -39,14 +39,14 @@ func TestPaymentEventsStoredOnce(t *testing.T) {
 		t.Errorf("a new payment: checkout_url %v, session_expires_at %v, paid_at %v; want all null", url, sessionEnds, paid)
 	}
 
-	insert := func(eventID string, paymentID *int64) error {
+	insert := func(eventID string, paymentID *int64, outcome *string) error {
 		t.Helper()
 		sp, err := tx.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = sp.Exec(ctx, `INSERT INTO payment_events (provider_id, provider_event_id, payment_id, event_type)
-			VALUES ($1, $2, $3, 'payment.succeeded')`, provider, eventID, paymentID)
+		_, err = sp.Exec(ctx, `INSERT INTO payment_events (provider_id, provider_event_id, payment_id, event_type, outcome)
+			VALUES ($1, $2, $3, 'payment.succeeded', $4)`, provider, eventID, paymentID, outcome)
 		if err != nil {
 			_ = sp.Rollback(ctx)
 			return err
@@ -56,11 +56,19 @@ func TestPaymentEventsStoredOnce(t *testing.T) {
 		}
 		return nil
 	}
-	if err := insert("evt_1", &payment); err != nil {
+	applied, ignored, parked, other := "applied", "ignored", "parked", "done"
+	if err := insert("evt_1", &payment, &applied); err != nil {
 		t.Fatalf("the first delivery: %v", err)
 	}
-	wantRefused(t, "the same event again", insert("evt_1", &payment), "23505", "payment_events_provider_id_provider_event_id_key")
-	if err := insert("evt_unknown", nil); err != nil {
+	wantRefused(t, "the same event again", insert("evt_1", &payment, &applied), "23505", "payment_events_provider_id_provider_event_id_key")
+	if err := insert("evt_unknown", nil, &ignored); err != nil {
 		t.Errorf("an event with no known payment: %v; want it recorded", err)
 	}
+	// What the event did (migration 20261216120000): one of three, always
+	// said (no default).
+	if err := insert("evt_parked", &payment, &parked); err != nil {
+		t.Errorf("a parked event: %v; want it recorded", err)
+	}
+	wantRefused(t, "another outcome", insert("evt_other", &payment, &other), "23514", "payment_events_outcome_check")
+	wantRefused(t, "no outcome", insert("evt_none", &payment, nil), "23502", "")
 }

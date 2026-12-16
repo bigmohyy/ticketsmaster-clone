@@ -135,7 +135,8 @@ INSERT INTO tickets (event_id, seat_id, release_id)
   SELECT e.event_id, st.seat_id, r.release_id
   FROM events e JOIN sections sec ON sec.layout_id = e.layout_id JOIN seats st ON st.section_id = sec.section_id
   JOIN releases r ON r.event_id = e.event_id
-  WHERE e.event_name = '%[1]s';`, tag, seats))
+  WHERE e.event_name = '%[1]s'
+  ORDER BY st.seat_id;`, tag, seats))
 	if err != nil {
 		t.Fatalf("fixture: %v", err)
 	}

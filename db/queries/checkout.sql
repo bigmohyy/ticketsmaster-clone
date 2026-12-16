@@ -729,8 +729,9 @@ WHERE
 
 -- name: PaymentEndedByProvider :one
 -- PaymentEndedByProvider says whether the provider ended the payment
--- (a stored payment.failed or payment.expired event), to tell the fan why
--- its page wasn't handed out.
+-- (a stored payment.failed or payment.expired event that was applied: one
+-- ignored because the payment had already ended doesn't count), to tell
+-- the fan why its page wasn't handed out.
 SELECT
   EXISTS (
     SELECT
@@ -739,7 +740,8 @@ SELECT
       payment_events
     WHERE
       payment_id = sqlc.arg (payment_id)
-      AND event_type IN ('payment.failed', 'payment.expired'))::boolean AS ended;
+      AND event_type IN ('payment.failed', 'payment.expired')
+      AND outcome = 'applied')::boolean AS ended;
 
 -- name: GetPaymentProviderID :one
 -- GetPaymentProviderID finds a provider's row by name (the webhook's
@@ -807,24 +809,75 @@ FOR UPDATE;
 
 -- name: RecordPaymentEvent :execrows
 -- RecordPaymentEvent stores a provider event once (D4), in the same
--- transaction as the change it causes; payment_id is NULL for an event
--- whose reference we don't know. No row when the provider sent this event
--- before (its ID is the same across retries): the caller does nothing.
+-- transaction as the change it causes, with what it did (outcome:
+-- applied, ignored or parked; SetPaymentEventOutcome corrects it once the
+-- transaction knows); payment_id is NULL for an event whose reference we
+-- don't know. No row when the provider sent this event before (its ID is
+-- the same across retries): the caller does nothing.
 INSERT INTO
   payment_events (
     provider_id,
     provider_event_id,
     payment_id,
-    event_type
+    event_type,
+    outcome
   )
 VALUES
   (
     sqlc.arg (provider_id),
     sqlc.arg (provider_event_id),
     sqlc.narg (payment_id),
-    sqlc.arg (event_type)
+    sqlc.arg (event_type),
+    sqlc.arg (outcome)
   )
 ON CONFLICT (provider_id, provider_event_id) DO NOTHING;
+
+-- name: SetPaymentEventOutcome :execrows
+-- SetPaymentEventOutcome records what a stored event did, in the
+-- transaction that stored it (an event ignored or parked under the
+-- payment's lock).
+UPDATE payment_events
+SET
+  outcome = sqlc.arg (outcome)
+WHERE
+  provider_id = sqlc.arg (provider_id)
+  AND provider_event_id = sqlc.arg (provider_event_id);
+
+-- name: ApplyParkedRefunds :execrows
+-- ApplyParkedRefunds settles a payment's parked refunds when its success
+-- is applied, under the payment's lock (every event of a payment is stored
+-- under it, so none is added meanwhile): the oldest becomes applied, any
+-- other ignored (the provider refunds a payment once). The count says
+-- whether there was one: the caller then refunds the payment.
+UPDATE payment_events e
+SET
+  outcome = CASE
+    WHEN e.payment_event_id = (
+      SELECT
+        min(p.payment_event_id)
+      FROM
+        payment_events p
+      WHERE
+        p.payment_id = sqlc.arg (payment_id)
+        AND p.outcome = 'parked'
+    ) THEN 'applied'
+    ELSE 'ignored'
+  END
+WHERE
+  e.payment_id = sqlc.arg (payment_id)
+  AND e.outcome = 'parked';
+
+-- name: PaymentHasOrder :one
+-- PaymentHasOrder says whether the payment itself became an order (a
+-- hold's order belongs to the one payment that converted it).
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      orders
+    WHERE
+      payment_id = sqlc.arg (payment_id))::boolean AS has_order;
 
 -- name: SucceedPayment :execrows
 -- SucceedPayment records a pending payment's success with the provider's

@@ -105,6 +105,9 @@ type paymentHooks struct {
 	// hold's lock, before the payment's (proves the lock order hold →
 	// payment, and that the hold is locked).
 	webhookBetweenLocks func()
+	// webhookBeforeCommit runs at the end of HandleEvent's transaction,
+	// before its commit (proves what is logged only after it).
+	webhookBeforeCommit func()
 }
 
 // run calls hook when a test set it.
@@ -199,6 +202,10 @@ func newPaymentFromRow(p paymentRow) Payment {
 //     review, call 1a);
 //   - a page that arrives after the payment was failed is never stored or
 //     returned: 409 payment_not_started.
+//
+// created is true when this call inserted the payment row (201), even if
+// the webhook settled the payment before its page was stored; false when
+// it returned one it found (200).
 func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (payment Payment, created bool, err error) {
 	var (
 		row          paymentRow
@@ -366,6 +373,8 @@ func (p *Payments) refused(ctx context.Context, userID int64, row paymentRow, re
 	switch {
 	case err == nil && now.Status == paymentSucceeded:
 		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already succeeded, which was returned", attrs...)
+	case err == nil && now.Status == paymentRefunded:
+		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already succeeded and been refunded, which was returned", attrs...)
 	case err == nil:
 		slog.WarnContext(ctx, "payment provider refused a checkout session; another call had already stored the payment's page, which was returned", attrs...)
 	case err == errPaymentStopped: //nolint:errorlint // our own sentinel, never wrapped here
@@ -380,8 +389,9 @@ func (p *Payments) refused(ctx context.Context, userID int64, row paymentRow, re
 // whose failure couldn't be recorded, with the payment as it now is:
 //   - another call for it stored its page first: the first page stands,
 //     returned;
-//   - it already succeeded (the webhook beat us): returned, 200, with its
-//     order_id, or null when the money is owed back (D7, build step 4);
+//   - it already succeeded, or succeeded and was refunded (the webhook
+//     beat us): returned with its order_id, or null when the money was
+//     owed back (D7, build step 4; follow-up, item 5);
 //   - the provider ended it (its payment.failed or payment.expired
 //     arrived first): 409 payment_not_started, errPaymentEndedByProvider;
 //   - it was failed by a change to its hold (changed, released or
@@ -393,7 +403,7 @@ func (p *Payments) pageAlreadySettled(ctx context.Context, userID, paymentID int
 	if err != nil {
 		return paymentRow{}, err
 	}
-	if ok && (now.Status == paymentPending && now.CheckoutURL != nil || now.Status == paymentSucceeded) {
+	if ok && (now.Status == paymentPending && now.CheckoutURL != nil || now.Status == paymentSucceeded || now.Status == paymentRefunded) {
 		return now, nil
 	}
 	if ok && now.Status == paymentFailed {

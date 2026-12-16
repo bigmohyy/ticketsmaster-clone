@@ -43,14 +43,13 @@ func testDeps(db Pinger) Deps {
 		Limiter:       ratelimit.NewMemory(1000),
 		GlobalLimiter: ratelimit.NewMemory(10),
 		RateLimit: config.RateLimitConfig{
-			Global:             ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
-			GlobalConcurrency:  100,
-			WebhookConcurrency: 10,
-			Anonymous:          ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
-			User:               ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
-			Signup:             ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
-			Login:              ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
-			Holds:              ratelimit.Rule{Name: "holds", Limit: 20, Per: time.Minute},
+			Global:            ratelimit.Rule{Name: "global", Limit: 10_000, Per: time.Second},
+			GlobalConcurrency: 100,
+			Anonymous:         ratelimit.Rule{Name: "client_anonymous", Limit: 10_000, Per: time.Minute},
+			User:              ratelimit.Rule{Name: "client_user", Limit: 10_000, Per: time.Minute},
+			Signup:            ratelimit.Rule{Name: "signup", Limit: 10, Per: time.Hour},
+			Login:             ratelimit.Rule{Name: "login", Limit: 30, Per: 10 * time.Minute},
+			Holds:             ratelimit.Rule{Name: "holds", Limit: 20, Per: time.Minute},
 		},
 		RequestTimeout: 10 * time.Second,
 		Catalog: catalog.NewHandler(catalog.NewService(catalog.Sources{
@@ -75,7 +74,7 @@ func testDeps(db Pinger) Deps {
 		panic(err)
 	}
 	deps.Payments = checkout.NewPaymentsHandler(payments)
-	deps.Webhooks = checkout.NewWebhookHandler(payments, nil)
+	deps.Webhooks = checkout.NewWebhookHandler(payments, nil, 10)
 	return deps
 }
 
@@ -775,20 +774,22 @@ func (r *readSignal) Read(p []byte) (int, error) {
 	return r.PipeReader.Read(p)
 }
 
-// The webhook has its own in-progress pool (WEBHOOK_MAX_CONCURRENT, review
-// of build step 4, item 4): with it full, the fans' routes still answer,
-// and with the fans' shared pool full, the webhook still answers. A
-// request is kept in progress by a body that never ends; hang returns once
-// its handler is reading it, so the pool is full before anything else is
-// sent (a probe sent earlier could take a slot for a moment and make a
-// hanging request be refused).
+// The webhook is out of the shared in-progress pool, and its own pool
+// (WEBHOOK_MAX_CONCURRENT) is taken only around applying a signed event
+// (review of build step 4, item 4; follow-up, item 1; the pool itself is
+// tested in checkout's webhook_handler_test.go): webhooks whose bodies
+// never end hold no slot, so the fans' routes and further webhooks still
+// answer; and with the fans' shared pool full, the webhook still answers.
+// A request is kept in progress by a body that never ends; hang returns
+// once its handler is reading it, so it is in progress before anything
+// else is sent.
 func TestWebhookHasItsOwnConcurrencyPool(t *testing.T) {
 	const origin = "http://localhost:5173"
 	start := func(t *testing.T) (hang func(path, origin string), send func(method, path string) int) {
 		deps := testDeps(fakePinger{})
 		deps.CORS.AllowedOrigins = []string{origin}
 		deps.RateLimit.GlobalConcurrency = 1
-		deps.RateLimit.WebhookConcurrency = 2
+		deps.Webhooks = checkout.NewWebhookHandler(nil, nil, 1)
 		srv := New(deps)
 		var wg sync.WaitGroup
 		t.Cleanup(wg.Wait) // after the pipes close (cleanups run last-in first-out)
@@ -826,15 +827,15 @@ func TestWebhookHasItsOwnConcurrencyPool(t *testing.T) {
 		return hang, send
 	}
 
-	t.Run("the webhook pool full", func(t *testing.T) {
+	t.Run("webhook bodies that never end", func(t *testing.T) {
 		hang, send := start(t)
 		hang(webhookPath, "")
 		hang(webhookPath, "")
-		if code := send(http.MethodPost, webhookPath); code != http.StatusTooManyRequests {
-			t.Errorf("a third webhook: %d; want 429 (its pool of 2 is full)", code)
+		if code := send(http.MethodPost, webhookPath); code != http.StatusUnauthorized {
+			t.Errorf("a third webhook: %d; want 401 from its handler (the two reading bodies hold none of its pool of 1)", code)
 		}
 		if code := send(http.MethodGet, "/does-not-exist"); code != http.StatusNotFound {
-			t.Errorf("a fan's request: %d; want 404 (answered: the webhooks hold none of the shared pool)", code)
+			t.Errorf("a fan's request: %d; want 404 (answered: the webhooks hold none of the shared pool of 1)", code)
 		}
 	})
 	t.Run("the shared pool full", func(t *testing.T) {

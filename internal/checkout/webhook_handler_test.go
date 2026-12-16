@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -47,23 +48,19 @@ func eventBody(id, typ, ref string, cents int64, paidAt *time.Time) string {
 // parsing: no signature, another secret, a timestamp past the 5-minute
 // tolerance, a changed body (401 invalid_signature); no secret configured
 // (401 for everything). Then: a body over 64 KiB (400 body_too_large),
-// signed garbage (400 invalid_json), a success without paid_at (400
-// invalid_event). A refund before its success is parked (200 "parked",
-// follow-up of build step 4, item 2) and applied with the success.
+// signed garbage (400 invalid_json), a success without paid_at (200
+// "ignored": it can never be valid, follow-up 2 of build step 4, item 5).
+// A refund before its success is parked (200 "parked") and ends the
+// pending payment and its hold (follow-up 2, item 1); the success then
+// refunds it (200 "processed").
 func TestWebhookHandler(t *testing.T) {
 	tx := testTx(t)
-	f := newFixture(t, tx, 1)
+	f := newFixture(t, tx, 2)
 	p := newTestPayments(t, tx, &fakeProvider{})
 	h := NewWebhookHandler(p, webhookSecret, 10)
 	_, hold, payment, ref := paying(t, tx, p, f, "http_buyer", f.tickets[0])
 	now := time.Now()
 	sign := func(body string) string { return webhooksig.Sign(webhookSecret, now, []byte(body)) }
-
-	refund := eventBody(eventID("http-refund"), EventPaymentRefunded, ref, payment.AmountCents, nil)
-	rec := postWebhook(h, refund, sign(refund))
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"result":"parked"}` {
-		t.Errorf("a refund before its success: %d %s; want 200 parked", rec.Code, rec.Body)
-	}
 
 	paid := now.Add(-time.Second)
 	success := eventBody(eventID("http-success"), EventPaymentSucceeded, ref, payment.AmountCents, &paid)
@@ -94,18 +91,34 @@ func TestWebhookHandler(t *testing.T) {
 		}
 	}
 
-	rec = postWebhook(h, success, sign(success))
+	rec := postWebhook(h, success, sign(success))
 	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"result":"processed"}` {
 		t.Fatalf("a signed success: %d %s; want 200 processed", rec.Code, rec.Body)
 	}
 	if st, _ := holdStatus(t, tx, hold.ID); st != statusConverted {
 		t.Errorf("the hold: %s; want converted", st)
 	}
-	if got := readPayment(t, tx, payment.ID); got.Status != paymentRefunded {
-		t.Errorf("the payment: %+v; want refunded by the parked refund", got)
-	}
 	if rec := postWebhook(h, success, sign(success)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"duplicate"`) {
 		t.Errorf("its redelivery: %d %s; want 200 duplicate", rec.Code, rec.Body)
+	}
+
+	// A refund before its success, another fan's hold: 200 parked, the
+	// payment failed and the hold released; the success then refunds it.
+	_, hold2, payment2, ref2 := paying(t, tx, p, f, "http_refunded", f.tickets[1])
+	refund := eventBody(eventID("http-refund"), EventPaymentRefunded, ref2, payment2.AmountCents, nil)
+	rec = postWebhook(h, refund, sign(refund))
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"result":"parked"}` {
+		t.Errorf("a refund before its success: %d %s; want 200 parked", rec.Code, rec.Body)
+	}
+	if st, _ := holdStatus(t, tx, hold2.ID); st != statusReleased {
+		t.Errorf("after the early refund: the hold %s; want released", st)
+	}
+	success2 := eventBody(eventID("http-success-2"), EventPaymentSucceeded, ref2, payment2.AmountCents, &paid)
+	if rec := postWebhook(h, success2, sign(success2)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"processed"`) {
+		t.Errorf("its success: %d %s; want 200 processed", rec.Code, rec.Body)
+	}
+	if got := readPayment(t, tx, payment2.ID); got.Status != paymentRefunded || got.Orders != 0 {
+		t.Errorf("the payment: %+v; want refunded by the parked refund, no order", got)
 	}
 	// The parked refund redelivered: stored already, a duplicate.
 	if rec := postWebhook(h, refund, sign(refund)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"duplicate"`) {
@@ -121,8 +134,8 @@ func TestWebhookHandler(t *testing.T) {
 		t.Errorf("signed garbage: %d %s; want 400 invalid_json", rec.Code, rec.Body)
 	}
 	noTime := eventBody(eventID("http-no-time"), EventPaymentSucceeded, ref, payment.AmountCents, nil)
-	if rec := postWebhook(h, noTime, sign(noTime)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"invalid_event"`) {
-		t.Errorf("a success without paid_at: %d %s; want 400 invalid_event", rec.Code, rec.Body)
+	if rec := postWebhook(h, noTime, sign(noTime)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ignored"`) {
+		t.Errorf("a success without paid_at: %d %s; want 200 ignored", rec.Code, rec.Body)
 	}
 }
 
@@ -217,6 +230,36 @@ func TestWebhookPoolTakenOnlyToApplyAnEvent(t *testing.T) {
 			t.Errorf("events applied: %d; want 2 (the busy one refused before applying)", got)
 		}
 	})
+	t.Run("a failed event gives its slot back", func(t *testing.T) {
+		// Follow-up 2, item 8: an error or a panic while applying still
+		// frees the slot (the deferred release), so the pool of 1 never
+		// stays full.
+		h := NewWebhookHandler(nil, webhookSecret, 1)
+		var calls atomic.Int32
+		h.handle = func(context.Context, ProviderEvent) (EventResult, error) {
+			switch calls.Add(1) {
+			case 1:
+				return "", errors.New("the database is down")
+			case 2:
+				panic("a bug while applying")
+			}
+			return EventProcessed, nil
+		}
+		body, sig := signed(eventID("pool-fails"))
+		if rec := postWebhook(h, body, sig); rec.Code != http.StatusInternalServerError {
+			t.Errorf("a failing event: %d %s; want 500", rec.Code, rec.Body)
+		}
+		func() {
+			defer func() { _ = recover() }() // the server's Recover middleware answers 500
+			postWebhook(h, body, sig)
+		}()
+		if rec := postWebhook(h, body, sig); rec.Code != http.StatusOK {
+			t.Errorf("an event after a failed and a panicking one: %d %s; want 200 (the slot given back)", rec.Code, rec.Body)
+		}
+		if got := calls.Load(); got != 3 {
+			t.Errorf("events applied: %d; want 3", got)
+		}
+	})
 }
 
 // Refused signatures are logged at most once per 10 seconds (anyone can
@@ -268,51 +311,66 @@ func TestWebhookOverHTTPConverts(t *testing.T) {
 }
 
 // The event's shape (webhookEvent.Validate, review of build step 4, item
-// 9): an id and a type, each at most 255 characters, and our reference
-// for the four known types; an unknown type needs none (it is ignored,
-// 2xx). Over HTTP, a signed event of a bad shape is 400 invalid_event and
-// never reaches the service.
+// 9; follow-up 2, item 5): for the four known types an id and our
+// reference, each at most 255 characters, and paid_at on a success; an
+// unknown type passes whatever its fields (D16). Over HTTP, a signed
+// event of a bad shape is answered 200: it reaches the service with
+// Malformed set (which stores it as ignored), never 400.
 func TestWebhookEventValidate(t *testing.T) {
 	long := strings.Repeat("x", maxEventField+1)
+	paid := time.Now()
 	event := func(id, typ, ref string) webhookEvent {
 		var e webhookEvent
 		e.ID, e.Type, e.Data.Reference = id, typ, ref
+		if typ == EventPaymentSucceeded {
+			e.Data.PaidAt = &paid
+		}
 		return e
 	}
+	noPaidAt := event("evt_1", EventPaymentSucceeded, "pay_x")
+	noPaidAt.Data.PaidAt = nil
 	for _, tc := range []struct {
 		name string
 		ev   webhookEvent
 		ok   bool
 	}{
 		{"complete", event("evt_1", EventPaymentFailed, "pay_x"), true},
+		{"a complete success", event("evt_1", EventPaymentSucceeded, "pay_x"), true},
 		{"the longest fields", event(long[1:], EventPaymentFailed, long[1:]), true},
 		{"an unknown type without a reference", event("evt_1", "payment.disputed", ""), true},
+		{"an unknown type, a long reference", event("evt_1", "payment.disputed", long), true},
+		{"an unknown type, no id", event("", "payment.disputed", "pay_x"), true},
+		{"a long type", event(long, long, long), true}, // unknown
+		{"no type", event("", "", ""), true},           // unknown
 		{"no id", event("", EventPaymentFailed, "pay_x"), false},
 		{"a long id", event(long, EventPaymentFailed, "pay_x"), false},
-		{"no type", event("evt_1", "", "pay_x"), false},
-		{"a long type", event("evt_1", long, "pay_x"), false},
 		{"no reference", event("evt_1", EventPaymentSucceeded, ""), false},
 		{"a long reference", event("evt_1", EventPaymentFailed, long), false},
-		{"an unknown type, a long reference", event("evt_1", "payment.disputed", long), false},
+		{"a success without paid_at", noPaidAt, false},
 	} {
 		err := tc.ev.Validate()
 		if tc.ok {
-			if err != nil {
+			if err != nil || tc.ev.malformed() != "" {
 				t.Errorf("%s: %v; want valid", tc.name, err)
 			}
 			continue
 		}
-		if code, ok := asCode(err); !ok || code != "invalid_event" {
-			t.Errorf("%s: %v; want invalid_event", tc.name, err)
+		if code, ok := asCode(err); !ok || code != "invalid_event" || tc.ev.malformed() == "" {
+			t.Errorf("%s: %v; want invalid_event, and a Malformed message", tc.name, err)
 		}
 	}
 
-	// Over HTTP: signed but shapeless, refused before the service (which
-	// would look up the reference).
+	// Over HTTP: signed but shapeless, answered 200 with the service's
+	// result, the event passed on with Malformed set.
 	h := NewWebhookHandler(nil, webhookSecret, 10)
+	var got ProviderEvent
+	h.handle = func(_ context.Context, ev ProviderEvent) (EventResult, error) { got = ev; return EventIgnored, nil }
 	body := eventBody("", EventPaymentFailed, "pay_x", 100, nil)
 	rec := postWebhook(h, body, webhooksig.Sign(webhookSecret, time.Now(), []byte(body)))
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"invalid_event"`) {
-		t.Errorf("a signed event without an id: %d %s; want 400 invalid_event", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ignored"`) {
+		t.Errorf("a signed event without an id: %d %s; want 200 ignored", rec.Code, rec.Body)
+	}
+	if !strings.Contains(got.Malformed, "id") {
+		t.Errorf("the event passed on: %+v; want Malformed naming the id", got)
 	}
 }

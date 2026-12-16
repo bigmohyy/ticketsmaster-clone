@@ -728,10 +728,12 @@ WHERE
   p.hold_id = sqlc.arg (hold_id);
 
 -- name: PaymentEndedByProvider :one
--- PaymentEndedByProvider says whether the provider ended the payment
--- (a stored payment.failed or payment.expired event that was applied: one
--- ignored because the payment had already ended doesn't count), to tell
--- the fan why its page wasn't handed out.
+-- PaymentEndedByProvider says whether the provider ended the payment, to
+-- tell the fan why its page wasn't handed out: a stored payment.failed or
+-- payment.expired event that was applied (one ignored because the payment
+-- had already ended doesn't count), or a payment.refunded parked on it
+-- (an early refund, which fails a pending payment: follow-up 3 of build
+-- step 4, item 3).
 SELECT
   EXISTS (
     SELECT
@@ -740,8 +742,12 @@ SELECT
       payment_events
     WHERE
       payment_id = sqlc.arg (payment_id)
-      AND event_type IN ('payment.failed', 'payment.expired')
-      AND outcome = 'applied')::boolean AS ended;
+      AND (
+        event_type IN ('payment.failed', 'payment.expired')
+        AND outcome = 'applied'
+        OR event_type = 'payment.refunded'
+        AND outcome = 'parked'
+      ))::boolean AS ended;
 
 -- name: GetPaymentProviderID :one
 -- GetPaymentProviderID finds a provider's row by name (the webhook's

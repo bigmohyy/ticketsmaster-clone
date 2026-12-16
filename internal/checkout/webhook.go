@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 )
@@ -33,7 +34,10 @@ func knownEventType(t string) bool {
 	return false
 }
 
-// errInvalidEvent is 400: an event the provider can't have meant (D16).
+// errInvalidEvent is what webhookEvent.Validate finds wrong with a signed
+// event of a known type (its message becomes ProviderEvent.Malformed).
+// It isn't answered 400 any more (follow-up 2 of build step 4, item 5): the
+// provider would only send it again, and it can never be valid.
 func errInvalidEvent(message string) error {
 	return apperr.Invalid("invalid_event", message)
 }
@@ -47,6 +51,10 @@ type ProviderEvent struct {
 	AmountCents int64
 	Currency    string
 	PaidAt      *time.Time // payment.succeeded only
+	// Malformed says why a signed event of a known type can never be valid
+	// (a missing or over-long ID or reference, a success without paid_at:
+	// the handler's webhookEvent.Validate); "" when it is well formed.
+	Malformed string
 }
 
 // EventResult says what an event did, for the webhook's answer and tests.
@@ -76,7 +84,35 @@ const (
 	refundEventCancelled = "event_cancelled"
 	refundAlreadyFailed  = "payment_already_failed"
 	refundTicketsChanged = "hold_tickets_changed"
+	// refundInvalidEvent: a payment.succeeded without paid_at, its
+	// reference ours (follow-up 3 of build step 4, item 1): the money moved,
+	// but the event can't be trusted to say when.
+	refundInvalidEvent = "invalid_event"
 )
+
+// maxLoggedField bounds an unknown event's type and ID in its log line
+// (follow-up 3, item 4): any length is accepted, never logged whole.
+const maxLoggedField = 100
+
+// truncated cuts s to at most n bytes, on a character boundary.
+func truncated(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
+}
+
+// usableField says whether an event's ID or reference can be stored and
+// looked up: present and at most maxEventField bytes.
+func usableField(s string) bool { return s != "" && len(s) <= maxEventField }
+
+// missingPaidAt says whether ev is a payment.succeeded without paid_at.
+func missingPaidAt(ev ProviderEvent) bool {
+	return ev.Type == EventPaymentSucceeded && ev.PaidAt == nil
+}
 
 // eventOutcome is what HandleEvent's transaction did, logged and acted on
 // after the commit.
@@ -92,6 +128,12 @@ type eventOutcome struct {
 	refundedSold bool   // a refund of a payment that itself became an order
 	parkedRefund bool   // the success also applied a refund parked before it
 	impossible   bool   // doesn't apply to the payment's state
+	malformed    string // ev.Malformed: the event can never be valid (ERROR)
+	// A refund parked on the hold's pending payment (follow-up 2, item 1):
+	// the payment failed, and the hold ended (endedHold: released or
+	// expired) when it was still active.
+	failedForRefund bool
+	endedHold       string
 
 	// A conversion refused because the hold's tickets don't add up to the
 	// payment (refundTicketsChanged), logged at ERROR after the commit.
@@ -126,35 +168,48 @@ type eventOutcome struct {
 //     or failed with nothing owed) it is parked (follow-up, item 2):
 //     stored with outcome parked, answered 2xx, and applied in the
 //     transaction that applies the payment's success, which then goes on
-//     to refunded. One that never meets a success stays parked: the
-//     payment owes nothing. A refunded payment owes nothing (the refunds
-//     job skips it);
+//     to refunded. On the hold's pending payment it also fails the payment
+//     and ends the hold, its tickets freed (follow-up 2, item 1:
+//     endForEarlyRefund); on a failed one it is only parked. One that
+//     never meets a success stays parked: the payment owes nothing. A
+//     refunded payment owes nothing (the refunds job skips it);
 //   - an event that doesn't apply to the payment's state is recorded and
 //     ignored (logged).
 //
 // Every stored event says what it did (payment_events.outcome: applied,
 // ignored or parked). An unknown type or reference is ignored (2xx,
-// logged); the latter is recorded with no payment. After the commit the
+// logged); the latter is recorded with no payment. A known type that can
+// never be valid (ev.Malformed, logged at ERROR: follow-up 2, item 5) is
+// recorded as ignored, linked to its payment when its reference is ours
+// (follow-up 3, item 1), with no payment otherwise; a payment.succeeded
+// without paid_at on our payment is applied as a success that can't
+// become an order (refundInvalidEvent: a refund owed). After the commit the
 // touched sections' seat cache is cleared. The event's shape (an ID, a
 // type, a reference) was checked by the handler (webhookEvent.Validate).
 func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResult, error) {
 	if !knownEventType(ev.Type) {
-		slog.WarnContext(ctx, "payment webhook: unknown event type, ignored", "provider_event_id", ev.ID, "type", ev.Type)
+		slog.WarnContext(ctx, "payment webhook: unknown event type, ignored",
+			"provider_event_id", truncated(ev.ID, maxLoggedField), "type", truncated(ev.Type, maxLoggedField))
 		return EventIgnored, nil
 	}
-	if ev.Type == EventPaymentSucceeded && ev.PaidAt == nil {
+	if ev.Malformed == "" && missingPaidAt(ev) {
 		// fakepay always sends it: a broken body, not a late payment
-		// (decided 2026-12-15).
-		slog.ErrorContext(ctx, "payment webhook: payment.succeeded without paid_at", "provider_event_id", ev.ID)
-		return "", errInvalidEvent("A payment.succeeded event needs paid_at.")
+		// (decided 2026-12-15). Checked here too, for any caller.
+		ev.Malformed = "A payment.succeeded event needs paid_at."
 	}
 	providerID, err := p.repo.paymentProviderID(ctx, p.provider.Name())
 	if err != nil {
 		return "", err
 	}
+	if ev.Malformed != "" && (!usableField(ev.ID) || !usableField(ev.Reference)) {
+		return p.ignoreMalformed(ctx, providerID, ev)
+	}
 	ref, ok, err := p.repo.findPaymentByReference(ctx, providerID, ev.Reference)
 	if err != nil {
 		return "", err
+	}
+	if !ok && ev.Malformed != "" {
+		return p.ignoreMalformed(ctx, providerID, ev)
 	}
 	if !ok {
 		recorded, err := p.repo.recordPaymentEvent(ctx, providerID, ev.ID, 0, ev.Type, outcomeIgnored)
@@ -172,7 +227,7 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 
 	var out eventOutcome
 	err = inTxRetrying(ctx, p.repo, func(tx *Repository) error {
-		out = eventOutcome{paymentID: ref.PaymentID, holdID: ref.HoldID} // a retry starts over
+		out = eventOutcome{paymentID: ref.PaymentID, holdID: ref.HoldID, malformed: ev.Malformed} // a retry starts over
 		h, err := tx.lockHoldForWebhook(ctx, ref.HoldID)
 		if err != nil {
 			return err
@@ -217,9 +272,40 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 	return out.result, nil
 }
 
+// ignoreMalformed handles a signed event of a known type that can never be
+// valid and whose reference isn't one of our payments (follow-up 2 of
+// build step 4, item 5): answered 2xx, since the provider would only send
+// it again, stored as ignored with no payment (the provider's mistake,
+// kept for the record) and logged at ERROR. An
+// event whose own ID is missing or over-long can't be stored (nothing to
+// dedupe it by): logged at ERROR only, without the ID.
+func (p *Payments) ignoreMalformed(ctx context.Context, providerID int64, ev ProviderEvent) (EventResult, error) {
+	if ev.ID == "" || len(ev.ID) > maxEventField {
+		slog.ErrorContext(ctx, "payment webhook: a signed event that can never be valid, and has no usable id; ignored, not recorded",
+			"type", ev.Type, "id_length", len(ev.ID), "problem", ev.Malformed)
+		return EventIgnored, nil
+	}
+	recorded, err := p.repo.recordPaymentEvent(ctx, providerID, ev.ID, 0, ev.Type, outcomeIgnored)
+	if err != nil {
+		return "", err
+	}
+	if !recorded {
+		return EventDuplicate, nil
+	}
+	slog.ErrorContext(ctx, "payment webhook: a signed event that can never be valid; recorded and ignored",
+		"provider_event_id", ev.ID, "type", ev.Type, "problem", ev.Malformed)
+	return EventIgnored, nil
+}
+
 // applyEvent applies a newly stored event under the hold's and the
 // payment's locks, saying in out what it did.
 func (p *Payments) applyEvent(ctx context.Context, tx *Repository, h webhookHold, pay lockedPayment, ev ProviderEvent, out *eventOutcome) error {
+	if ev.Malformed != "" && !missingPaidAt(ev) {
+		// Can never be valid: stored against its payment, nothing changed
+		// (follow-up 3, item 1).
+		out.result = EventIgnored
+		return nil
+	}
 	switch ev.Type {
 	case EventPaymentSucceeded:
 		if err := p.applySuccess(ctx, tx, h, pay, ev, out); err != nil || out.impossible {
@@ -246,11 +332,43 @@ func (p *Payments) applyEvent(ctx context.Context, tx *Repository, h webhookHold
 			return nil
 		case pay.Status == paymentSucceeded, pay.Status == paymentFailed && pay.RefundDueAt != nil:
 			return refundTookMoney(ctx, tx, pay.ID, out)
-		default: // pending, or failed with nothing owed: no money taken yet
+		case pay.Status == paymentPending:
+			out.result = EventParked
+			return p.endForEarlyRefund(ctx, tx, h, pay, out)
+		default: // failed with nothing owed: the hold may be a newer payment's
 			out.result = EventParked
 			return nil
 		}
 	}
+}
+
+// endForEarlyRefund handles a refund parked on the hold's pending payment
+// (its live one: one pending per hold), the owner's rule of 2026-12-16
+// (follow-up 2 of build step 4, item 1): the provider has already given
+// the money back, so the payment can't be paid for any more. It fails
+// (its page kept: an attempt), and the hold, when still active, ends now
+// (released, or expired when past its expiry) with its tickets freed (the
+// seat cache cleared after the commit). A success arriving later finds a
+// failed payment and the parked refund: refunded, nothing owed, no order.
+func (p *Payments) endForEarlyRefund(ctx context.Context, tx *Repository, h webhookHold, pay lockedPayment, out *eventOutcome) error {
+	if ok, err := tx.failPayment(ctx, pay.ID); err != nil || !ok {
+		return orBug(err, "payment %d stopped being pending under its lock", pay.ID)
+	}
+	out.failedForRefund = true
+	if h.Status != statusActive {
+		return nil
+	}
+	end := statusReleased
+	if h.PastExpiry {
+		end = statusExpired
+	}
+	if err := tx.endHold(ctx, h.ID, end); err != nil {
+		return err
+	}
+	out.endedHold = end
+	var err error
+	out.tickets, err = tx.freeAllHoldTickets(ctx, h.ID)
+	return err
 }
 
 // refundTookMoney refunds a payment that took money (succeeded, or failed
@@ -268,17 +386,25 @@ func refundTookMoney(ctx context.Context, tx *Repository, paymentID int64, out *
 // applySuccess handles payment.succeeded under the hold's and the
 // payment's locks.
 func (p *Payments) applySuccess(ctx context.Context, tx *Repository, h webhookHold, pay lockedPayment, ev ProviderEvent, out *eventOutcome) error {
-	paidAt := *ev.PaidAt
 	switch pay.Status {
 	case paymentPending:
 	case paymentFailed:
+		if pay.RefundDueAt != nil {
+			// A second success on it, under another event ID (follow-up 2,
+			// item 6): the money is owed back once.
+			out.result, out.impossible = EventIgnored, true
+			return nil
+		}
 		// Money arrived after we gave up on this payment: owed back. The
 		// status stays failed (another payment may be the hold's live
 		// one now).
-		if _, err := tx.markFailedPaymentRefundDue(ctx, pay.ID, paidAt); err != nil {
+		if _, err := tx.markFailedPaymentRefundDue(ctx, pay.ID, ev.PaidAt); err != nil {
 			return err
 		}
 		out.refundReason = refundAlreadyFailed
+		if ev.PaidAt == nil {
+			out.refundReason = refundInvalidEvent
+		}
 		return nil
 	default: // succeeded or refunded: a second success, under another event ID
 		out.result, out.impossible = EventIgnored, true
@@ -289,13 +415,13 @@ func (p *Payments) applySuccess(ctx context.Context, tx *Repository, h webhookHo
 		return err
 	}
 	if reason == "" {
-		reason, err = p.convert(ctx, tx, h, pay, paidAt, out)
+		reason, err = p.convert(ctx, tx, h, pay, *ev.PaidAt, out)
 		if err != nil || reason == "" {
 			return err
 		}
 	}
 	// It can't become an order: the payment succeeds, the money owed back.
-	if ok, err := tx.succeedPayment(ctx, pay.ID, paidAt, true); err != nil || !ok {
+	if ok, err := tx.succeedPayment(ctx, pay.ID, ev.PaidAt, true); err != nil || !ok {
 		return orBug(err, "payment %d stopped being pending under its lock", pay.ID)
 	}
 	out.refundReason = reason
@@ -321,6 +447,8 @@ func (p *Payments) applySuccess(ctx context.Context, tx *Repository, h webhookHo
 // expires_at; the decisions of 2026-12-15).
 func cannotConvert(ctx context.Context, tx *Repository, h webhookHold, pay lockedPayment, ev ProviderEvent) (string, error) {
 	switch {
+	case ev.PaidAt == nil:
+		return refundInvalidEvent, nil
 	case ev.AmountCents != pay.AmountCents || ev.Currency != pay.Currency:
 		return refundAmountMismatch, nil
 	case h.Status != statusActive:
@@ -365,7 +493,7 @@ func (p *Payments) convert(ctx context.Context, tx *Repository, h webhookHold, p
 		out.ticketCount, out.ticketCents = len(tickets), sum
 		return refundTicketsChanged, nil
 	}
-	if ok, err := tx.succeedPayment(ctx, pay.ID, paidAt, false); err != nil || !ok {
+	if ok, err := tx.succeedPayment(ctx, pay.ID, &paidAt, false); err != nil || !ok {
 		return "", orBug(err, "payment %d stopped being pending under its lock", pay.ID)
 	}
 	orderID, err := tx.createOrder(ctx, pay.UserID, pay.ID, pay.AmountCents)
@@ -394,21 +522,32 @@ func orBug(err error, format string, args ...any) error {
 	return fmt.Errorf("bug: "+format, args...)
 }
 
-// logEvent writes what an event did, after its commit.
+// logEvent writes what an event did, after its commit: one line per
+// event.
 func (p *Payments) logEvent(ctx context.Context, ev ProviderEvent, out eventOutcome) {
 	attrs := []any{"provider_event_id", ev.ID, "type", ev.Type, "payment_id", out.paymentID, "hold_id", out.holdID}
-	defer func() {
-		// A success that also applied a refund parked before it.
-		switch {
-		case out.parkedRefund && out.refundedSold:
-			slog.WarnContext(ctx, "payment refunded by the provider after its order was created (the refund had arrived before the success); the order and its tickets are unchanged", attrs...)
-		case out.parkedRefund:
-			slog.InfoContext(ctx, "payment refunded: the refund that had arrived before its success was applied; nothing is owed", attrs...)
-		}
-	}()
+	if out.malformed != "" {
+		attrs = append(attrs, "problem", out.malformed)
+	}
+	if out.parkedRefund {
+		// The success also applied a refund that had arrived before it
+		// (follow-up 2, item 2): nothing is owed, whatever kept it from
+		// becoming an order; never "a refund is owed".
+		p.logParkedRefundApplied(ctx, out, append(attrs, "payment_status_before", out.statusBefore))
+		return
+	}
 	switch {
 	case out.result == EventDuplicate:
 		slog.InfoContext(ctx, "payment webhook: event received before; nothing done", attrs...)
+	case out.malformed != "" && out.result == EventIgnored && !out.impossible:
+		slog.ErrorContext(ctx, "payment webhook: a signed event that can never be valid; recorded against its payment and ignored", attrs...)
+	case out.result == EventParked && out.failedForRefund:
+		// A fan's hold may end here: worth a WARN.
+		a := append(attrs, "payment_status", out.statusBefore)
+		if out.endedHold != "" {
+			a = append(a, "hold_status", out.endedHold, "tickets_freed", len(out.tickets))
+		}
+		slog.WarnContext(ctx, "payment webhook: a refund arrived before the payment's success; parked, the payment failed and its hold ended (if active), nothing is owed", a...)
 	case out.result == EventParked:
 		slog.InfoContext(ctx, "payment webhook: a refund arrived before the payment took any money; parked until its success arrives",
 			append(attrs, "payment_status", out.statusBefore)...)
@@ -421,14 +560,38 @@ func (p *Payments) logEvent(ctx context.Context, ev ProviderEvent, out eventOutc
 		slog.ErrorContext(ctx, "payment succeeded but the hold's tickets don't add up to it; not converted, a refund is owed",
 			append(attrs, "reason", out.refundReason, "tickets", out.ticketCount, "tickets_cents", out.ticketCents,
 				"payment_cents", ev.AmountCents)...)
-	case out.refundReason == refundAmountMismatch:
+	case out.refundReason == refundAmountMismatch, out.refundReason == refundInvalidEvent:
 		slog.ErrorContext(ctx, "payment succeeded but can't become an order; a refund is owed", append(attrs, "reason", out.refundReason)...)
 	case out.refundReason != "":
 		slog.WarnContext(ctx, "payment succeeded but can't become an order; a refund is owed", append(attrs, "reason", out.refundReason)...)
-	case out.refundedSold && !out.parkedRefund:
+	case out.refundedSold:
 		slog.WarnContext(ctx, "payment refunded by the provider after its order was created; the order and its tickets are unchanged", attrs...)
 	default:
 		slog.InfoContext(ctx, "payment webhook: event applied", attrs...)
+	}
+}
+
+// logParkedRefundApplied writes the one line of a success that applied a
+// refund parked before it: the payment is refunded and nothing is owed.
+// A wrong amount or tickets that don't add up stay at ERROR, an order
+// kept with its tickets (decision 3) at WARN.
+func (p *Payments) logParkedRefundApplied(ctx context.Context, out eventOutcome, attrs []any) {
+	if out.refundReason != "" {
+		attrs = append(attrs, "reason", out.refundReason)
+	}
+	switch {
+	case out.refundedSold:
+		slog.WarnContext(ctx, "payment succeeded and its order was created, but the provider had already refunded it (the refund arrived before the success); nothing is owed, the order and its tickets are unchanged",
+			append(attrs, "order_id", out.orderID)...)
+	case out.refundReason == refundTicketsChanged:
+		slog.ErrorContext(ctx, "payment succeeded but the hold's tickets don't add up to it, and the provider had already refunded it (the refund arrived before the success); not converted, nothing is owed",
+			append(attrs, "tickets", out.ticketCount, "tickets_cents", out.ticketCents)...)
+	case out.refundReason == refundInvalidEvent:
+		slog.ErrorContext(ctx, "payment succeeded without paid_at, and the provider had already refunded it (the refund arrived before the success); not converted, nothing is owed", attrs...)
+	case out.refundReason == refundAmountMismatch:
+		slog.ErrorContext(ctx, "payment succeeded with another amount or currency, and the provider had already refunded it (the refund arrived before the success); not converted, nothing is owed", attrs...)
+	default:
+		slog.InfoContext(ctx, "payment succeeded but was already refunded by the provider (the refund arrived before the success); not converted, nothing is owed", attrs...)
 	}
 }
 

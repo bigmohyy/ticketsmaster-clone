@@ -85,22 +85,41 @@ type webhookEvent struct {
 	} `json:"data"`
 }
 
-// Validate checks the event's shape (review of build step 4, item 9): an
-// ID and a type, each at most maxEventField characters, and, for the four
-// types we know, our payment's reference (at most as long). An unknown
-// type needs no reference: it is answered 2xx and ignored (D16). 400
-// invalid_event otherwise. Run after the signature check and the parse;
-// what the event means is the service's (Payments.HandleEvent).
+// Validate checks the shape of an event of one of the four types we know
+// (review of build step 4, item 9): an ID and our payment's reference,
+// each at most maxEventField characters, and paid_at on a success. An
+// unknown type passes whatever its fields (D16: 2xx, ignored). Run after
+// the signature check and the parse. A failure isn't answered 400
+// (follow-up 2, item 5): its message goes to the service as
+// ProviderEvent.Malformed, which stores the event as ignored, logs it at
+// ERROR and answers 2xx; what an event means is the service's
+// (Payments.HandleEvent).
 func (e webhookEvent) Validate() error {
+	if !knownEventType(e.Type) {
+		return nil
+	}
 	switch {
 	case e.ID == "" || len(e.ID) > maxEventField:
 		return errInvalidEvent("The event needs an id of at most 255 characters.")
-	case e.Type == "" || len(e.Type) > maxEventField:
-		return errInvalidEvent("The event needs a type of at most 255 characters.")
-	case len(e.Data.Reference) > maxEventField || e.Data.Reference == "" && knownEventType(e.Type):
+	case e.Data.Reference == "" || len(e.Data.Reference) > maxEventField:
 		return errInvalidEvent("The event needs the payment's reference, of at most 255 characters.")
+	case e.Type == EventPaymentSucceeded && e.Data.PaidAt == nil:
+		return errInvalidEvent("A payment.succeeded event needs paid_at.")
 	}
 	return nil
+}
+
+// malformed is Validate's message, "" when the event is well formed.
+func (e webhookEvent) malformed() string {
+	var ae *apperr.Error
+	switch err := e.Validate(); {
+	case err == nil:
+		return ""
+	case errors.As(err, &ae):
+		return ae.Message
+	default:
+		return err.Error()
+	}
 }
 
 // webhookResponse is the webhook's 200 body: what the event did. The
@@ -113,8 +132,9 @@ type webhookResponse struct {
 // read (at most 64 KiB, else 400 body_too_large), its signature checked
 // over the raw bytes before any parsing (D3: 401 invalid_signature when
 // missing, malformed, outside the 5-minute tolerance or wrong), then
-// parsed (400 invalid_json), its shape checked (Validate: 400
-// invalid_event) and applied (Payments.HandleEvent) in one of the
+// parsed (400 invalid_json), its shape checked (Validate: an event that
+// can never be valid is stored as ignored and answered 2xx, follow-up 2,
+// item 5) and applied (Payments.HandleEvent) in one of the
 // WEBHOOK_MAX_CONCURRENT slots, taken without waiting only now: all of it
 // before runs outside the cap, so a slow body or a forged signature never
 // holds a slot; with none free, 429 webhook_busy with Retry-After.
@@ -123,8 +143,8 @@ type webhookResponse struct {
 // signature covers the exact bytes sent, so they must be kept and checked
 // before any parsing; and a provider's body may carry fields we don't
 // know (DecodeJSON refuses them) and needn't say Content-Type JSON. 200 when
-// processed, already processed, parked or ignored; 400 for an event that
-// can't be meant; 429 webhook_busy and 5xx (our own failures) for one the
+// processed, already processed, parked or ignored (malformed ones too);
+// 400 for a body that isn't JSON; 429 webhook_busy and 5xx (our own failures) for one the
 // provider must send again.
 func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes))
@@ -153,10 +173,6 @@ func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, errWebhookJSON)
 		return
 	}
-	if err := ev.Validate(); err != nil {
-		httpx.WriteError(w, r, err)
-		return
-	}
 	select {
 	case h.slots <- struct{}{}:
 		defer func() { <-h.slots }()
@@ -167,6 +183,7 @@ func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 	result, err := h.handle(r.Context(), ProviderEvent{
 		ID: ev.ID, Type: ev.Type, Reference: ev.Data.Reference,
 		AmountCents: ev.Data.AmountCents, Currency: ev.Data.Currency, PaidAt: ev.Data.PaidAt,
+		Malformed: ev.malformed(),
 	})
 	if err != nil {
 		httpx.WriteError(w, r, err)

@@ -1682,14 +1682,20 @@ SELECT
       payment_events
     WHERE
       payment_id = $1
-      AND event_type IN ('payment.failed', 'payment.expired')
-      AND outcome = 'applied')::boolean AS ended
+      AND (
+        event_type IN ('payment.failed', 'payment.expired')
+        AND outcome = 'applied'
+        OR event_type = 'payment.refunded'
+        AND outcome = 'parked'
+      ))::boolean AS ended
 `
 
-// PaymentEndedByProvider says whether the provider ended the payment
-// (a stored payment.failed or payment.expired event that was applied: one
-// ignored because the payment had already ended doesn't count), to tell
-// the fan why its page wasn't handed out.
+// PaymentEndedByProvider says whether the provider ended the payment, to
+// tell the fan why its page wasn't handed out: a stored payment.failed or
+// payment.expired event that was applied (one ignored because the payment
+// had already ended doesn't count), or a payment.refunded parked on it
+// (an early refund, which fails a pending payment: follow-up 3 of build
+// step 4, item 3).
 func (q *Queries) PaymentEndedByProvider(ctx context.Context, paymentID *int64) (bool, error) {
 	row := q.db.QueryRow(ctx, paymentEndedByProvider, paymentID)
 	var ended bool

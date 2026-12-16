@@ -45,10 +45,11 @@ var (
 	errPaymentStopped = apperr.Conflict("payment_not_started",
 		"The payment was stopped: its hold was changed, released or expired while it was starting.")
 	// errPaymentEndedByProvider: the provider ended the payment (declined
-	// or expired: its payment.failed or payment.expired event) before its
-	// page was stored; the page is never handed out. The hold is untouched.
+	// or expired: its payment.failed or payment.expired event; or refunded
+	// early, which also ended the hold: follow-up 3, item 3) before its
+	// page was stored; the page is never handed out.
 	errPaymentEndedByProvider = apperr.Conflict("payment_not_started",
-		"The payment provider ended this payment before its page could be shown. Try again while your hold lasts, or release it.")
+		"The payment provider ended this payment before its page could be shown. If your hold is still active, try again or release it.")
 )
 
 // providerRetryAfter is the Retry-After of 503 payment_provider_unavailable.
@@ -374,7 +375,7 @@ func (p *Payments) refused(ctx context.Context, userID int64, row paymentRow, re
 	case err == nil && now.Status == paymentSucceeded:
 		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already succeeded, which was returned", attrs...)
 	case err == nil && now.Status == paymentRefunded:
-		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment had already succeeded and been refunded, which was returned", attrs...)
+		slog.WarnContext(ctx, "payment provider refused a checkout session; the payment was already settled (refunded), which was returned", attrs...)
 	case err == nil:
 		slog.WarnContext(ctx, "payment provider refused a checkout session; another call had already stored the payment's page, which was returned", attrs...)
 	case err == errPaymentStopped: //nolint:errorlint // our own sentinel, never wrapped here

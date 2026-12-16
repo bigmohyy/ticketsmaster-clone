@@ -76,7 +76,8 @@ func (r *Repository) holdOrderPayment(ctx context.Context, holdID int64) (paymen
 }
 
 // paymentEndedByProvider says whether the provider ended the payment
-// (a stored payment.failed or payment.expired event).
+// (an applied payment.failed or payment.expired event, or a parked
+// payment.refunded).
 func (r *Repository) paymentEndedByProvider(ctx context.Context, paymentID int64) (bool, error) {
 	ended, err := r.q.PaymentEndedByProvider(ctx, &paymentID)
 	if err != nil {

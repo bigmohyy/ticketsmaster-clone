@@ -150,9 +150,10 @@ func (r *Repository) paymentHasOrder(ctx context.Context, paymentID int64) (bool
 }
 
 // succeedPayment records a pending payment's success; refundDue marks
-// money that can't become an order. ok false when it wasn't pending.
-func (r *Repository) succeedPayment(ctx context.Context, paymentID int64, paidAt time.Time, refundDue bool) (bool, error) {
-	n, err := r.q.SucceedPayment(ctx, db.SucceedPaymentParams{PaymentID: paymentID, PaidAt: &paidAt, RefundDue: refundDue})
+// money that can't become an order. paidAt nil: the event didn't say
+// (refundInvalidEvent). ok false when it wasn't pending.
+func (r *Repository) succeedPayment(ctx context.Context, paymentID int64, paidAt *time.Time, refundDue bool) (bool, error) {
+	n, err := r.q.SucceedPayment(ctx, db.SucceedPaymentParams{PaymentID: paymentID, PaidAt: paidAt, RefundDue: refundDue})
 	if err != nil {
 		return false, fmt.Errorf("succeed payment: %w", err)
 	}
@@ -160,9 +161,10 @@ func (r *Repository) succeedPayment(ctx context.Context, paymentID int64, paidAt
 }
 
 // markFailedPaymentRefundDue records money that arrived on a failed
-// payment. ok false when it isn't failed.
-func (r *Repository) markFailedPaymentRefundDue(ctx context.Context, paymentID int64, paidAt time.Time) (bool, error) {
-	n, err := r.q.MarkFailedPaymentRefundDue(ctx, db.MarkFailedPaymentRefundDueParams{PaymentID: paymentID, PaidAt: &paidAt})
+// payment (paidAt nil: the event didn't say). ok false when it isn't
+// failed.
+func (r *Repository) markFailedPaymentRefundDue(ctx context.Context, paymentID int64, paidAt *time.Time) (bool, error) {
+	n, err := r.q.MarkFailedPaymentRefundDue(ctx, db.MarkFailedPaymentRefundDueParams{PaymentID: paymentID, PaidAt: paidAt})
 	if err != nil {
 		return false, fmt.Errorf("mark failed payment refund due: %w", err)
 	}

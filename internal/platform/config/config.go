@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/webhooksig"
 )
@@ -193,10 +194,6 @@ type CORSConfig struct {
 	MaxAge time.Duration
 }
 
-// maxWebhookConcurrency is the largest WEBHOOK_MAX_CONCURRENT accepted:
-// more would leave the database pool no room for the fans.
-const maxWebhookConcurrency = 1000
-
 // maxCORSMaxAge is the longest CORS_MAX_AGE accepted. Browsers cap it
 // themselves (Chrome at 2 hours, Firefox at 24), so longer is pointless.
 const maxCORSMaxAge = 24 * time.Hour
@@ -207,13 +204,15 @@ type RateLimitConfig struct {
 	Global            ratelimit.Rule // all clients together            (RATE_LIMIT_GLOBAL)
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
 	// WebhookConcurrency caps the payment webhook's events being applied,
-	// 1 to 1000, a pool of its own: the webhook is out of
+	// at least 1 and below the database pool's connections (follow-up 2
+	// of build step 4, item 3: each event holds one for its transaction,
+	// so a burst of events always leaves the fans one), a pool of its own: the webhook is out of
 	// GlobalConcurrency, so a flood of fans can't stall the provider's
 	// events, nor a burst of events the fans (review of build step 4, item
 	// 4). Taken only around applying a signed event, never while reading a
 	// body or checking its signature (follow-up, item 1). Over it: 429
 	// webhook_busy with Retry-After, which the provider retries.
-	// (WEBHOOK_MAX_CONCURRENT, default 10)
+	// (WEBHOOK_MAX_CONCURRENT, default 3)
 	WebhookConcurrency int
 	Anonymous          ratelimit.Rule // per client IP, not logged in     (RATE_LIMIT_ANONYMOUS)
 	User               ratelimit.Rule // per user, logged in             (RATE_LIMIT_USER)
@@ -411,9 +410,11 @@ func Load() (Config, error) {
 	// Twice the anonymous limit: logged-in fans are known (agreed, 3.6).
 	cfg.RateLimit.User = getRule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
-	cfg.RateLimit.WebhookConcurrency = getPositiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 10)
-	if n := cfg.RateLimit.WebhookConcurrency; n > maxWebhookConcurrency {
-		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be between 1 and %d, got %d", maxWebhookConcurrency, n))
+	cfg.RateLimit.WebhookConcurrency = getPositiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 3)
+	// The API's pool is database.DefaultOptions() (cmd/api): every event
+	// being applied holds one of its connections.
+	if n, max := cfg.RateLimit.WebhookConcurrency, int(database.DefaultOptions().MaxConns); n >= max {
+		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be below the database pool's %d connections, got %d", max, n))
 	}
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
 	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).

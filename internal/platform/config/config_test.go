@@ -153,8 +153,8 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.Anonymous.Name != "client_anonymous" || rl.Anonymous.Limit != 600 || rl.Anonymous.Per != time.Minute {
 		t.Errorf("default Anonymous = %+v, want client_anonymous 600/1m", rl.Anonymous)
 	}
-	if rl.GlobalConcurrency != 500 || rl.MaxKeys != 100_000 || rl.WebhookConcurrency != 10 {
-		t.Errorf("defaults: concurrency %d, max keys %d, webhook %d; want 500, 100000, 10", rl.GlobalConcurrency, rl.MaxKeys, rl.WebhookConcurrency)
+	if rl.GlobalConcurrency != 500 || rl.MaxKeys != 100_000 || rl.WebhookConcurrency != 3 {
+		t.Errorf("defaults: concurrency %d, max keys %d, webhook %d; want 500, 100000, 3", rl.GlobalConcurrency, rl.MaxKeys, rl.WebhookConcurrency)
 	}
 	if rl.User.Name != "client_user" || rl.User.Limit != 1200 || rl.User.Per != time.Minute {
 		t.Errorf("default User = %+v, want client_user 1200/1m", rl.User)
@@ -171,7 +171,7 @@ func TestLoadRateLimits(t *testing.T) {
 		"RATE_LIMIT_PASSWORD_CHANGE":    "3/2h",
 		"RATE_LIMIT_GLOBAL_CONCURRENCY": "20",
 		"RATE_LIMIT_MAX_KEYS":           "1000",
-		"WEBHOOK_MAX_CONCURRENT":        "3",
+		"WEBHOOK_MAX_CONCURRENT":        "5",
 	})
 	cfg, err = Load()
 	if err != nil {
@@ -181,10 +181,15 @@ func TestLoadRateLimits(t *testing.T) {
 	if rl.Global.Limit != 50 || rl.Global.Per != time.Second || rl.Anonymous.Limit != 10 || rl.Anonymous.Per != time.Hour {
 		t.Errorf("overrides not applied: %+v", rl)
 	}
-	if rl.GlobalConcurrency != 20 || rl.MaxKeys != 1000 || rl.WebhookConcurrency != 3 {
+	if rl.GlobalConcurrency != 20 || rl.MaxKeys != 1000 || rl.WebhookConcurrency != 5 {
 		t.Errorf("overrides not applied: %+v", rl)
 	}
-	for _, bad := range []string{"0", "1001", "-1", "ten"} {
+	// Below the database pool's connections (10): 9 is the most.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "WEBHOOK_MAX_CONCURRENT": "9"})
+	if cfg, err := Load(); err != nil || cfg.RateLimit.WebhookConcurrency != 9 {
+		t.Errorf("WEBHOOK_MAX_CONCURRENT=9: %v; want it accepted", err)
+	}
+	for _, bad := range []string{"0", "10", "11", "1001", "-1", "ten"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "WEBHOOK_MAX_CONCURRENT": bad})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT") {
 			t.Errorf("WEBHOOK_MAX_CONCURRENT=%s: %v; want it refused", bad, err)

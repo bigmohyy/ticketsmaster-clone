@@ -180,10 +180,9 @@ type eventOutcome struct {
 // ignored or parked). An unknown type or reference is ignored (2xx,
 // logged); the latter is recorded with no payment. A known type that can
 // never be valid (ev.Malformed, logged at ERROR: follow-up 2, item 5) is
-// recorded as ignored, linked to its payment when its reference is ours
-// (follow-up 3, item 1), with no payment otherwise; a payment.succeeded
-// without paid_at on our payment is applied as a success that can't
-// become an order (refundInvalidEvent: a refund owed). After the commit the
+// recorded as ignored with no payment, except a payment.succeeded without
+// paid_at on our payment, applied (linked to it) as a success that can't
+// become an order (refundInvalidEvent: a refund owed, follow-up 3, item 1). After the commit the
 // touched sections' seat cache is cleared. The event's shape (an ID, a
 // type, a reference) was checked by the handler (webhookEvent.Validate).
 func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResult, error) {
@@ -201,7 +200,10 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 	if err != nil {
 		return "", err
 	}
-	if ev.Malformed != "" && (!usableField(ev.ID) || !usableField(ev.Reference)) {
+	// Only a success without paid_at goes on to its payment (the handler
+	// lets no other malformed event through with a usable ID and
+	// reference); anything else malformed is stored with no payment.
+	if ev.Malformed != "" && (!usableField(ev.ID) || !usableField(ev.Reference) || !missingPaidAt(ev)) {
 		return p.ignoreMalformed(ctx, providerID, ev)
 	}
 	ref, ok, err := p.repo.findPaymentByReference(ctx, providerID, ev.Reference)
@@ -273,8 +275,8 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 }
 
 // ignoreMalformed handles a signed event of a known type that can never be
-// valid and whose reference isn't one of our payments (follow-up 2 of
-// build step 4, item 5): answered 2xx, since the provider would only send
+// valid, other than a success without paid_at for one of our payments
+// (follow-up 2 of build step 4, item 5): answered 2xx, since the provider would only send
 // it again, stored as ignored with no payment (the provider's mistake,
 // kept for the record) and logged at ERROR. An
 // event whose own ID is missing or over-long can't be stored (nothing to
@@ -300,12 +302,6 @@ func (p *Payments) ignoreMalformed(ctx context.Context, providerID int64, ev Pro
 // applyEvent applies a newly stored event under the hold's and the
 // payment's locks, saying in out what it did.
 func (p *Payments) applyEvent(ctx context.Context, tx *Repository, h webhookHold, pay lockedPayment, ev ProviderEvent, out *eventOutcome) error {
-	if ev.Malformed != "" && !missingPaidAt(ev) {
-		// Can never be valid: stored against its payment, nothing changed
-		// (follow-up 3, item 1).
-		out.result = EventIgnored
-		return nil
-	}
 	switch ev.Type {
 	case EventPaymentSucceeded:
 		if err := p.applySuccess(ctx, tx, h, pay, ev, out); err != nil || out.impossible {
@@ -539,8 +535,6 @@ func (p *Payments) logEvent(ctx context.Context, ev ProviderEvent, out eventOutc
 	switch {
 	case out.result == EventDuplicate:
 		slog.InfoContext(ctx, "payment webhook: event received before; nothing done", attrs...)
-	case out.malformed != "" && out.result == EventIgnored && !out.impossible:
-		slog.ErrorContext(ctx, "payment webhook: a signed event that can never be valid; recorded against its payment and ignored", attrs...)
 	case out.result == EventParked && out.failedForRefund:
 		// A fan's hold may end here: worth a WARN.
 		a := append(attrs, "payment_status", out.statusBefore)

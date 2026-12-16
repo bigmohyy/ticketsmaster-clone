@@ -851,7 +851,8 @@ func TestWebhookUnknownAndInvalidEvents(t *testing.T) {
 // when, so it can't become an order (reason invalid_event). The payment
 // succeeds with a refund owed and no paid_at, the hold ends with its
 // ticket freed, the event is stored linked to the payment, an ERROR is
-// logged. Another malformed event of ours is stored linked and ignored.
+// logged. Any other malformed event naming our payment is stored with no
+// payment and ignored (only the handler's paid_at case is linked).
 func TestWebhookSuccessWithoutPaidAt(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
@@ -883,19 +884,23 @@ func TestWebhookSuccessWithoutPaidAt(t *testing.T) {
 		t.Errorf("its redelivery: %v, %v; want a duplicate", result, err)
 	}
 
-	// Any other malformed event of ours (the service's guard: the handler
-	// only lets paid_at through with a usable reference): linked, ignored,
-	// ERROR, the payment unchanged.
+	// Any other malformed event naming our payment (the handler lets none
+	// through with a usable id and reference; a direct caller could):
+	// stored with no payment, ignored, ERROR, the payment unchanged.
 	other := otherEvent("malformed-ours", EventPaymentFailed, ref, payment.AmountCents)
 	other.Malformed = "something the provider can't have meant"
 	logs = captureLogs(t)
 	if result, err := p.HandleEvent(ctx, other); err != nil || result != EventIgnored {
 		t.Errorf("another malformed event of ours: %v, %v; want ignored", result, err)
 	}
-	if got := eventOutcomes(t, tx, payment.ID); got != "succeeded:applied,failed:ignored" {
-		t.Errorf("the events: %s; want it stored linked, ignored", got)
+	if got := eventOutcomes(t, tx, payment.ID); got != "succeeded:applied" {
+		t.Errorf("the payment's events: %s; want the other malformed one not linked", got)
 	}
-	if got := logs.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "recorded against its payment") {
+	var unlinked int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM payment_events WHERE provider_event_id = $1 AND payment_id IS NULL AND outcome = 'ignored'`, other.ID).Scan(&unlinked); err != nil || unlinked != 1 {
+		t.Errorf("stored %d, %v; want it recorded with no payment, ignored", unlinked, err)
+	}
+	if got := logs.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "can never be valid") {
 		t.Errorf("logs %q; want an ERROR", got)
 	}
 	if got := readPayment(t, tx, payment.ID); got.Status != paymentSucceeded {

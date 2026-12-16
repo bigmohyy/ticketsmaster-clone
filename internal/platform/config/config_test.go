@@ -29,7 +29,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"CORS_ALLOWED_ORIGINS", "CORS_MAX_AGE", "REQUEST_TIMEOUT", "SESSION_CLEANUP_INTERVAL",
 		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD", "HOLD_SPIN_LIMIT",
 		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
-		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT",
+		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT", "DB_MAX_CONNS",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -195,6 +195,7 @@ func TestLoadRateLimits(t *testing.T) {
 			t.Errorf("WEBHOOK_MAX_CONCURRENT=%s: %v; want it refused", bad, err)
 		}
 	}
+
 	if rl.User.Limit != 20 || rl.User.Per != time.Hour {
 		t.Errorf("overrides not applied: user %+v", rl.User)
 	}
@@ -818,6 +819,37 @@ func TestLoadPayments(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("%v: %v; want %q among them", tc.vars, err, want)
 			}
+		}
+	}
+}
+
+// DB_MAX_CONNS sizes the API's pool (PoolOptions) and bounds
+// WEBHOOK_MAX_CONCURRENT, one number for both (closing the webhook work).
+func TestLoadDBMaxConns(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := cfg.PoolOptions(); cfg.DBMaxConns != 10 || o.MaxConns != 10 || o.MinConns != 2 {
+		t.Errorf("defaults: DB_MAX_CONNS %d, pool %d/%d; want 10, max 10, min 2", cfg.DBMaxConns, o.MaxConns, o.MinConns)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "40", "WEBHOOK_MAX_CONCURRENT": "39"})
+	if cfg, err := Load(); err != nil || cfg.PoolOptions().MaxConns != 40 {
+		t.Errorf("DB_MAX_CONNS=40 with 39 webhook slots: %v; want accepted, a pool of 40", err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "2", "WEBHOOK_MAX_CONCURRENT": "1"})
+	if cfg, err := Load(); err != nil || cfg.PoolOptions().MaxConns != 2 || cfg.PoolOptions().MinConns != 2 {
+		t.Errorf("DB_MAX_CONNS=2: %v; want accepted, max 2, min 2", err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "4", "WEBHOOK_MAX_CONCURRENT": "4"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT must be below DB_MAX_CONNS (4)") {
+		t.Errorf("4 webhook slots, DB_MAX_CONNS=4: %v; want refused against the pool's own setting", err)
+	}
+	for _, bad := range []string{"0", "1001", "ten"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": bad})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_MAX_CONNS") {
+			t.Errorf("DB_MAX_CONNS=%s: %v; want it refused", bad, err)
 		}
 	}
 }

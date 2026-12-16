@@ -872,9 +872,11 @@ The owner's decisions of 2026-12-13, on the draft's options (D1-D16). Build in t
 
 **Evidence:** `go vet` clean; the full suite under `-race` against the dev database and both Redis servers: 20 of 20 packages ok; **8 of 8 new mutations caught** (on a throwaway Postgres, removed afterwards, `-timeout 120s`).
 
+**Closing the webhook work (2026-12-16).** The dead `Malformed` branch in `applyEvent` is removed: only a success without `paid_at` for one of our payments reaches the transaction; every other malformed event is stored with no payment (`ignoreMalformed`). `DB_MAX_CONNS` (default 10) sizes the API's pool through `config.PoolOptions()`, and `WEBHOOK_MAX_CONCURRENT` must be below that same number. Everything else about malformed or hostile provider events is in open-items' "Production hardening (before a real provider)": fakepay is assumed to send well-formed events.
+
 ## 5.6 Settings
 
-`PAYMENT_PROVIDER_URL`, `PAYMENT_WEBHOOK_SECRET`, `WEBHOOK_MAX_CONCURRENT` (3, below the database pool's 10 connections), `HOLD_PAYMENT_EXTENSION` (5m), `HOLD_MAX_LIFETIME` (30m), `PAYMENT_MAX_ATTEMPTS_PER_HOLD` (3), `PAYMENT_MAX_ROWS_PER_HOLD` (10), `PAYMENT_EXPIRY_GRACE` (2m), `RATE_LIMIT_PAYMENTS` (10/1m); fakepay's `FAKEPAY_PORT`, `FAKEPAY_DATABASE_URL`, `FAKEPAY_WEBHOOK_URL`, `FAKEPAY_SECRET`, `FAKEPAY_API_KEY` (our API sends it too, as `PAYMENT_PROVIDER_API_KEY`), `FAKEPAY_RETRY_WINDOW` (10m), `FAKEPAY_RETRY_BASE` (1s), `FAKEPAY_RETRY_MAX` (2m), `FAKEPAY_DELIVERY_TIMEOUT` (10s), `FAKEPAY_DISABLE_AFTER` (5m, at most the retry window minus `FAKEPAY_RETRY_MAX`), `FAKEPAY_POLL_INTERVAL` (500ms).
+`PAYMENT_PROVIDER_URL`, `PAYMENT_WEBHOOK_SECRET`, `WEBHOOK_MAX_CONCURRENT` (3, below `DB_MAX_CONNS`), `DB_MAX_CONNS` (10: the API's pool, closing the webhook work), `HOLD_PAYMENT_EXTENSION` (5m), `HOLD_MAX_LIFETIME` (30m), `PAYMENT_MAX_ATTEMPTS_PER_HOLD` (3), `PAYMENT_MAX_ROWS_PER_HOLD` (10), `PAYMENT_EXPIRY_GRACE` (2m), `RATE_LIMIT_PAYMENTS` (10/1m); fakepay's `FAKEPAY_PORT`, `FAKEPAY_DATABASE_URL`, `FAKEPAY_WEBHOOK_URL`, `FAKEPAY_SECRET`, `FAKEPAY_API_KEY` (our API sends it too, as `PAYMENT_PROVIDER_API_KEY`), `FAKEPAY_RETRY_WINDOW` (10m), `FAKEPAY_RETRY_BASE` (1s), `FAKEPAY_RETRY_MAX` (2m), `FAKEPAY_DELIVERY_TIMEOUT` (10s), `FAKEPAY_DISABLE_AFTER` (5m, at most the retry window minus `FAKEPAY_RETRY_MAX`), `FAKEPAY_POLL_INTERVAL` (500ms).
 
 ## 5.7 Tests
 

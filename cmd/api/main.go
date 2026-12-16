@@ -76,7 +76,9 @@ func run() error {
 	// Resources are closed by defer, in reverse order of opening. They close
 	// only after the HTTP server has stopped, so no request is still using
 	// them. Each new resource gets its defer right after it is opened.
-	pool, err := database.NewPool(ctx, cfg.DatabaseURL, database.DefaultOptions())
+	// DB_MAX_CONNS: the same number WEBHOOK_MAX_CONCURRENT was checked
+	// against.
+	pool, err := database.NewPool(ctx, cfg.DatabaseURL, cfg.PoolOptions())
 	if err != nil {
 		return err
 	}

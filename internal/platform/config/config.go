@@ -31,6 +31,11 @@ type Config struct {
 	Port        int        // port the HTTP server listens on
 	DatabaseURL string     // Postgres connection string
 	LogLevel    slog.Level // lowest level that is logged
+	// DBMaxConns is the most connections the API's database pool opens,
+	// 1 to 1000; WEBHOOK_MAX_CONCURRENT must stay below it. Read it
+	// through PoolOptions, so the pool and that check use one number.
+	// (DB_MAX_CONNS, default 10)
+	DBMaxConns int
 
 	// RedisURL is the Redis server used as a cache, e.g.
 	// "redis://localhost:6379/0". Empty means no cache: everything is read
@@ -194,6 +199,21 @@ type CORSConfig struct {
 	MaxAge time.Duration
 }
 
+// maxDBConns is the largest DB_MAX_CONNS accepted: Postgres's own
+// max_connections is 100 by default, so more is a typo.
+const maxDBConns = 1000
+
+// PoolOptions returns the API's database pool settings: the defaults with
+// DB_MAX_CONNS connections at most (and no more idle ones kept than
+// that). cmd/api opens its pool with these, so WEBHOOK_MAX_CONCURRENT's
+// check and the pool use the same number.
+func (c Config) PoolOptions() database.Options {
+	o := database.DefaultOptions()
+	o.MaxConns = int32(c.DBMaxConns) //nolint:gosec // 1 to 1000, checked in Load
+	o.MinConns = min(o.MinConns, o.MaxConns)
+	return o
+}
+
 // maxCORSMaxAge is the longest CORS_MAX_AGE accepted. Browsers cap it
 // themselves (Chrome at 2 hours, Firefox at 24), so longer is pointless.
 const maxCORSMaxAge = 24 * time.Hour
@@ -204,8 +224,8 @@ type RateLimitConfig struct {
 	Global            ratelimit.Rule // all clients together            (RATE_LIMIT_GLOBAL)
 	GlobalConcurrency int            // max requests in progress at once (RATE_LIMIT_GLOBAL_CONCURRENCY)
 	// WebhookConcurrency caps the payment webhook's events being applied,
-	// at least 1 and below the database pool's connections (follow-up 2
-	// of build step 4, item 3: each event holds one for its transaction,
+	// at least 1 and below DB_MAX_CONNS, the API pool's connections
+	// (follow-up 2 of build step 4, item 3: each event holds one for its transaction,
 	// so a burst of events always leaves the fans one), a pool of its own: the webhook is out of
 	// GlobalConcurrency, so a flood of fans can't stall the provider's
 	// events, nor a burst of events the fans (review of build step 4, item
@@ -410,11 +430,15 @@ func Load() (Config, error) {
 	// Twice the anonymous limit: logged-in fans are known (agreed, 3.6).
 	cfg.RateLimit.User = getRule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
 	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
+	cfg.DBMaxConns = getPositiveInt(&errs, "DB_MAX_CONNS", int(database.DefaultOptions().MaxConns))
+	if cfg.DBMaxConns > maxDBConns {
+		errs = append(errs, fmt.Errorf("DB_MAX_CONNS must be between 1 and %d, got %d", maxDBConns, cfg.DBMaxConns))
+	}
 	cfg.RateLimit.WebhookConcurrency = getPositiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 3)
-	// The API's pool is database.DefaultOptions() (cmd/api): every event
-	// being applied holds one of its connections.
-	if n, max := cfg.RateLimit.WebhookConcurrency, int(database.DefaultOptions().MaxConns); n >= max {
-		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be below the database pool's %d connections, got %d", max, n))
+	// Every event being applied holds one of the API pool's connections
+	// (DB_MAX_CONNS, the pool cmd/api opens with PoolOptions).
+	if n, poolSize := cfg.RateLimit.WebhookConcurrency, cfg.DBMaxConns; n >= poolSize {
+		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be below DB_MAX_CONNS (%d), got %d", poolSize, n))
 	}
 	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
 	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).

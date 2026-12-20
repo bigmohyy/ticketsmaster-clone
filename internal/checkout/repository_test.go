@@ -23,24 +23,24 @@ func TestNextHoldExpiry(t *testing.T) {
 	exec(t, tx, `CREATE TEMPORARY TABLE holds (LIKE public.holds INCLUDING ALL)`)
 	repo := NewRepository(tx)
 
-	if wait, ok, err := repo.nextHoldExpiry(ctx); err != nil || ok {
+	if wait, ok, err := repo.nextHoldExpiry(ctx, testPaymentGrace); err != nil || ok {
 		t.Errorf("no hold = %s, %v, %v; want none active", wait, ok, err)
 	}
 
 	exec(t, tx, `INSERT INTO holds (user_id, event_id, expires_at, hold_status, ended_at)
 		VALUES (1, 1, now() - interval '1 hour', 'expired', now())`) // ended: doesn't count
-	if wait, ok, err := repo.nextHoldExpiry(ctx); err != nil || ok {
+	if wait, ok, err := repo.nextHoldExpiry(ctx, testPaymentGrace); err != nil || ok {
 		t.Errorf("only an ended hold = %s, %v, %v; want none active", wait, ok, err)
 	}
 
 	exec(t, tx, `INSERT INTO holds (user_id, event_id, expires_at) VALUES
 		(1, 2, now() + interval '90 seconds'), (2, 1, now() + interval '1 hour')`)
-	if wait, ok, err := repo.nextHoldExpiry(ctx); err != nil || !ok || wait != 90*time.Second {
+	if wait, ok, err := repo.nextHoldExpiry(ctx, testPaymentGrace); err != nil || !ok || wait != 90*time.Second {
 		t.Errorf("active holds = %s, %v, %v; want the earliest, 90 s away", wait, ok, err)
 	}
 
 	exec(t, tx, `INSERT INTO holds (user_id, event_id, expires_at) VALUES (3, 1, now() - interval '2 minutes')`)
-	if wait, ok, err := repo.nextHoldExpiry(ctx); err != nil || !ok || wait != -2*time.Minute {
+	if wait, ok, err := repo.nextHoldExpiry(ctx, testPaymentGrace); err != nil || !ok || wait != -2*time.Minute {
 		t.Errorf("a hold already due = %s, %v, %v; want -2m", wait, ok, err)
 	}
 }

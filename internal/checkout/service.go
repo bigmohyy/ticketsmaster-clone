@@ -87,6 +87,11 @@ type HoldPolicy struct {
 	// LOGIN_LOCKOUT_DURATION; decided 2026-12-03, 7A).
 	PresaleFailures int
 	PresaleWindow   time.Duration
+	// PaymentExpiryGrace is how long after its session ended a payment in
+	// progress still blocks its hold (D15, PAYMENT_EXPIRY_GRACE): until
+	// then the provider's word decides; after it, a change to the hold
+	// fails the payment (abandoned) and goes on.
+	PaymentExpiryGrace time.Duration
 }
 
 // Service runs the holds' business rules.
@@ -163,6 +168,9 @@ func NewService(repo *Repository, cache RushCache, seats SeatCache, presale rate
 	}
 	if policy.RushRate < 1 || policy.RushPeriod <= 0 {
 		return nil, errors.New("checkout: the rush rate must be at least 1 and the rush period more than 0")
+	}
+	if policy.PaymentExpiryGrace <= 0 {
+		return nil, errors.New("checkout: the payment expiry grace must be more than 0")
 	}
 	return &Service{repo: repo, cache: cache, policy: policy, presale: presale, presaleRule: presaleRule,
 		rushReadFailures:     logging.NewThrottled(logging.ThrottleEvery, time.Now),
@@ -354,11 +362,11 @@ func ticketsNotIn(ids []int64, found []requestedTicket, eventID int64) []int64 {
 func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (activeID int64, err error) {
 	var (
 		freed   []ticketInSection
-		failed  int64 // a payment failed before its page, logged after the commit
-		staleID int64 // the hold it belonged to
+		failed  stoppedPayment // a payment this change failed, logged after the commit
+		staleID int64          // the hold it belonged to
 	)
 	err = s.inTx(ctx, func(tx *Repository) error {
-		activeID, freed, failed, staleID = 0, nil, 0, 0 // a retry starts over
+		activeID, freed, failed, staleID = 0, nil, stoppedPayment{}, 0 // a retry starts over
 		h, ok, err := tx.lockActiveHold(ctx, userID, eventID)
 		if err != nil || !ok {
 			return err
@@ -368,10 +376,11 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 			return nil
 		}
 		// A payment in progress keeps even a hold past its expiry: its
-		// outcome decides (D8, D9). One that never opened its page is
-		// failed, and the hold expires.
+		// outcome decides (D8, D9). One that never opened its page, or
+		// whose session ended over PAYMENT_EXPIRY_GRACE ago, is failed,
+		// and the hold expires.
 		staleID = h.ID
-		failed, err = refuseWhilePaying(ctx, tx, h.ID)
+		failed, err = refuseWhilePaying(ctx, tx, h.ID, s.policy.PaymentExpiryGrace)
 		if errors.Is(err, errPaymentInProgress) {
 			activeID = h.ID
 			return nil
@@ -385,7 +394,7 @@ func (s *Service) expireStaleHold(ctx context.Context, userID, eventID int64) (a
 		return err
 	})
 	if err == nil {
-		logUnstartedPaymentFailed(ctx, failed, staleID, holdExpired)
+		logStoppedPayment(ctx, failed, staleID, holdExpired)
 		s.seats.forget(ctx, eventID, freed)
 	}
 	return activeID, err
@@ -824,10 +833,11 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 	var (
 		eventID int64
 		freed   []ticketInSection
-		failed  int64 // a payment failed before its page, logged after the commit
+		failed  stoppedPayment // a payment this change failed, logged after the commit
+		reason  stopReason     // what happened to the hold, for that log
 	)
 	err := s.inTx(ctx, func(tx *Repository) error {
-		freed, failed = nil, 0 // a retry starts over
+		freed, failed, reason = nil, stoppedPayment{}, holdReleased // a retry starts over
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
 			return err
@@ -838,12 +848,12 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 		if h.Status != statusActive {
 			return nil
 		}
-		if failed, err = refuseWhilePaying(ctx, tx, h.ID); err != nil {
+		if failed, err = refuseWhilePaying(ctx, tx, h.ID, s.policy.PaymentExpiryGrace); err != nil {
 			return err
 		}
 		status := statusReleased
 		if h.PastExpiry {
-			status = statusExpired
+			status, reason = statusExpired, holdExpired
 		}
 		if err := tx.endHold(ctx, h.ID, status); err != nil {
 			return err
@@ -855,7 +865,7 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 	if err != nil {
 		return err
 	}
-	logUnstartedPaymentFailed(ctx, failed, holdID, holdReleased)
+	logStoppedPayment(ctx, failed, holdID, reason)
 	s.seats.forget(ctx, eventID, freed)
 	return nil
 }
@@ -864,48 +874,124 @@ func (s *Service) ReleaseHold(ctx context.Context, userID, holdID int64) error {
 // in progress: pending with a checkout page (Step 5 design D8, D9, third
 // review). PATCH, DELETE and POST /holds' stale-hold path can't change
 // what is being paid for, nor end the hold under the payment (also when it
-// is past its expiry: the payment's outcome decides). A pending payment
-// still without a page (the provider never answered, or POST /payments is
-// still waiting for it) doesn't block the hold: it is failed here, in the
-// caller's transaction, and the caller goes on; a page arriving later is
-// never stored (SetPaymentCheckoutURL: pending only). The payment's lock
-// is taken under the hold's (the lock order hold → payment), so storing
-// the page and failing the payment can't cross. It returns the ID of the
-// payment it failed (0 if none), for the caller to log after its commit
-// (logUnstartedPaymentFailed): a rolled-back transaction failed nothing.
-func refuseWhilePaying(ctx context.Context, tx *Repository, holdID int64) (failed int64, err error) {
-	live, ok, err := tx.lockLivePayment(ctx, holdID)
+// is past its expiry: the payment's outcome decides). A payment that
+// isn't in progress doesn't block the hold: it is failed here, in the
+// caller's transaction, and the caller goes on:
+//   - a pending payment still without a page (the provider never
+//     answered, or POST /payments is still waiting for it); a page
+//     arriving later is never stored (SetPaymentCheckoutURL: pending only);
+//   - an abandoned one (build step 5, D15): its session ended over grace
+//     (PAYMENT_EXPIRY_GRACE) ago, by Postgres's clock, and no word came
+//     from the provider. Its page is kept (it was an attempt, D7); a
+//     success arriving later finds it failed, and the money is owed back.
+//
+// The payment's lock is taken under the hold's (the lock order hold →
+// payment), so storing the page and failing the payment can't cross. It
+// returns the payment it failed (ID 0 if none), for the caller to log
+// after its commit (logStoppedPayment): a rolled-back transaction failed
+// nothing.
+func refuseWhilePaying(ctx context.Context, tx *Repository, holdID int64, grace time.Duration) (stoppedPayment, error) {
+	live, ok, err := tx.lockLivePayment(ctx, holdID, grace)
 	if err != nil || !ok {
-		return 0, err
+		return stoppedPayment{}, err
 	}
-	if live.Status != paymentPending || live.CheckoutURL != nil {
-		return 0, errPaymentInProgress
+	switch {
+	case live.Status != paymentPending:
+		return stoppedPayment{}, &settledOnActiveHoldError{HoldID: holdID, PaymentID: live.ID, Status: live.Status}
+	case live.Abandoned:
+		if ok, err := tx.failPayment(ctx, live.ID); err != nil || !ok {
+			return stoppedPayment{}, orBug(err, "payment %d stopped being pending under its lock", live.ID)
+		}
+		return stoppedPayment{ID: live.ID, Abandoned: true}, nil
+	case live.CheckoutURL != nil:
+		return stoppedPayment{}, errPaymentInProgress
 	}
 	n, err := tx.failUnstartedPayment(ctx, live.ID)
 	if err != nil || !n {
-		return 0, err
+		return stoppedPayment{}, err
 	}
-	return live.ID, nil
+	return stoppedPayment{ID: live.ID}, nil
 }
 
-// logUnstartedPaymentFailed logs, after the commit, the payment that
-// refuseWhilePaying failed (none when paymentID is 0).
-func logUnstartedPaymentFailed(ctx context.Context, paymentID, holdID int64, reason stopReason) {
-	if paymentID == 0 {
-		return
-	}
-	slog.InfoContext(ctx, "a payment that never opened its checkout page failed: its hold "+string(reason),
-		"payment_id", paymentID, "hold_id", holdID, "reason", string(reason))
+// settledOnActiveHoldError is a live payment that isn't pending (succeeded)
+// on a hold still active: a broken state, since the webhook ends the hold
+// in the transaction that settles the payment. A fan's request still sees
+// it as a payment in progress (errors.Is errPaymentInProgress: 409, the
+// hold left alone); the expiry worker treats it as a failure (build step 5
+// follow-up, item 1), so it is counted, logged at ERROR, and retried after
+// the failure wait, never looped on silently.
+type settledOnActiveHoldError struct {
+	HoldID, PaymentID int64
+	Status            string
 }
 
-// stopReason is what happened to the hold of a payment failed before its
-// checkout page opened, for logUnstartedPaymentFailed (polish round).
+func (e *settledOnActiveHoldError) Error() string {
+	return fmt.Sprintf("hold %d is active with a %s payment %d", e.HoldID, e.Status, e.PaymentID)
+}
+
+// Unwrap makes it a payment in progress (errors.Is errPaymentInProgress)
+// for every caller but the worker (follow-up 2, item 1): PATCH, DELETE
+// and the past-expiry paths answer 409 payment_in_progress, the apperr
+// that errors.As finds through it. The worker's errors.As check for this
+// type comes first.
+func (e *settledOnActiveHoldError) Unwrap() error { return errPaymentInProgress }
+
+// stoppedPayment is a payment a change to its hold (or its expiry) failed
+// in the hold's transaction, logged after the commit.
+type stoppedPayment struct {
+	ID int64 // 0: none
+	// Abandoned: it had a checkout page, and its session ended over
+	// PAYMENT_EXPIRY_GRACE ago without word from the provider (else it
+	// never got a page).
+	Abandoned bool
+}
+
+// logStoppedPayment logs, after the commit, the payment that
+// refuseWhilePaying (or the expiry worker) failed; nothing when none. An
+// abandoned one is a WARN: the provider's payment.expired should have
+// ended it first, so its webhook may be failing.
+func logStoppedPayment(ctx context.Context, p stoppedPayment, holdID int64, reason stopReason) {
+	switch {
+	case p.ID == 0:
+	case p.Abandoned:
+		slog.WarnContext(ctx, "a payment whose checkout session ended over PAYMENT_EXPIRY_GRACE ago, with no word from the provider, failed: "+reason.describe(),
+			"payment_id", p.ID, "hold_id", holdID, "reason", string(reason))
+	default:
+		slog.InfoContext(ctx, "a payment that never opened its checkout page failed: "+reason.describe(),
+			"payment_id", p.ID, "hold_id", holdID, "reason", string(reason))
+	}
+}
+
+// stopReason ends logStoppedPayment's line: why a payment was failed in
+// its hold's transaction. For a payment that never opened its page, what
+// happened to the hold (changed, released, expired). For an abandoned one
+// (its session ended over PAYMENT_EXPIRY_GRACE ago, no word from the
+// provider): expired (the worker, or a request past the hold's expiry),
+// changed or released (PATCH, DELETE), "is being paid for again"
+// (POST /payments opens a new payment), or abandoned (POST /payments
+// opens none: attempts exhausted, a free order; follow-up 2, item 3).
 type stopReason string
+
+// describe ends the log line: what happened to the hold, or, for
+// paymentAbandoned, that the payment was abandoned.
+func (r stopReason) describe() string {
+	if r == paymentAbandoned {
+		return "abandoned"
+	}
+	return "its hold " + string(r)
+}
 
 const (
 	holdChanged  stopReason = "changed"  // PATCH
 	holdReleased stopReason = "released" // DELETE
-	holdExpired  stopReason = "expired"  // past its expiry: PATCH, POST /payments, POST /holds' stale hold
+	holdExpired  stopReason = "expired"  // past its expiry: PATCH, POST /payments, POST /holds' stale hold, the worker
+	// holdPaidAgain: POST /payments failed an abandoned payment on a hold
+	// not past its expiry, and starts a new one (build step 5).
+	holdPaidAgain stopReason = "is being paid for again"
+	// paymentAbandoned: POST /payments failed an abandoned payment but
+	// opens no new one (attempts exhausted, a free order: follow-up 2,
+	// item 3); the hold stays as it was.
+	paymentAbandoned stopReason = "abandoned"
 )
 
 // inTx runs fn in a transaction, and once more if Postgres reports a

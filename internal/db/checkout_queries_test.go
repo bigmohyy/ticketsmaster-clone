@@ -574,7 +574,7 @@ func TestExpiryQueries(t *testing.T) {
 	ann, bob := createTestUser(t, q, "ann").UserID, createTestUser(t, q, "bob").UserID
 
 	createHold(t, q, ann, f.eventID, 90*time.Second)
-	next, err := q.NextHoldExpiry(ctx)
+	next, err := q.NextHoldExpiry(ctx, 120_000)
 	if err != nil || next > 90_000 {
 		t.Errorf("NextHoldExpiry = %d ms, %v; want a hold due within 90 s", next, err)
 	}
@@ -583,7 +583,7 @@ func TestExpiryQueries(t *testing.T) {
 	newer := createHold(t, q, ann, other.eventID, -time.Minute)
 	list := func(after db.ListExpiredHoldsRow, batch int32) []db.ListExpiredHoldsRow {
 		t.Helper()
-		due, err := q.ListExpiredHolds(ctx, db.ListExpiredHoldsParams{AfterExpiresAt: after.ExpiresAt, AfterHoldID: after.HoldID, BatchSize: batch})
+		due, err := q.ListExpiredHolds(ctx, db.ListExpiredHoldsParams{GraceMs: 120_000, AfterExpiresAt: after.ExpiresAt, AfterHoldID: after.HoldID, BatchSize: batch})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -609,7 +609,7 @@ func TestExpiryQueries(t *testing.T) {
 	if got := ours(list(due[at], 1000)); !slices.Equal(got, []int64{newer}) {
 		t.Errorf("our due holds after the older one = %v; want [%d]", got, newer)
 	}
-	if next, err := q.NextHoldExpiry(ctx); err != nil || next > -115_000 {
+	if next, err := q.NextHoldExpiry(ctx, 120_000); err != nil || next > -115_000 {
 		t.Errorf("NextHoldExpiry with a hold 2 minutes due = %d ms, %v; want -115 s or less", next, err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
 // fakeDeleter is an expiredSessionDeleter that returns a fixed result.
@@ -228,5 +229,131 @@ func TestExpireHoldsWaitAndLogging(t *testing.T) {
 				t.Errorf("log %q; want one Info line with %s", text, tc.wantLog)
 			}
 		})
+	}
+}
+
+// fakeRefunder is a refunder with fixed answers, counting its calls.
+type fakeRefunder struct {
+	result                      checkout.RefundResult
+	dueErr, overdueErr, nextErr error
+	next                        time.Duration
+	owed                        bool
+	overdueCalls, nextCalls     int
+}
+
+func (f *fakeRefunder) RefundDue(context.Context) (checkout.RefundResult, error) {
+	return f.result, f.dueErr
+}
+
+func (f *fakeRefunder) CheckOverdue(context.Context) error {
+	f.overdueCalls++
+	return f.overdueErr
+}
+
+func (f *fakeRefunder) NextRefund(context.Context) (time.Duration, bool, error) {
+	f.nextCalls++
+	return f.next, f.owed, f.nextErr
+}
+
+// One run of the refunds job: the wait until the next refund is due, the
+// longest wait when none is owed, refundsRetry after a failure (returned
+// for the runner to log). One Info line when the run claimed anything,
+// even one that then failed; nothing otherwise. A failing overdue check is
+// logged at ERROR and doesn't stop the run; a failed RefundDue skips the
+// overdue check and the next-refund lookup.
+func TestRunRefunds(t *testing.T) {
+	dbDown := errors.New("claim a refund: connection refused")
+	for name, tt := range map[string]struct {
+		fake                  fakeRefunder
+		wantWait              time.Duration
+		wantErr               error
+		wantLine              string // the Info line's finished=…, "" for none
+		wantOverdueError      bool
+		wantOverdue, wantNext int
+	}{
+		"nothing owed": {
+			fake: fakeRefunder{}, wantWait: refundsMaxWait, wantOverdue: 1, wantNext: 1,
+		},
+		"one due later": {
+			fake: fakeRefunder{next: 40 * time.Second, owed: true}, wantWait: 40 * time.Second, wantOverdue: 1, wantNext: 1,
+		},
+		"refunded some": {
+			fake:     fakeRefunder{result: checkout.RefundResult{Refunded: 2, Waiting: 1}, next: time.Minute, owed: true},
+			wantWait: time.Minute, wantLine: "finished=true", wantOverdue: 1, wantNext: 1,
+		},
+		"refunded some, then failed": {
+			fake:     fakeRefunder{result: checkout.RefundResult{Refunded: 1}, dueErr: dbDown},
+			wantWait: refundsRetry, wantErr: dbDown, wantLine: "finished=false",
+		},
+		"failed at once": {
+			fake: fakeRefunder{dueErr: dbDown}, wantWait: refundsRetry, wantErr: dbDown,
+		},
+		"overdue check failed": {
+			fake:     fakeRefunder{overdueErr: dbDown, next: time.Minute, owed: true},
+			wantWait: time.Minute, wantOverdueError: true, wantOverdue: 1, wantNext: 1,
+		},
+		"next lookup failed": {
+			fake:     fakeRefunder{nextErr: dbDown},
+			wantWait: refundsRetry, wantErr: dbDown, wantOverdue: 1, wantNext: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := tt.fake
+			wait, err := runRefunds(context.Background(), &f, logging.NewThrottled(logging.ThrottleEvery, time.Now))
+			if wait != tt.wantWait {
+				t.Errorf("wait = %v, want %v", wait, tt.wantWait)
+			}
+			if !errors.Is(err, tt.wantErr) || (tt.wantErr == nil && err != nil) {
+				t.Errorf("err = %v, want %v", err, tt.wantErr)
+			}
+			if f.overdueCalls != tt.wantOverdue || f.nextCalls != tt.wantNext {
+				t.Errorf("CheckOverdue called %d times, NextRefund %d; want %d and %d",
+					f.overdueCalls, f.nextCalls, tt.wantOverdue, tt.wantNext)
+			}
+			text := logs.String()
+			if tt.wantLine == "" {
+				if strings.Contains(text, "refunds tried") {
+					t.Errorf("logged %q, want no Info line", text)
+				}
+			} else {
+				for _, part := range []string{"level=INFO", `msg="refunds tried"`, "job=refunds",
+					fmt.Sprintf("refunded=%d", f.result.Refunded), tt.wantLine} {
+					if !strings.Contains(text, part) {
+						t.Errorf("logged %q, want %q in it", text, part)
+					}
+				}
+			}
+			overdueLogged := strings.Contains(text, "level=ERROR") && strings.Contains(text, "overdue refunds failed")
+			if overdueLogged != tt.wantOverdueError {
+				t.Errorf("overdue check failure logged = %v, want %v (logs %q)", overdueLogged, tt.wantOverdueError, text)
+			}
+		})
+	}
+}
+
+// A failing overdue check is logged through the throttle (follow-up 2 of
+// build step 5, item 4): runs one after another during an outage log one
+// ERROR per 10 s, not one per run; after the 10 s, the next failure is
+// logged again.
+func TestRunRefundsThrottlesTheOverdueError(t *testing.T) {
+	logs := captureLogs(t)
+	clock := time.Now()
+	throttle := logging.NewThrottled(logging.ThrottleEvery, func() time.Time { return clock })
+	f := fakeRefunder{overdueErr: errors.New("database down"), next: time.Minute, owed: true}
+	for range 3 {
+		if _, err := runRefunds(context.Background(), &f, throttle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "overdue refunds failed"); n != 1 {
+		t.Errorf("logged %d times in three runs, want once (logs %q)", n, logs)
+	}
+	clock = clock.Add(logging.ThrottleEvery)
+	if _, err := runRefunds(context.Background(), &f, throttle); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "overdue refunds failed"); n != 2 {
+		t.Errorf("logged %d times after the throttle's 10 s, want twice (logs %q)", n, logs)
 	}
 }

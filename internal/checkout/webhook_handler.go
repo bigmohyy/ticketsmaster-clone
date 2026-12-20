@@ -79,6 +79,7 @@ type webhookEvent struct {
 	Type string `json:"type"`
 	Data struct {
 		Reference   string     `json:"reference"`
+		SessionID   string     `json:"session_id"`
 		AmountCents int64      `json:"amount_cents"`
 		Currency    string     `json:"currency"`
 		PaidAt      *time.Time `json:"paid_at"`
@@ -181,7 +182,7 @@ func (h *WebhookHandler) Receive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.handle(r.Context(), ProviderEvent{
-		ID: ev.ID, Type: ev.Type, Reference: ev.Data.Reference,
+		ID: ev.ID, Type: ev.Type, Reference: ev.Data.Reference, SessionID: ev.Data.SessionID,
 		AmountCents: ev.Data.AmountCents, Currency: ev.Data.Currency, PaidAt: ev.Data.PaidAt,
 		Malformed: ev.malformed(),
 	})

@@ -313,12 +313,13 @@ func (r *Repository) freeHoldTickets(ctx context.Context, holdID int64, ids []in
 	return freed, nil
 }
 
-// nextHoldExpiry returns how long until the earliest active hold expires
-// (negative when one is already due), by Postgres's clock; ok is false
-// when no hold is active. The expiry worker (build step 5) sleeps that
-// long.
-func (r *Repository) nextHoldExpiry(ctx context.Context) (wait time.Duration, ok bool, err error) {
-	ms, err := r.q.NextHoldExpiry(ctx)
+// nextHoldExpiry returns how long until the earliest active hold is due
+// (negative when one already is), by Postgres's clock: at its expiry, or,
+// while its payment is in progress, once that session ended grace ago
+// (step 5, build step 5); ok is false when no hold is active. The expiry
+// worker sleeps that long.
+func (r *Repository) nextHoldExpiry(ctx context.Context, grace time.Duration) (wait time.Duration, ok bool, err error) {
+	ms, err := r.q.NextHoldExpiry(ctx, grace.Milliseconds())
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}

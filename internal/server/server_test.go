@@ -63,13 +63,13 @@ func testDeps(db Pinger) Deps {
 	// except behind a failed session lookup (RequireUser answers first).
 	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil, ratelimit.NewMemoryCeiling(10),
 		checkout.HoldPolicy{Duration: 10 * time.Minute, RushDuration: 5 * time.Minute, RushRate: 100, RushPeriod: time.Hour,
-			SpinLimit: ratelimit.Rule{Name: "hold_spin", Limit: 5, Per: time.Hour}, PresaleFailures: 5, PresaleWindow: 15 * time.Minute})
+			SpinLimit: ratelimit.Rule{Name: "hold_spin", Limit: 5, Per: time.Hour}, PresaleFailures: 5, PresaleWindow: 15 * time.Minute, PaymentExpiryGrace: 2 * time.Minute})
 	if err != nil {
 		panic(err)
 	}
 	deps.Holds = checkout.NewHandler(holds)
 	payments, err := checkout.NewPayments(checkout.NewRepository(nil), checkout.NewHTTPProvider("fakepay", "http://provider.invalid", "", time.Second), nil,
-		checkout.PaymentPolicy{HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10})
+		checkout.PaymentPolicy{HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10, ExpiryGrace: 2 * time.Minute})
 	if err != nil {
 		panic(err)
 	}

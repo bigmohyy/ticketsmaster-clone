@@ -127,6 +127,10 @@ type Payment struct {
 	SessionExpiresAt  *time.Time
 	PaidAt            *time.Time
 	RefundDueAt       *time.Time
+	ProviderSessionID *string
+	RefundAttempts    int32
+	RefundNextAt      *time.Time
+	RefundFailedAt    *time.Time
 }
 
 type PaymentEvent struct {

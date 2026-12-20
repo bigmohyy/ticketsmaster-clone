@@ -127,6 +127,61 @@ func TestHTTPProvider(t *testing.T) {
 	}
 }
 
+// RefundSession: POST /sessions/{id}/refund with the key and no body;
+// the session's status read from the answer; the classification shared
+// with CreateSession (decision 4): 408, 425, 429 and 5xx unavailable, any
+// other 4xx refused, a redirect or an unreadable answer ours to fix.
+func TestHTTPProviderRefund(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		ok          bool
+		unavailable bool
+		refused     bool
+		want        string
+	}{
+		{"refunded", 200, `{"id":"cs_1","status":"refunded"}`, true, false, false, ProviderRefunded},
+		{"not yet", 200, `{"id":"cs_1","status":"paid"}`, true, false, false, "paid"},
+		{"408", 408, `{}`, false, true, false, ""},
+		{"425", 425, `{}`, false, true, false, ""},
+		{"429", 429, `{}`, false, true, false, ""},
+		{"503", 503, `{}`, false, true, false, ""},
+		{"409 not paid", 409, `{"error":{"code":"session_not_paid"}}`, false, false, true, ""},
+		{"404 unknown", 404, `{"error":{"code":"session_not_found"}}`, false, false, true, ""},
+		{"401 a wrong key", 401, `{"error":{"code":"invalid_api_key"}}`, false, false, true, ""},
+		{"200 without a status", 200, `{}`, false, false, false, ""},
+		{"a redirect", 302, ``, false, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var method, path, auth string
+			var bodyLen int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				method, path, auth = r.Method, r.URL.EscapedPath(), r.Header.Get("Authorization")
+				raw, _ := io.ReadAll(r.Body)
+				bodyLen = len(raw)
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/elsewhere")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			got, err := NewHTTPProvider("fakepay", srv.URL, "the-key", 5*time.Second).RefundSession(context.Background(), "cs_1/x")
+			if method != http.MethodPost || path != "/sessions/cs_1%2Fx/refund" || auth != "Bearer the-key" || bodyLen != 0 {
+				t.Errorf("the request: %s %s, auth %q, %d body bytes", method, path, auth, bodyLen)
+			}
+			var refused *ProviderRefusedError
+			if tc.ok != (err == nil) || errors.Is(err, ErrProviderUnavailable) != tc.unavailable || errors.As(err, &refused) != tc.refused {
+				t.Fatalf("RefundSession: %+v, %v; want ok %v, unavailable %v, refused %v", got, err, tc.ok, tc.unavailable, tc.refused)
+			}
+			if got.Status != tc.want {
+				t.Errorf("status %q; want %q", got.Status, tc.want)
+			}
+		})
+	}
+}
+
 // HTTPProvider against the real fakepay router (in process, on the test's
 // transaction): the two sides agree on the contract. A session is
 // created (its URL and expiry), the same reference returns the same
@@ -164,6 +219,22 @@ func TestHTTPProviderAgainstFakepay(t *testing.T) {
 	ended := ProviderSessionInput{Reference: newPaymentReference(), AmountCents: 100, Currency: "USD", ExpiresAt: time.Now().Add(-time.Second)}
 	if _, err := provider.CreateSession(ctx, ended); !errors.As(err, &refused) || refused.Status != http.StatusBadRequest {
 		t.Errorf("a session already over: %v; want refused with 400", err)
+	}
+	// Refunds (build step 5): an unpaid session is refused (409
+	// session_not_paid); a paid one is refunded, and asking again answers
+	// it refunded, unchanged.
+	if _, err := provider.RefundSession(ctx, first.ID); !errors.As(err, &refused) || refused.Status != http.StatusConflict || refused.Code != "session_not_paid" {
+		t.Errorf("refund of an unpaid session: %v; want refused, 409 session_not_paid", err)
+	}
+	resp, err := http.Post(srv.URL+"/sessions/"+first.ID+"/complete", "application/json", strings.NewReader(`{"outcome":"succeeded"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("complete: %v, %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	for i := range 2 {
+		if got, err := provider.RefundSession(ctx, first.ID); err != nil || got.Status != ProviderRefunded {
+			t.Errorf("refund %d of the paid session: %+v, %v; want refunded", i+1, got, err)
+		}
 	}
 }
 

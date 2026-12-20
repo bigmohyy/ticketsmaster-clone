@@ -45,9 +45,14 @@ func errInvalidEvent(message string) error {
 // ProviderEvent is a provider's event, its signature already checked (the
 // handler's job).
 type ProviderEvent struct {
-	ID          string // the provider's event ID, the same across its retries
-	Type        string
-	Reference   string // our payment reference (D5)
+	ID        string // the provider's event ID, the same across its retries
+	Type      string
+	Reference string // our payment reference (D5)
+	// SessionID is the provider's session (cs_…), saved on the payment
+	// while it has none (build step 5, decision 1): its refund needs it.
+	// Optional: an event without one, or with an unusable one, changes
+	// nothing.
+	SessionID   string
 	AmountCents int64
 	Currency    string
 	PaidAt      *time.Time // payment.succeeded only
@@ -250,6 +255,13 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 			return nil
 		}
 		out.result = EventProcessed
+		// The session's ID, if we didn't have it yet (decision 1): a
+		// payment whose page was never stored can still owe a refund.
+		if pay.ProviderSessionID == nil && usableField(ev.SessionID) {
+			if err := tx.setProviderSession(ctx, pay.ID, ev.SessionID); err != nil {
+				return err
+			}
+		}
 		if err := p.applyEvent(ctx, tx, h, pay, ev, &out); err != nil {
 			return err
 		}
@@ -544,6 +556,15 @@ func (p *Payments) logEvent(ctx context.Context, ev ProviderEvent, out eventOutc
 		slog.WarnContext(ctx, "payment webhook: a refund arrived before the payment's success; parked, the payment failed and its hold ended (if active), nothing is owed", a...)
 	case out.result == EventParked:
 		slog.InfoContext(ctx, "payment webhook: a refund arrived before the payment took any money; parked until its success arrives",
+			append(attrs, "payment_status", out.statusBefore)...)
+	case out.impossible && ev.Type == EventPaymentRefunded && out.statusBefore == paymentRefunded:
+		// The refunds job closed it from the provider's own answer first
+		// (build step 5, decision 3): this is its webhook, second. Logged
+		// at INFO on purpose, for any repeat payment.refunded on a refunded
+		// payment: a provider sending a second refund without one being
+		// asked for is an anomaly of the provider, out of scope while
+		// fakepay is the provider (open-items, Production hardening).
+		slog.InfoContext(ctx, "payment webhook: the payment was already refunded; ignored",
 			append(attrs, "payment_status", out.statusBefore)...)
 	case out.impossible:
 		slog.WarnContext(ctx, "payment webhook: the event doesn't apply to the payment's state; ignored",

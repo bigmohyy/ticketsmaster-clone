@@ -135,6 +135,12 @@ type PaymentsConfig struct {
 	// page aren't attempts, and this keeps their number finite.
 	// (PAYMENT_MAX_ROWS_PER_HOLD, default 10)
 	MaxRowsPerHold int
+	// ExpiryGrace: a payment in progress whose session ended longer ago
+	// than this, with no word from the provider, is abandoned (D15, build
+	// step 5): the expiry worker, or a change to its hold, fails it and
+	// expires the hold; until then the hold waits for the provider. Read
+	// by the worker too. (PAYMENT_EXPIRY_GRACE, default 2m)
+	ExpiryGrace time.Duration
 }
 
 // The bounds of the payment settings.
@@ -145,6 +151,8 @@ const (
 	maxPaymentRows          = 100
 	defaultProviderURL      = "http://localhost:8090"
 	defaultHoldMaxLifetime  = 30 * time.Minute
+	// defaultPaymentExpiryGrace is PAYMENT_EXPIRY_GRACE's default (D15).
+	defaultPaymentExpiryGrace = "2m"
 )
 
 // PaymentProviderTimeout bounds one call to the payment provider
@@ -156,6 +164,27 @@ const PaymentProviderTimeout = 5 * time.Second
 // after the provider call (its transaction, storing the checkout URL)
 // and writing the 503.
 const providerTimeoutMargin = 2 * time.Second
+
+// The bounds of the late-payment settings (build step 5 fixes, item 4).
+// The lower bound of REFUND_RETRY_MIN: a refund's next try is pushed back
+// before its provider call, so a shorter wait could claim it again while
+// the first call is still running. The upper bounds keep every wait far
+// below what a Postgres interval of milliseconds can hold, and sane.
+const (
+	minRefundRetry        = PaymentProviderTimeout + providerTimeoutMargin
+	maxRefundRetryMin     = 24 * time.Hour
+	maxRefundRetryMax     = 7 * 24 * time.Hour
+	maxRefundAlertAfter   = 30 * 24 * time.Hour
+	maxPaymentExpiryGrace = time.Hour
+)
+
+// checkPaymentExpiryGrace reports a PAYMENT_EXPIRY_GRACE over its bound
+// (API and worker alike).
+func checkPaymentExpiryGrace(errs *[]error, d time.Duration) {
+	if d > maxPaymentExpiryGrace {
+		*errs = append(*errs, fmt.Errorf("PAYMENT_EXPIRY_GRACE must be at most %s, got %s", maxPaymentExpiryGrace, d))
+	}
+}
 
 // The bounds of HOLD_DURATION: under a minute, a fan can't finish paying;
 // over an hour, a fan who walked away keeps seats from everyone else.
@@ -321,6 +350,27 @@ type WorkerConfig struct {
 	// sessions (SESSION_CLEANUP_INTERVAL, default 1h, decided 2026-11-30,
 	// option 5B). Only the worker reads it; Load leaves it 0.
 	SessionCleanupInterval time.Duration
+	// The payment provider, for the refunds job (step 5, build step 5,
+	// decision 5): PAYMENT_PROVIDER_URL and PAYMENT_PROVIDER_API_KEY,
+	// checked as Load checks them (the API's secrets stay out: only the
+	// provider's key comes in). With the default URL and no key, the
+	// worker doesn't start the refunds job (a warning). Never logged.
+	ProviderURL    string
+	ProviderAPIKey string
+	// PaymentExpiryGrace is PaymentsConfig.ExpiryGrace: the hold-expiry
+	// job waits this long after a paying hold's session ended
+	// (PAYMENT_EXPIRY_GRACE, default 2m).
+	PaymentExpiryGrace time.Duration
+	// RefundRetryMin and RefundRetryMax: the refunds job waits RefundRetryMin
+	// after a refund's first try, doubling per try, at most RefundRetryMax
+	// (REFUND_RETRY_MIN, default 1m; REFUND_RETRY_MAX, default 1h; the
+	// first at most the second).
+	RefundRetryMin time.Duration
+	RefundRetryMax time.Duration
+	// RefundAlertAfter: a refund still owed this long after it fell due,
+	// or given up on, is logged at ERROR, hourly (REFUND_ALERT_AFTER,
+	// default 24h).
+	RefundAlertAfter time.Duration
 }
 
 // The bounds of SESSION_CLEANUP_INTERVAL. Each run's deadline is one
@@ -333,9 +383,10 @@ const (
 )
 
 // LoadWorker reads the worker's configuration from environment variables:
-// ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, checked as Load checks them,
-// and the worker's own SESSION_CLEANUP_INTERVAL. Every problem is reported
-// together.
+// ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, PAYMENT_PROVIDER_URL and
+// PAYMENT_PROVIDER_API_KEY, and PAYMENT_EXPIRY_GRACE, checked as Load
+// checks them, and the worker's own SESSION_CLEANUP_INTERVAL and
+// REFUND_* settings. Every problem is reported together.
 func LoadWorker() (WorkerConfig, error) {
 	var errs []error
 	cfg := loadShared(&errs)
@@ -343,6 +394,26 @@ func LoadWorker() (WorkerConfig, error) {
 	if d := cfg.SessionCleanupInterval; d != 0 && (d < minSessionCleanupInterval || d > maxSessionCleanupInterval) {
 		errs = append(errs, fmt.Errorf("SESSION_CLEANUP_INTERVAL must be between %s and %s, got %s",
 			minSessionCleanupInterval, maxSessionCleanupInterval, d))
+	}
+	cfg.ProviderURL, cfg.ProviderAPIKey, _ = loadProvider(&errs, cfg.Env)
+	cfg.PaymentExpiryGrace = getDuration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
+	cfg.RefundRetryMin = getDuration(&errs, "REFUND_RETRY_MIN", "1m")
+	cfg.RefundRetryMax = getDuration(&errs, "REFUND_RETRY_MAX", "1h")
+	checkPaymentExpiryGrace(&errs, cfg.PaymentExpiryGrace)
+	// Separate checks, so every problem is reported together.
+	if d := cfg.RefundRetryMin; d != 0 && (d < minRefundRetry || d > maxRefundRetryMin) {
+		errs = append(errs, fmt.Errorf("REFUND_RETRY_MIN must be between %s (the provider's timeout plus %s) and %s, got %s",
+			minRefundRetry, providerTimeoutMargin, maxRefundRetryMin, d))
+	}
+	if d := cfg.RefundRetryMax; d > maxRefundRetryMax {
+		errs = append(errs, fmt.Errorf("REFUND_RETRY_MAX must be at most %s, got %s", maxRefundRetryMax, d))
+	}
+	if lo, hi := cfg.RefundRetryMin, cfg.RefundRetryMax; lo > 0 && hi > 0 && lo > hi {
+		errs = append(errs, fmt.Errorf("REFUND_RETRY_MIN (%s) must not be longer than REFUND_RETRY_MAX (%s)", lo, hi))
+	}
+	cfg.RefundAlertAfter = getDuration(&errs, "REFUND_ALERT_AFTER", "24h")
+	if d := cfg.RefundAlertAfter; d > maxRefundAlertAfter {
+		errs = append(errs, fmt.Errorf("REFUND_ALERT_AFTER must be at most %s, got %s", maxRefundAlertAfter, d))
 	}
 	if len(errs) > 0 {
 		return WorkerConfig{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
@@ -543,40 +614,8 @@ func Load() (Config, error) {
 	}
 
 	// Payments.
-	cfg.Payments.ProviderURL = strings.TrimRight(os.Getenv("PAYMENT_PROVIDER_URL"), "/")
-	providerURLSet := cfg.Payments.ProviderURL != ""
-	if !providerURLSet {
-		if cfg.Env == "production" {
-			errs = append(errs, errors.New("PAYMENT_PROVIDER_URL is required in production (ENV=production)"))
-		}
-		cfg.Payments.ProviderURL = defaultProviderURL
-	} else if u, err := url.Parse(cfg.Payments.ProviderURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must be an http or https URL"))
-	} else if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		// The client appends paths to it: a query or fragment would
-		// swallow them, and credentials belong in PAYMENT_PROVIDER_API_KEY.
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"))
-	} else if u.Scheme != "https" && cfg.Env == "production" {
-		// The API key travels in every call.
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_URL must be an https URL in production (ENV=production)"))
-	}
-	// Trimmed like fakepay's FAKEPAY_API_KEY (last review, item 3), so a
-	// stray space or line ending around the same key still matches.
-	cfg.Payments.ProviderAPIKey = strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER_API_KEY"))
-	switch {
-	case cfg.Payments.ProviderAPIKey != "" && !httpguts.ValidHeaderFieldValue(cfg.Payments.ProviderAPIKey):
-		// It travels in the Authorization header: a line break or another
-		// control character inside it (trimmed around it) would fail every
-		// call. The key itself is never in the message.
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header (a line break?)"))
-	case cfg.Payments.ProviderAPIKey != "":
-	case cfg.Env == "production":
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY is required in production (ENV=production)"))
-	case providerURLSet:
-		// A provider chosen on purpose without its key would refuse every
-		// payment: a mistake, in every environment.
-		errs = append(errs, errors.New("PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set"))
-	}
+	var providerURLSet bool
+	cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, providerURLSet = loadProvider(&errs, cfg.Env)
 	// The webhook's secret (build step 4), trimmed and decoded like
 	// fakepay's FAKEPAY_SECRET, so the same value works on both sides.
 	if raw := strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")); raw != "" {
@@ -621,6 +660,8 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ATTEMPTS_PER_HOLD must be between 1 and %d, got %d", maxPaymentAttempts, n))
 	}
 	cfg.Payments.MaxRowsPerHold = getPositiveInt(&errs, "PAYMENT_MAX_ROWS_PER_HOLD", 10)
+	cfg.Payments.ExpiryGrace = getDuration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
+	checkPaymentExpiryGrace(&errs, cfg.Payments.ExpiryGrace)
 	if n := cfg.Payments.MaxRowsPerHold; n > maxPaymentRows {
 		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ROWS_PER_HOLD must be between 1 and %d, got %d", maxPaymentRows, n))
 	} else if n >= 1 && n < cfg.Payments.MaxAttemptsPerHold {
@@ -638,6 +679,48 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
 	}
 	return cfg, nil
+}
+
+// loadProvider reads the payment provider's merchant API and its key
+// (PAYMENT_PROVIDER_URL, PAYMENT_PROVIDER_API_KEY), checked the same way
+// for the API and the worker (its refunds job, build step 5). urlSet says
+// whether the URL was set, not defaulted.
+func loadProvider(errs *[]error, env string) (providerURL, apiKey string, urlSet bool) {
+	providerURL = strings.TrimRight(os.Getenv("PAYMENT_PROVIDER_URL"), "/")
+	urlSet = providerURL != ""
+	if !urlSet {
+		if env == "production" {
+			*errs = append(*errs, errors.New("PAYMENT_PROVIDER_URL is required in production (ENV=production)"))
+		}
+		providerURL = defaultProviderURL
+	} else if u, err := url.Parse(providerURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_URL must be an http or https URL"))
+	} else if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		// The client appends paths to it: a query or fragment would
+		// swallow them, and credentials belong in PAYMENT_PROVIDER_API_KEY.
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_URL must not contain a user, a query or a fragment"))
+	} else if u.Scheme != "https" && env == "production" {
+		// The API key travels in every call.
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_URL must be an https URL in production (ENV=production)"))
+	}
+	// Trimmed like fakepay's FAKEPAY_API_KEY (last review, item 3), so a
+	// stray space or line ending around the same key still matches.
+	apiKey = strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER_API_KEY"))
+	switch {
+	case apiKey != "" && !httpguts.ValidHeaderFieldValue(apiKey):
+		// It travels in the Authorization header: a line break or another
+		// control character inside it (trimmed around it) would fail every
+		// call. The key itself is never in the message.
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header (a line break?)"))
+	case apiKey != "":
+	case env == "production":
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_API_KEY is required in production (ENV=production)"))
+	case urlSet:
+		// A provider chosen on purpose without its key would refuse every
+		// payment: a mistake, in every environment.
+		*errs = append(*errs, errors.New("PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set"))
+	}
+	return providerURL, apiKey, urlSet
 }
 
 // parseLogLevel turns LOG_LEVEL into a slog level. There is deliberately no

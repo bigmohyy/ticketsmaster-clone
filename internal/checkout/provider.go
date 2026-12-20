@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -25,13 +26,31 @@ type PaymentProvider interface {
 	// ErrProviderUnavailable are worth retrying; a *ProviderRefusedError
 	// is the provider saying no to this session (the payment then fails).
 	CreateSession(ctx context.Context, in ProviderSessionInput) (ProviderSession, error)
+	// RefundSession asks the provider to give back a paid session's money
+	// (build step 5, the refunds job). The answer's Status is the
+	// session's after the call: ProviderRefunded is final; anything else
+	// means wait (the webhook, or the next try). Errors are classified as
+	// CreateSession's: ErrProviderUnavailable is worth asking again, a
+	// *ProviderRefusedError is not (decision 4).
+	RefundSession(ctx context.Context, sessionID string) (ProviderRefund, error)
 }
 
-// ProviderRefusedError: the provider answered, and refused the session
-// (a 4xx other than 408, 425 and 429): a bad API key, a session ending too soon (a
-// hold at its HOLD_MAX_LIFETIME), a reference reused with another amount.
-// Not worth retrying with the same payment: POST /payments marks it
-// failed (third review, call 1a).
+// ProviderRefunded is a refunded session's status in the provider's
+// answer: the refund is done.
+const ProviderRefunded = "refunded"
+
+// ProviderRefund is the provider's answer to a refund request.
+type ProviderRefund struct {
+	Status string // the session's status now: ProviderRefunded when done
+}
+
+// ProviderRefusedError: the provider answered, and refused the request
+// (a 4xx other than 408, 425 and 429). For a session: a bad API key, a
+// session ending too soon (a hold at its HOLD_MAX_LIFETIME), a reference
+// reused with another amount; not worth retrying with the same payment:
+// POST /payments marks it failed (third review, call 1a). For a refund: a
+// session that isn't paid, or unknown; the refunds job gives up on it
+// (refund_failed_at, decision 4).
 type ProviderRefusedError struct {
 	Status int
 	Code   string // the provider's error code, never its whole body
@@ -40,7 +59,7 @@ type ProviderRefusedError struct {
 // Error describes the refusal by status and the provider's error code
 // only, so the provider's body never reaches a log line.
 func (e *ProviderRefusedError) Error() string {
-	return fmt.Sprintf("payment provider refused the session: status %d, code %q", e.Status, e.Code)
+	return fmt.Sprintf("payment provider refused the request: status %d, code %q", e.Status, e.Code)
 }
 
 // ErrProviderUnavailable: the provider couldn't be reached, timed out, or
@@ -68,7 +87,8 @@ type ProviderSession struct {
 const maxProviderAnswer = 64 << 10
 
 // HTTPProvider is the PaymentProvider for cmd/fakepay's merchant API:
-// POST {baseURL}/sessions with "Authorization: Bearer <API key>"
+// POST {baseURL}/sessions and POST {baseURL}/sessions/{id}/refund, with
+// "Authorization: Bearer <API key>"
 // (PAYMENT_PROVIDER_API_KEY, the value of fakepay's FAKEPAY_API_KEY).
 type HTTPProvider struct {
 	name    string
@@ -104,49 +124,9 @@ func (p *HTTPProvider) CreateSession(ctx context.Context, in ProviderSessionInpu
 	if err != nil {
 		return ProviderSession{}, fmt.Errorf("encode session request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/sessions", bytes.NewReader(body))
+	answer, status, err := p.post(ctx, "/sessions", body)
 	if err != nil {
-		return ProviderSession{}, fmt.Errorf("build session request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	resp, err := p.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ProviderSession{}, ctx.Err() // the request itself ended: not the provider's fault
-		}
-		return ProviderSession{}, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderAnswer))
-	if err != nil {
-		if ctx.Err() != nil {
-			return ProviderSession{}, ctx.Err() // the request itself ended mid-read: not the provider's fault
-		}
-		return ProviderSession{}, fmt.Errorf("%w: read the answer: %v", ErrProviderUnavailable, err)
-	}
-	switch code := resp.StatusCode; {
-	case code == http.StatusOK || code == http.StatusCreated:
-	case code == http.StatusRequestTimeout, code == http.StatusTooEarly,
-		code == http.StatusTooManyRequests, code >= 500 && code < 600:
-		// Temporary on the provider's side: the payment stays pending
-		// and a retry calls again with the same reference.
-		return ProviderSession{}, fmt.Errorf("%w: status %d", ErrProviderUnavailable, code)
-	case code < 400 || code >= 500:
-		// A redirect (not followed) or anything else unexpected: a
-		// misconfigured URL, ours to fix.
-		return ProviderSession{}, fmt.Errorf("payment provider: unexpected status %d", code)
-	default:
-		// Any other 4xx: the provider refused this session; not worth
-		// retrying.
-		// The provider's error code only, never its whole body.
-		var e struct {
-			Error struct {
-				Code string `json:"code"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(answer, &e)
-		return ProviderSession{}, &ProviderRefusedError{Status: resp.StatusCode, Code: e.Error.Code}
+		return ProviderSession{}, err
 	}
 	var s struct {
 		ID        string    `json:"id"`
@@ -154,7 +134,83 @@ func (p *HTTPProvider) CreateSession(ctx context.Context, in ProviderSessionInpu
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	if err := json.Unmarshal(answer, &s); err != nil || s.ID == "" || s.URL == "" {
-		return ProviderSession{}, fmt.Errorf("payment provider: an unreadable session (status %d)", resp.StatusCode)
+		return ProviderSession{}, fmt.Errorf("payment provider: an unreadable session (status %d)", status)
 	}
 	return ProviderSession{ID: s.ID, URL: s.URL, ExpiresAt: s.ExpiresAt}, nil
+}
+
+// RefundSession asks for the session's refund (POST
+// /sessions/{id}/refund). fakepay refunds at once and answers the
+// session, refunded; asking again for a refunded one answers it unchanged.
+func (p *HTTPProvider) RefundSession(ctx context.Context, sessionID string) (ProviderRefund, error) {
+	answer, status, err := p.post(ctx, "/sessions/"+url.PathEscape(sessionID)+"/refund", nil)
+	if err != nil {
+		return ProviderRefund{}, err
+	}
+	var s struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(answer, &s); err != nil || s.Status == "" {
+		return ProviderRefund{}, fmt.Errorf("payment provider: an unreadable refund answer (status %d)", status)
+	}
+	return ProviderRefund{Status: s.Status}, nil
+}
+
+// post sends one merchant call and returns the answer of a 200 or 201,
+// the same classification for every call (the refunds' decision 4 reuses
+// the sessions'): 408, 425, 429, 5xx, a transport failure or a cut answer
+// wrap ErrProviderUnavailable; any other 4xx is a *ProviderRefusedError;
+// anything else (a redirect, not followed) is an error of ours. A call
+// cancelled by its own ctx returns ctx.Err(). A nil body sends none.
+func (p *HTTPProvider) post(ctx context.Context, path string, body []byte) ([]byte, int, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+path, reader)
+	if err != nil {
+		return nil, 0, fmt.Errorf("build provider request: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err() // the request itself ended: not the provider's fault
+		}
+		return nil, 0, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderAnswer))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err() // the request itself ended mid-read: not the provider's fault
+		}
+		return nil, 0, fmt.Errorf("%w: read the answer: %v", ErrProviderUnavailable, err)
+	}
+	switch code := resp.StatusCode; {
+	case code == http.StatusOK || code == http.StatusCreated:
+		return answer, code, nil
+	case code == http.StatusRequestTimeout, code == http.StatusTooEarly,
+		code == http.StatusTooManyRequests, code >= 500 && code < 600:
+		// Temporary on the provider's side: worth asking again (a
+		// session with the same reference; a refund on the backoff).
+		return nil, code, fmt.Errorf("%w: status %d", ErrProviderUnavailable, code)
+	case code < 400 || code >= 500:
+		// A redirect (not followed) or anything else unexpected: a
+		// misconfigured URL, ours to fix.
+		return nil, code, fmt.Errorf("payment provider: unexpected status %d", code)
+	default:
+		// Any other 4xx: the provider refused; not worth asking again.
+		// The provider's error code only, never its whole body.
+		var e struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(answer, &e)
+		return nil, code, &ProviderRefusedError{Status: code, Code: e.Error.Code}
+	}
 }

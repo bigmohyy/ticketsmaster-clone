@@ -263,7 +263,7 @@ func TestSeatClearsHappenAfterTheCommit(t *testing.T) {
 	}
 	check("POST again", "available", "available", "held")
 	pastExpiry(t, pool, h.ID)
-	if _, _, err := NewExpirer(NewRepository(pool), w).expire(ctx, h.ID); err != nil {
+	if _, _, err := mustExpirer(NewRepository(pool), w).expire(ctx, h.ID); err != nil {
 		t.Fatal(err)
 	}
 	check("the worker's expiry", "available", "available", "available")

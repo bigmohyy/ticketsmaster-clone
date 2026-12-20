@@ -78,6 +78,10 @@ type PaymentPolicy struct {
 	// MaxRowsPerHold bounds all of the hold's payment rows, pages or not
 	// (PAYMENT_MAX_ROWS_PER_HOLD); at least MaxAttemptsPerHold.
 	MaxRowsPerHold int
+	// ExpiryGrace: a payment in progress whose session ended longer ago
+	// than this, with no word from the provider, is abandoned (D15,
+	// PAYMENT_EXPIRY_GRACE): failed by whoever finds it.
+	ExpiryGrace time.Duration
 }
 
 // Payments runs the payments' business rules (Step 5 design): starting a
@@ -132,6 +136,9 @@ func NewPayments(repo *Repository, provider PaymentProvider, seats SeatCache, po
 	if policy.MaxRowsPerHold < policy.MaxAttemptsPerHold {
 		return nil, errors.New("checkout: the payment rows per hold must be at least the attempts per hold")
 	}
+	if policy.ExpiryGrace <= 0 {
+		return nil, errors.New("checkout: the payment expiry grace must be more than 0")
+	}
 	return &Payments{repo: repo, provider: provider, seats: newSeatForgetter(seats), policy: policy, newReference: newPaymentReference}, nil
 }
 
@@ -173,7 +180,10 @@ func newPaymentFromRow(p paymentRow) Payment {
 //     are not checked again (5.1);
 //   - a payment in progress (pending with a checkout page) is returned as
 //     it is, even past the hold's expiry: its outcome decides (D8, D9; as
-//     POST /holds answers hold_exists for such a hold). A pending payment
+//     POST /holds answers hold_exists for such a hold). Unless it is
+//     abandoned (its session ended over PAYMENT_EXPIRY_GRACE ago with no
+//     word from the provider, build step 5): it is failed, as the expiry
+//     worker would, and the call goes on as for a hold without one. A pending payment
 //     without a page is returned too while the hold isn't past its expiry
 //     (created false: a repeated POST, a 503's retry, or the loser of two
 //     at once);
@@ -212,10 +222,11 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		row          paymentRow
 		expiredEvent int64             // set when the hold was found past its expiry and expired
 		freed        []ticketInSection // its tickets, for the seat cache
-		failed       int64             // its payment failed without a page, logged after the commit
+		failed       stoppedPayment    // a payment this call failed, logged after the commit
+		refusal      error             // a refusal answered after the commit (the failure above kept)
 	)
 	err = inTxRetrying(ctx, p.repo, func(tx *Repository) error {
-		row, created, expiredEvent, freed, failed = paymentRow{}, false, 0, nil, 0 // a retry starts over
+		row, created, expiredEvent, freed, failed, refusal = paymentRow{}, false, 0, nil, stoppedPayment{}, nil // a retry starts over
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
 			return err
@@ -249,7 +260,7 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		if event.Status == eventCancelled {
 			return errEventCancelled
 		}
-		live, ok, err := tx.lockLivePayment(ctx, h.ID)
+		live, ok, err := tx.lockLivePayment(ctx, h.ID, p.policy.ExpiryGrace)
 		if err != nil {
 			return err
 		}
@@ -258,6 +269,15 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 			// in the same transaction (converted, or ended when the money
 			// is owed back), so this is a bug.
 			return fmt.Errorf("hold %d is active with a %s payment %d", h.ID, live.Status, live.ID)
+		}
+		if ok && live.Abandoned {
+			// Its session ended over the grace ago, with no word from the
+			// provider: failed (its page kept: an attempt), as the expiry
+			// worker would; the hold goes on without it.
+			if ok, err := tx.failPayment(ctx, live.ID); err != nil || !ok {
+				return orBug(err, "payment %d stopped being pending under its lock", live.ID)
+			}
+			failed, ok = stoppedPayment{ID: live.ID, Abandoned: true}, false
 		}
 		if ok && (live.CheckoutURL != nil || !h.PastExpiry) {
 			row = live
@@ -268,7 +288,7 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 				if _, err := tx.failUnstartedPayment(ctx, live.ID); err != nil {
 					return err
 				}
-				failed = live.ID
+				failed = stoppedPayment{ID: live.ID}
 			}
 			if err := tx.endHold(ctx, h.ID, statusExpired); err != nil {
 				return err
@@ -281,15 +301,20 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		if err != nil {
 			return err
 		}
+		// The refusals below commit (follow-up, item 2): an abandoned
+		// payment failed above stays failed even when no new one can be
+		// opened; nothing else has changed yet.
 		if amount <= 0 {
-			return errFreeOrderNotSupported
+			refusal = errFreeOrderNotSupported
+			return nil
 		}
 		attempts, rows, err := tx.holdPaymentCounts(ctx, h.ID)
 		if err != nil {
 			return err
 		}
 		if attempts >= p.policy.MaxAttemptsPerHold || rows >= p.policy.MaxRowsPerHold {
-			return errPaymentAttemptsExhausted
+			refusal = errPaymentAttemptsExhausted
+			return nil
 		}
 		expiresAt, err := tx.extendHoldForPayment(ctx, h.ID, p.policy.HoldExtension, p.policy.HoldMaxLifetime)
 		if err != nil {
@@ -306,10 +331,15 @@ func (p *Payments) StartPayment(ctx context.Context, userID, holdID int64) (paym
 		return Payment{}, false, err
 	}
 	if expiredEvent != 0 {
-		logUnstartedPaymentFailed(ctx, failed, holdID, holdExpired)
+		logStoppedPayment(ctx, failed, holdID, holdExpired)
 		p.seats.forget(ctx, expiredEvent, freed)
 		return Payment{}, false, errHoldExpired
 	}
+	if refusal != nil {
+		logStoppedPayment(ctx, failed, holdID, paymentAbandoned)
+		return Payment{}, false, refusal
+	}
+	logStoppedPayment(ctx, failed, holdID, holdPaidAgain)
 	if p.hooks.afterCommit != nil {
 		p.hooks.afterCommit()
 	}
@@ -342,6 +372,11 @@ func (p *Payments) openSession(ctx context.Context, userID int64, row paymentRow
 	}
 	if err != nil {
 		return paymentRow{}, fmt.Errorf("payment %d: %w", row.ID, err)
+	}
+	// The session's ID first, whatever happens to the page (decision 1):
+	// a payment failed meanwhile may still be paid, and its refund needs it.
+	if err := p.repo.setProviderSession(ctx, row.ID, session.ID); err != nil {
+		return paymentRow{}, err
 	}
 	stored, err := p.repo.setCheckoutURL(ctx, row.ID, session.URL)
 	if err != nil {

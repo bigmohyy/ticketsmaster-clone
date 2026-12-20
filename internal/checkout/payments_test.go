@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,35 @@ type fakeProvider struct {
 	onCall   func()
 	calls    []ProviderSessionInput
 	sessions map[string]ProviderSession
+
+	// Refunds: refundErr fails every refund call; refundStatus is the
+	// answer's status ("" → refunded); onRefund runs before each call.
+	refundErr    error
+	refundStatus string
+	onRefund     func(sessionID string)
+	refunds      []string // the session IDs asked
+}
+
+func (p *fakeProvider) RefundSession(_ context.Context, sessionID string) (ProviderRefund, error) {
+	if p.onRefund != nil {
+		p.onRefund(sessionID)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refunds = append(p.refunds, sessionID)
+	if p.refundErr != nil {
+		return ProviderRefund{}, p.refundErr
+	}
+	if p.refundStatus != "" {
+		return ProviderRefund{Status: p.refundStatus}, nil
+	}
+	return ProviderRefund{Status: ProviderRefunded}, nil
+}
+
+func (p *fakeProvider) refundsAsked() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.refunds...)
 }
 
 func (p *fakeProvider) Name() string { return "fakepay" }
@@ -63,7 +93,19 @@ func (p *fakeProvider) callsMade() []ProviderSessionInput {
 // testPaymentPolicy extends a hold to 15 minutes from now (longer than
 // the tests' 10-minute holds, so the extension shows), capped at 30
 // minutes from its creation, 3 attempts, 6 payment rows.
-var testPaymentPolicy = PaymentPolicy{HoldExtension: 15 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 6}
+var testPaymentPolicy = PaymentPolicy{HoldExtension: 15 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 6, ExpiryGrace: testPaymentGrace}
+
+// testPaymentGrace is the tests' PAYMENT_EXPIRY_GRACE.
+const testPaymentGrace = 2 * time.Minute
+
+// mustExpirer is NewExpirer with the tests' grace.
+func mustExpirer(repo *Repository, seats SeatCache) *Expirer {
+	e, err := NewExpirer(repo, seats, testPaymentGrace)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
 
 func newTestPayments(t *testing.T, conn Conn, provider PaymentProvider) *Payments {
 	t.Helper()
@@ -753,7 +795,7 @@ func TestExpiryWhileTheSessionOpens(t *testing.T) {
 	var expireErr error
 	provider := &fakeProvider{onCall: func() {
 		exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 second' WHERE hold_id = $1`, hold.ID)
-		_, expired, expireErr = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+		_, expired, expireErr = mustExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
 	}}
 	payment, _, err := newTestPayments(t, pool, provider).StartPayment(ctx, userID, hold.ID)
 	if expireErr != nil || !expired {
@@ -821,13 +863,14 @@ func TestNewPaymentsPolicy(t *testing.T) {
 		"lifetime under extension": {HoldExtension: 2 * time.Minute, HoldMaxLifetime: time.Minute, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1},
 		"no attempts":              {HoldExtension: time.Minute, HoldMaxLifetime: time.Hour, MaxAttemptsPerHold: 0, MaxRowsPerHold: 1},
 		"rows under attempts":      {HoldExtension: time.Minute, HoldMaxLifetime: time.Hour, MaxAttemptsPerHold: 3, MaxRowsPerHold: 2},
-		"negative extension":       {HoldExtension: -time.Minute, HoldMaxLifetime: time.Hour, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1},
+		"negative extension":       {HoldExtension: -time.Minute, HoldMaxLifetime: time.Hour, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1, ExpiryGrace: time.Minute},
+		"no grace":                 {HoldExtension: time.Minute, HoldMaxLifetime: time.Hour, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1},
 	} {
 		if _, err := NewPayments(repo, provider, nil, policy); err == nil {
 			t.Errorf("%s: accepted; want refused", name)
 		}
 	}
-	if _, err := NewPayments(repo, provider, nil, PaymentPolicy{HoldExtension: time.Minute, HoldMaxLifetime: time.Minute, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1}); err != nil {
+	if _, err := NewPayments(repo, provider, nil, PaymentPolicy{HoldExtension: time.Minute, HoldMaxLifetime: time.Minute, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1, ExpiryGrace: time.Second}); err != nil {
 		t.Errorf("extension = lifetime: %v; want accepted", err)
 	}
 	if _, err := NewPayments(nil, provider, nil, testPaymentPolicy); err == nil {
@@ -978,14 +1021,16 @@ func TestStartPaymentPastExpiryFailsTheUnstartedPayment(t *testing.T) {
 	}
 }
 
-// The expiry worker expiring a hold fails its payments still without a
-// page, in the same transaction; a payment with a page is left pending for
-// its webhook (build step 5, D9).
+// The expiry worker expiring a hold fails its payment still without a
+// page, in the same transaction. A hold whose payment is in progress (with
+// a page) isn't expired while its session ended less than the grace ago
+// (build step 5, D9); past it, the payment is abandoned: failed (its page
+// kept) with the hold, logged at WARN.
 func TestExpirerFailsUnstartedPayments(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
 	f := newFixture(t, tx, 2)
-	e := NewExpirer(NewRepository(tx), nil)
+	e := mustExpirer(NewRepository(tx), nil)
 
 	userID, unstartedHold := heldFor(t, tx, f, "worker_unstarted", f.tickets[0])
 	_, _, err := newTestPayments(t, tx, &fakeProvider{err: providerDown}).StartPayment(ctx, userID, unstartedHold.ID)
@@ -998,20 +1043,53 @@ func TestExpirerFailsUnstartedPayments(t *testing.T) {
 	if status, _ := paymentState(t, tx, unstartedHold.ID); status != "failed" {
 		t.Errorf("the unstarted payment: %s; want failed with its hold", status)
 	}
-	if got := logs.String(); !strings.Contains(got, fmt.Sprintf("hold_id=%d", unstartedHold.ID)) || !strings.Contains(got, "payments=1") {
-		t.Errorf("logs %q; want the failed payment reported", got)
-	}
+	wantFailedLogged(t, logs, unstartedHold.ID, holdExpired)
 
-	payer, paging := heldFor(t, tx, f, "worker_paging", f.tickets[1])
-	if _, _, err := newTestPayments(t, tx, &fakeProvider{}).StartPayment(ctx, payer, paging.ID); err != nil {
+	payer, paying := heldFor(t, tx, f, "worker_paying", f.tickets[1])
+	if _, _, err := newTestPayments(t, tx, &fakeProvider{}).StartPayment(ctx, payer, paying.ID); err != nil {
 		t.Fatal(err)
 	}
-	pastExpiry(t, tx, paging.ID)
-	if _, expired, err := e.expire(ctx, paging.ID); err != nil || !expired {
-		t.Fatalf("expire: %v, %v; want expired (D9 comes with build step 5)", expired, err)
+	sessionEnded(t, tx, paying.ID, time.Second) // within the grace
+	logs.Reset()
+	if _, expired, err := e.expire(ctx, paying.ID); err != nil || expired {
+		t.Fatalf("expire within the grace: %v, %v; want left alone", expired, err)
 	}
-	if status, hasPage := paymentState(t, tx, paging.ID); status != "pending" || !hasPage {
-		t.Errorf("the payment with a page: %s, page %v; want left pending", status, hasPage)
+	if status, hasPage := paymentState(t, tx, paying.ID); status != "pending" || !hasPage {
+		t.Errorf("the payment within the grace: %s, page %v; want left pending", status, hasPage)
+	}
+	sessionEnded(t, tx, paying.ID, testPaymentGrace+time.Second)
+	if _, expired, err := e.expire(ctx, paying.ID); err != nil || !expired {
+		t.Fatalf("expire past the grace: %v, %v; want expired", expired, err)
+	}
+	if status, hasPage := paymentState(t, tx, paying.ID); status != "failed" || !hasPage {
+		t.Errorf("the abandoned payment: %s, page %v; want failed, its page kept", status, hasPage)
+	}
+	if st, _ := holdStatus(t, tx, paying.ID); st != statusExpired {
+		t.Errorf("the hold: %s; want expired", st)
+	}
+	wantAbandonedLogged(t, logs, paying.ID, holdExpired)
+}
+
+// sessionEnded makes a hold and its pending payment's session end ago
+// (both at the same moment, as D6 sets them).
+func sessionEnded(t *testing.T, conn Conn, holdID int64, ago time.Duration) {
+	t.Helper()
+	exec(t, conn, `UPDATE holds SET expires_at = now() - $2 * interval '1 millisecond' WHERE hold_id = $1`, holdID, ago.Milliseconds())
+	exec(t, conn, `UPDATE payments SET session_expires_at = now() - $2 * interval '1 millisecond' WHERE hold_id = $1 AND payment_status = 'pending'`, holdID, ago.Milliseconds())
+}
+
+// wantAbandonedLogged: logStoppedPayment's WARN for an abandoned payment,
+// once, with the hold and the reason.
+func wantAbandonedLogged(t *testing.T, logs *bytes.Buffer, holdID int64, reason stopReason) {
+	t.Helper()
+	got := logs.String()
+	wantReason := "reason=" + string(reason)
+	if strings.Contains(string(reason), " ") {
+		wantReason = "reason=" + strconv.Quote(string(reason)) // the text handler quotes it
+	}
+	if n := strings.Count(got, "with no word from the provider, failed"); n != 1 || !strings.Contains(got, "level=WARN") ||
+		!strings.Contains(got, fmt.Sprintf("hold_id=%d", holdID)) || !strings.Contains(got, wantReason) {
+		t.Errorf("logged %d times, %q; want one WARN, with the hold and the reason %q", n, got, reason)
 	}
 }
 
@@ -1083,5 +1161,138 @@ func TestStartPaymentRowCap(t *testing.T) {
 	wantCode(t, err, "payment_attempts_exhausted")
 	if n := rows(); n != testPaymentPolicy.MaxRowsPerHold {
 		t.Errorf("%d rows; want %d, none inserted after the cap", n, testPaymentPolicy.MaxRowsPerHold)
+	}
+}
+
+// The worker expires a hold past its expiry whose payment never got a page
+// at once, not after PAYMENT_EXPIRY_GRACE (build step 5 fixes, item 5):
+// NextExpiry says it is due now, and ExpireDue (the listing included)
+// expires it and fails the payment.
+func TestExpirerDoesNotWaitForAnUnstartedPayment(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	e := mustExpirer(NewRepository(tx), nil)
+	userID, hold := heldFor(t, tx, f, "worker_unstarted_now", f.tickets[0])
+	_, _, err := newTestPayments(t, tx, &fakeProvider{err: providerDown}).StartPayment(ctx, userID, hold.ID)
+	wantCode(t, err, "payment_provider_unavailable")
+	pastExpiry(t, tx, hold.ID) // 1 s ago: well within the 2 min grace
+	if wait, ok, err := e.NextExpiry(ctx); err != nil || !ok || wait > 0 {
+		t.Errorf("NextExpiry: %v, %v, %v; want due now", wait, ok, err)
+	}
+	if result, err := e.ExpireDue(ctx); err != nil || result.Expired < 1 {
+		t.Fatalf("ExpireDue: %+v, %v; want the hold expired", result, err)
+	}
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusExpired {
+		t.Errorf("the hold: %s; want expired now", st)
+	}
+	if status, _ := paymentState(t, tx, hold.ID); status != "failed" {
+		t.Errorf("the unstarted payment: %s; want failed", status)
+	}
+}
+
+// A succeeded payment on a hold still active is a broken state (follow-up,
+// item 1): the worker counts the hold as failed and returns an error (the
+// runner logs it at ERROR and waits the failure wait), rather than leaving
+// it alone and finding it due again every second. The hold stays active.
+// A fan's request still sees a payment in progress.
+func TestExpirerFailsOnASettledPaymentOfAnActiveHold(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 1)
+	e := mustExpirer(NewRepository(tx), nil)
+	userID, hold := heldFor(t, tx, f, "worker_settled", f.tickets[0])
+	payment, _, err := newTestPayments(t, tx, &fakeProvider{}).StartPayment(ctx, userID, hold.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, tx, `UPDATE payments SET payment_status = 'succeeded', paid_at = now() WHERE payment_id = $1`, payment.ID)
+	pastExpiry(t, tx, hold.ID)
+	result, err := e.ExpireDue(ctx)
+	if err == nil || result.Failed != 1 || !strings.Contains(err.Error(), fmt.Sprintf("hold %d is active with a succeeded payment %d", hold.ID, payment.ID)) {
+		t.Fatalf("ExpireDue: %+v, %v; want the hold failed, the error naming it", result, err)
+	}
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusActive {
+		t.Errorf("the hold: %s; want left active", st)
+	}
+	if _, err := refuseWhilePaying(ctx, NewRepository(tx), hold.ID, testPaymentGrace); !errors.Is(err, errPaymentInProgress) {
+		t.Errorf("refuseWhilePaying: %v; want a payment in progress for a fan's request", err)
+	}
+}
+
+// The broken state (a succeeded payment on an active hold) answers a fan
+// 409 payment_in_progress, not a 500 (follow-up 2, item 1):
+// settledOnActiveHoldError unwraps to the apperr, which WriteError finds
+// with errors.As. DELETE and PATCH, within the expiry and past it; the
+// hold is left active.
+func TestSettledPaymentOnAnActiveHoldIs409(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	f := newFixture(t, tx, 2)
+	s := newTestService(t, tx)
+	userID, hold := heldFor(t, tx, f, "settled_409", f.tickets[0])
+	payment, _, err := newTestPayments(t, tx, &fakeProvider{}).StartPayment(ctx, userID, hold.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, tx, `UPDATE payments SET payment_status = 'succeeded', paid_at = now() WHERE payment_id = $1`, payment.ID)
+	wantCode(t, s.ReleaseHold(ctx, userID, hold.ID), "payment_in_progress")
+	_, err = s.UpdateHold(ctx, UpdateHoldInput{UserID: userID, HoldID: hold.ID, Add: []int64{f.tickets[1]}})
+	wantCode(t, err, "payment_in_progress")
+	pastExpiry(t, tx, hold.ID)
+	wantCode(t, s.ReleaseHold(ctx, userID, hold.ID), "payment_in_progress")
+	_, err = s.UpdateHold(ctx, UpdateHoldInput{UserID: userID, HoldID: hold.ID, Add: []int64{f.tickets[1]}})
+	wantCode(t, err, "payment_in_progress")
+	if st, _ := holdStatus(t, tx, hold.ID); st != statusActive {
+		t.Errorf("the hold: %s; want left active", st)
+	}
+}
+
+// POST /payments failing an abandoned payment commits that failure even
+// when no new payment can be opened (follow-up, item 2): the last attempt
+// abandoned → 409 payment_attempts_exhausted, and the payment stays failed
+// (with its page); a free hold → 409 free_order_not_supported, the same.
+func TestStartPaymentKeepsTheAbandonedFailureWhenRefusing(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy PaymentPolicy
+		setup  func(t *testing.T, tx Conn, holdID int64)
+		code   string
+	}{
+		{name: "last attempt", code: "payment_attempts_exhausted", setup: func(*testing.T, Conn, int64) {},
+			policy: PaymentPolicy{HoldExtension: 15 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 1, MaxRowsPerHold: 1, ExpiryGrace: testPaymentGrace}},
+		{name: "free order", code: "free_order_not_supported", policy: testPaymentPolicy, setup: func(t *testing.T, tx Conn, holdID int64) {
+			exec(t, tx, `UPDATE tickets SET held_price = 0 WHERE hold_id = $1`, holdID)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := testTx(t)
+			ctx := context.Background()
+			f := newFixture(t, tx, 1)
+			p, err := NewPayments(NewRepository(tx), &fakeProvider{}, nil, tc.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			userID, hold := heldFor(t, tx, f, "abandoned_refused", f.tickets[0])
+			payment, _, err := p.StartPayment(ctx, userID, hold.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Its session ended past the grace; the hold itself is still
+			// within its expiry.
+			exec(t, tx, `UPDATE payments SET session_expires_at = now() - $2 * interval '1 millisecond' WHERE payment_id = $1`,
+				payment.ID, (testPaymentGrace + time.Second).Milliseconds())
+			tc.setup(t, tx, hold.ID)
+			logs := captureLogs(t)
+			_, _, err = p.StartPayment(ctx, userID, hold.ID)
+			wantCode(t, err, tc.code)
+			if status, hasPage := paymentState(t, tx, hold.ID); status != "failed" || !hasPage {
+				t.Errorf("the abandoned payment: %s, page %v; want failed (committed), its page kept", status, hasPage)
+			}
+			wantAbandonedLogged(t, logs, hold.ID, paymentAbandoned)
+			if strings.Contains(logs.String(), string(holdPaidAgain)) {
+				t.Errorf("logs %q; want no %q: no new payment was opened", logs, holdPaidAgain)
+			}
+		})
 	}
 }

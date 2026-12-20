@@ -313,11 +313,12 @@ func TestWebhookSuccessThatCantBecomeAnOrder(t *testing.T) {
 		logs    string // ERROR or WARN
 		reason  string // logged
 	}{
-		{name: "the worker expired the hold", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
-			pastExpiry(t, tx, hold.ID)
-			if _, expired, err := NewExpirer(NewRepository(tx), nil).expire(context.Background(), hold.ID); err != nil || !expired {
-				t.Fatalf("expire: %v, %v", expired, err)
-			}
+		{name: "the hold ended under its pending payment", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
+			// Nothing ends a hold under a pending payment any more (the
+			// worker fails an abandoned one with it, build step 5); the
+			// check stays, for rows from before.
+			exec(t, tx, `UPDATE holds SET hold_status = 'expired', ended_at = now(), expires_at = now() - interval '1 second' WHERE hold_id = $1`, hold.ID)
+			exec(t, tx, `UPDATE tickets SET ticket_status = 'available', hold_id = NULL, held_price = NULL WHERE hold_id = $1`, hold.ID)
 		}, hold: statusExpired, logs: "level=WARN", reason: refundHoldEnded},
 		{name: "paid after the hold's expiry", setup: func(t *testing.T, tx Conn, f fixture, hold Hold, ev *ProviderEvent) {
 			exec(t, tx, `UPDATE holds SET expires_at = now() - interval '1 minute' WHERE hold_id = $1`, hold.ID)
@@ -1012,7 +1013,7 @@ func TestWebhookRacesTheExpiryWorker(t *testing.T) {
 				time.Sleep(time.Duration(i) * 5 * time.Millisecond)
 			}
 			// NOWAIT: a hold the webhook has locked is skipped (55P03).
-			_, _, _ = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+			_, _, _ = mustExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
 		}()
 		wg.Wait()
 		if webhookErr != nil {
@@ -1307,13 +1308,16 @@ func TestStartPaymentIgnoredProviderEndingDoesntCount(t *testing.T) {
 
 // The webhook and the expiry worker in each order, made exact with the
 // webhook's hooks (5.3; review of build step 4, item 5), on committed
-// rows: a hold past its expiry, paid in time, its payment in progress.
+// rows: a hold whose payment's session ended just over the grace ago
+// (build step 5: the worker may now take it), paid in time. The success
+// against the worker at the end of the grace, both orders:
 //   - The webhook holds the hold's lock: the worker can't take it
-//     (lock_timeout) and expires nothing; the webhook converts. Without
-//     the hold's FOR UPDATE, the worker would expire it under the webhook.
+//     (NOWAIT) and expires nothing; the webhook converts. Without the
+//     hold's FOR UPDATE, the worker would expire it under the webhook.
 //   - The worker ran between the webhook's unlocked lookup and its lock:
-//     the webhook, re-checking under the lock, finds the hold expired and
-//     owes the money back (hold_ended, WARN), selling nothing.
+//     it failed the abandoned payment and expired the hold; the webhook,
+//     re-checking under the lock, finds the payment failed and owes the
+//     money back (payment_already_failed, WARN), selling nothing.
 func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -1321,8 +1325,11 @@ func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
 		f := committedFixture(t, pool, 1)
 		p := newTestPayments(t, pool, &fakeProvider{})
 		_, hold, payment, ref := paying(t, pool, p, f, name, f.tickets[0])
-		exec(t, pool, `UPDATE holds SET expires_at = now() - interval '1 second' WHERE hold_id = $1`, hold.ID)
-		paid := time.Now().Add(-time.Minute)
+		// The end of the grace: the session ended just over it ago, so the
+		// worker may now fail the payment and expire the hold (build step
+		// 5); the fan paid in time.
+		sessionEnded(t, pool, hold.ID, testPaymentGrace+time.Second)
+		paid := time.Now().Add(-testPaymentGrace - time.Minute)
 		ev := succeeded("order-"+ref, ref, payment.AmountCents)
 		ev.PaidAt = &paid
 		return p, f, hold, payment, ev
@@ -1333,7 +1340,7 @@ func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
 		var workerErr error
 		p.hooks.webhookBetweenLocks = func() {
 			p.hooks.webhookBetweenLocks = nil
-			_, workerExpired, workerErr = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+			_, workerExpired, workerErr = mustExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
 		}
 		if result, err := p.HandleEvent(ctx, ev); err != nil || result != EventProcessed {
 			t.Fatalf("HandleEvent: %v, %v; want processed", result, err)
@@ -1353,7 +1360,7 @@ func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
 		var workerErr error
 		p.hooks.webhookAfterLookup = func() {
 			p.hooks.webhookAfterLookup = nil
-			_, workerExpired, workerErr = NewExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
+			_, workerExpired, workerErr = mustExpirer(NewRepository(pool), nil).expire(ctx, hold.ID)
 		}
 		logs := captureLogs(t)
 		if result, err := p.HandleEvent(ctx, ev); err != nil || result != EventProcessed {
@@ -1362,14 +1369,16 @@ func TestWebhookAndTheExpiryWorkerInEitherOrder(t *testing.T) {
 		if !workerExpired || workerErr != nil {
 			t.Fatalf("the worker: expired %v, %v; want it to expire the hold", workerExpired, workerErr)
 		}
+		// The worker failed the abandoned payment with the hold: the
+		// success then finds it failed, and the money is owed back.
 		got := readPayment(t, pool, payment.ID)
 		st, _ := holdStatus(t, pool, hold.ID)
-		if st != statusExpired || got.Status != paymentSucceeded || !got.RefundDue || got.Orders != 0 ||
+		if st != statusExpired || got.Status != paymentFailed || !got.RefundDue || got.Orders != 0 ||
 			readTicket(t, pool, f.tickets[0]).Status != "available" {
-			t.Errorf("hold %s, payment %+v; want expired, succeeded with a refund owed, nothing sold", st, got)
+			t.Errorf("hold %s, payment %+v; want expired, failed with a refund owed, nothing sold", st, got)
 		}
-		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "reason="+refundHoldEnded) {
-			t.Errorf("logs %q; want a WARN with reason=%s", logs, refundHoldEnded)
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "reason="+refundAlreadyFailed) {
+			t.Errorf("logs %q; want a WARN with reason=%s", logs, refundAlreadyFailed)
 		}
 	})
 }

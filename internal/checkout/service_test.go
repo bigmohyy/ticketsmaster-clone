@@ -67,6 +67,7 @@ var testPolicy = HoldPolicy{
 	Duration: testDuration, RushDuration: testRushDuration, RushRate: 100, RushPeriod: time.Minute,
 	SpinLimit:       ratelimit.Rule{Name: "hold_spin", Limit: 5, Per: time.Hour},
 	PresaleFailures: 5, PresaleWindow: 15 * time.Minute,
+	PaymentExpiryGrace: testPaymentGrace,
 }
 
 // newPresaleStore is an empty presale lockout store for one test service.

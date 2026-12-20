@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sync"
 	"time"
 
@@ -62,11 +61,20 @@ const ExpirySkipWarnAfter = 5
 // ended or extended it since the listing), end it as expired, free its
 // tickets in ID order, commit; then its sections' cached seat statuses are
 // cleared (4.7). The lock order is every hold transaction's: the hold row,
-// then its tickets by ID. A lock not granted within expiryLockTimeout
-// skips the hold until the next run.
+// then its payment, then its tickets by ID. A lock not granted within
+// expiryLockTimeout skips the hold until the next run.
+//
+// A hold whose payment is in progress (pending with a checkout page) isn't
+// due at its expiry (Step 5 design D9, build step 5): the provider's word
+// decides, and the hold isn't listed until that session ended
+// PAYMENT_EXPIRY_GRACE ago (D15, the safety net for a webhook that never
+// arrives). Then the payment is abandoned: failed (its page kept: an
+// attempt) in the same transaction that expires the hold. A payment
+// without a page is failed with the hold, as before.
 type Expirer struct {
 	repo        *Repository
 	seats       seatForgetter
+	grace       time.Duration // PAYMENT_EXPIRY_GRACE
 	batchSize   int32         // expiryBatchSize; smaller in tests
 	lockTimeout time.Duration // expiryLockTimeout; shorter in tests
 
@@ -77,9 +85,13 @@ type Expirer struct {
 }
 
 // NewExpirer returns an expirer working on repo (the pool). seats clears
-// the cached seat statuses, or is nil without Redis.
-func NewExpirer(repo *Repository, seats SeatCache) *Expirer {
-	return &Expirer{repo: repo, seats: newSeatForgetter(seats), batchSize: expiryBatchSize, lockTimeout: expiryLockTimeout}
+// the cached seat statuses, or is nil without Redis. grace is
+// PAYMENT_EXPIRY_GRACE, more than 0.
+func NewExpirer(repo *Repository, seats SeatCache, grace time.Duration) (*Expirer, error) {
+	if grace <= 0 {
+		return nil, errors.New("checkout: the payment expiry grace must be more than 0")
+	}
+	return &Expirer{repo: repo, seats: newSeatForgetter(seats), grace: grace, batchSize: expiryBatchSize, lockTimeout: expiryLockTimeout}, nil
 }
 
 // ExpiryResult is what one expiry run did.
@@ -141,7 +153,7 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 		return fmt.Errorf("hold expiry (stopped after expiring %d, %d failed): %w", result.Expired, result.Failed, err)
 	}
 	for {
-		due, err := e.repo.listExpiredHolds(ctx, after, e.batchSize)
+		due, err := e.repo.listExpiredHolds(ctx, after, e.batchSize, e.grace)
 		if err != nil {
 			return result, stopped(err)
 		}
@@ -197,21 +209,24 @@ func (e *Expirer) ExpireDue(ctx context.Context) (result ExpiryResult, err error
 
 // expire expires one hold if it is still active and past its expiry once
 // locked, and says how many tickets it freed. A hold that ended or was
-// extended since the listing is left alone (expired false). A hold another
+// extended since the listing is left alone (expired false), and so is one
+// whose payment got its page since (in progress: its outcome decides). A
+// payment abandoned (its session ended over the grace ago) or without a
+// page is failed with the hold. A hold another
 // transaction has locked now (NOWAIT), or a lock its tickets wait for
 // longer than the lock timeout, returns lock_not_available (isLockTimeout).
 func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired bool, err error) {
 	var (
-		eventID   int64
-		tickets   []ticketInSection
-		unstarted int64 // payments failed without a page, logged after the commit
+		eventID int64
+		tickets []ticketInSection
+		stopped stoppedPayment // its payment, failed here: logged after the commit
 	)
 	lockTimeout, err := lockTimeoutSetting(e.lockTimeout)
 	if err != nil {
 		return 0, false, err
 	}
 	err = inTxRetrying(ctx, e.repo, func(tx *Repository) error {
-		tickets, expired, unstarted = nil, false, 0 // a retry starts over
+		tickets, expired, stopped = nil, false, stoppedPayment{} // a retry starts over
 		if err := tx.q.SetLocalLockTimeout(ctx, lockTimeout); err != nil {
 			return fmt.Errorf("set lock timeout: %w", err)
 		}
@@ -219,13 +234,24 @@ func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired 
 		if err != nil || !ok {
 			return err
 		}
-		if err := tx.endHold(ctx, holdID, statusExpired); err != nil {
+		// Its payment, under the hold's lock (hold → payment → tickets): in
+		// progress, it decides (left alone: listed before its page was
+		// stored); abandoned or without a page, failed with the hold.
+		stopped, err = refuseWhilePaying(ctx, tx, holdID, e.grace)
+		var settled *settledOnActiveHoldError
+		if errors.As(err, &settled) {
+			// A succeeded payment on an active hold (follow-up, item 1): a
+			// failure, so the run reports it (ERROR) and waits the failure
+			// wait, rather than finding the hold due again every second.
 			return err
 		}
-		// Payments that never got a page can't start any more: failed
-		// with the hold, before its tickets (hold → payment → tickets).
-		// One with a page is left for its webhook (build step 5, D9).
-		if unstarted, err = tx.failUnstartedHoldPayments(ctx, holdID); err != nil {
+		if errors.Is(err, errPaymentInProgress) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.endHold(ctx, holdID, statusExpired); err != nil {
 			return err
 		}
 		if tickets, err = tx.freeAllHoldTickets(ctx, holdID); err != nil {
@@ -238,9 +264,7 @@ func (e *Expirer) expire(ctx context.Context, holdID int64) (freed int, expired 
 		return 0, false, err
 	}
 	if expired {
-		if unstarted > 0 {
-			slog.InfoContext(ctx, "expired a hold whose payment never opened its checkout page; the payment failed", "hold_id", holdID, "payments", unstarted)
-		}
+		logStoppedPayment(ctx, stopped, holdID, holdExpired)
 		e.seats.forget(ctx, eventID, tickets)
 	}
 	return len(tickets), expired, nil
@@ -264,11 +288,13 @@ func isLockTimeout(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
-// NextExpiry returns how long until the next active hold expires
-// (negative when one is already due), by Postgres's clock; ok is false
-// when no hold is active.
+// NextExpiry returns how long until the next active hold is due
+// (negative when one already is), by Postgres's clock: its expiry, or for
+// a hold whose payment is in progress the end of that session plus the
+// grace (so a paying hold past its expiry doesn't wake the worker every
+// second); ok is false when no hold is active.
 func (e *Expirer) NextExpiry(ctx context.Context) (wait time.Duration, ok bool, err error) {
-	return e.repo.nextHoldExpiry(ctx)
+	return e.repo.nextHoldExpiry(ctx, e.grace)
 }
 
 // expiryCursor is where a listing of due holds goes on from: after this
@@ -280,10 +306,12 @@ type expiryCursor struct {
 }
 
 // listExpiredHolds returns up to batchSize active holds past their expiry
-// (Postgres's clock), oldest first, after the cursor. It locks nothing.
-func (r *Repository) listExpiredHolds(ctx context.Context, after expiryCursor, batchSize int32) ([]expiryCursor, error) {
+// (Postgres's clock), oldest first, after the cursor, leaving out those
+// whose payment is in progress until its session ended grace ago. It
+// locks nothing.
+func (r *Repository) listExpiredHolds(ctx context.Context, after expiryCursor, batchSize int32, grace time.Duration) ([]expiryCursor, error) {
 	rows, err := r.q.ListExpiredHolds(ctx, db.ListExpiredHoldsParams{
-		AfterExpiresAt: after.ExpiresAt, AfterHoldID: after.ID, BatchSize: batchSize,
+		AfterExpiresAt: after.ExpiresAt, AfterHoldID: after.ID, BatchSize: batchSize, GraceMs: grace.Milliseconds(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list expired holds: %w", err)

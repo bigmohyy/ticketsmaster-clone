@@ -189,10 +189,10 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 	var (
 		hold    Hold
 		changed []ticketInSection // claimed and freed, for the seat cache
-		failed  int64             // a payment failed before its page, logged after the commit
+		failed  stoppedPayment    // a payment this change failed, logged after the commit
 	)
 	err = s.inTx(ctx, func(tx *Repository) error {
-		changed, failed = nil, 0 // a retry starts over
+		changed, failed = nil, stoppedPayment{} // a retry starts over
 		s.hooks.run(s.hooks.beforeLock)
 		h, ok, err := tx.lockHold(ctx, in.HoldID, in.UserID)
 		if err != nil {
@@ -204,7 +204,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		if h.Status != statusActive {
 			return endedError(h)
 		}
-		if failed, err = refuseWhilePaying(ctx, tx, h.ID); err != nil {
+		if failed, err = refuseWhilePaying(ctx, tx, h.ID, s.policy.PaymentExpiryGrace); err != nil {
 			return err
 		}
 		if h.PastExpiry { // rolled back: expirePastHold fails the payment and logs it
@@ -287,7 +287,7 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 	if err != nil {
 		return Hold{}, err
 	}
-	logUnstartedPaymentFailed(ctx, failed, hold.ID, holdChanged)
+	logStoppedPayment(ctx, failed, hold.ID, holdChanged)
 	s.seats.forget(ctx, hold.EventID, changed)
 	return hold, nil
 }
@@ -355,10 +355,10 @@ func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) erro
 	var (
 		eventID int64
 		freed   []ticketInSection
-		failed  int64 // a payment failed before its page, logged after the commit
+		failed  stoppedPayment // a payment this change failed, logged after the commit
 	)
 	err := s.inTx(ctx, func(tx *Repository) error {
-		freed, failed = nil, 0 // a retry starts over
+		freed, failed = nil, stoppedPayment{} // a retry starts over
 		s.hooks.run(s.hooks.beforeExpire)
 		h, ok, err := tx.lockHold(ctx, holdID, userID)
 		if err != nil {
@@ -370,7 +370,7 @@ func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) erro
 		if h.Status != statusActive {
 			return endedError(h) // ended meanwhile: say how
 		}
-		if failed, err = refuseWhilePaying(ctx, tx, h.ID); err != nil {
+		if failed, err = refuseWhilePaying(ctx, tx, h.ID, s.policy.PaymentExpiryGrace); err != nil {
 			return err // the provider decides a paying hold's end (Step 5 design D8, D9)
 		}
 		if !h.PastExpiry {
@@ -386,7 +386,7 @@ func (s *Service) expirePastHold(ctx context.Context, userID, holdID int64) erro
 	if err != nil {
 		return err
 	}
-	logUnstartedPaymentFailed(ctx, failed, holdID, holdExpired)
+	logStoppedPayment(ctx, failed, holdID, holdExpired)
 	s.seats.forget(ctx, eventID, freed)
 	return errHoldExpired
 }

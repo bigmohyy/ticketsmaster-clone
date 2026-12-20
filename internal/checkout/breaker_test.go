@@ -148,7 +148,7 @@ UPDATE tickets t SET hold_id = h.hold_id, ticket_status = 'held', held_price = 5
 
 	logs := captureLogs(t)
 	seats := &timedSeatCache{next: catalog.NewSectionTicketsForgetter(stuckRedis(t))}
-	e := NewExpirer(NewRepository(tx), seats)
+	e := mustExpirer(NewRepository(tx), seats)
 	start := time.Now()
 	result, err := e.ExpireDue(ctx)
 	took := time.Since(start)

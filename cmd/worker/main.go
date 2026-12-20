@@ -11,7 +11,16 @@
 //   - hold-expiry: expires holds past their expiry and frees their
 //     tickets, waking at the next expiry (at least 1 s, at most 30 s
 //     apart); clears the freed sections' cached seat statuses when
-//     REDIS_URL is set.
+//     REDIS_URL is set. A hold whose payment is in progress waits until
+//     that session ended PAYMENT_EXPIRY_GRACE ago; its payment is then
+//     failed with it.
+//   - refunds: gives back the money that couldn't become an order, through
+//     the payment provider (PAYMENT_PROVIDER_URL, PAYMENT_PROVIDER_API_KEY),
+//     one refund at a time, each retried with a backoff (REFUND_RETRY_MIN
+//     doubling to REFUND_RETRY_MAX); waking at the next one due (at least
+//     1 s, at most 30 s apart); refunds owed past REFUND_ALERT_AFTER or
+//     given up on are logged at ERROR, hourly. Not started without the
+//     provider's API key.
 package main
 
 import (
@@ -59,6 +68,16 @@ const (
 	// timeout per locked hold again. A hold falling due meanwhile waits up
 	// to these 5 s longer (Claude's call: the value).
 	holdExpirySkippedWait = 5 * time.Second
+	// refundsTimeout is one refunds run's deadline: several provider calls
+	// (each at most config.PaymentProviderTimeout); a run stops claiming
+	// when one more call wouldn't fit, and the next run goes on.
+	refundsTimeout = time.Minute
+	// refundsMinWait and refundsMaxWait bound the sleep between two
+	// refunds runs: a refund falling due is tried within 30 s; a failing
+	// run waits refundsRetry.
+	refundsMinWait = time.Second
+	refundsMaxWait = 30 * time.Second
+	refundsRetry   = 5 * time.Second
 )
 
 func main() {
@@ -103,9 +122,17 @@ func run() error {
 	// (their cancelled run included) before the resources above are closed.
 	var wg sync.WaitGroup
 
+	// Everything that can fail is built before any job starts (found in
+	// review, 2026-11-30; build step 5 final nits, item 1): a job starts
+	// its first run at once, so a setup step failing after it (a bad
+	// REDIS_URL, a bad refund policy) would return and close the pool
+	// under a running transaction. Nothing after the jobs start can fail.
+
 	// seatCache clears the cached seat statuses of the sections whose
 	// holds expired: a nil interface without Redis (nothing to clear).
+	// warmer is nil without Redis too (no cache warming).
 	var seatCache checkout.SeatCache
+	var warmer *catalog.Warmer
 	if cfg.RedisURL == "" {
 		logger.Warn("REDIS_URL not set: cache warming is off, and expired holds' seat caches won't be cleared")
 	} else {
@@ -121,9 +148,36 @@ func run() error {
 		// The same repository and cache keys as the API, so what the worker
 		// writes is exactly what the API reads.
 		repo := catalog.NewRepository(pool)
-		warmer := catalog.NewWarmer(repo, catalog.NewCachedStore(repo, redisCache), time.Now, warmLead)
+		warmer = catalog.NewWarmer(repo, catalog.NewCachedStore(repo, redisCache), time.Now, warmLead)
 		seatCache = catalog.NewSectionTicketsForgetter(redisCache)
+	}
 
+	// Expired holds: Postgres first, so the job runs with or without Redis.
+	expirer, err := checkout.NewExpirer(checkout.NewRepository(pool), seatCache, cfg.PaymentExpiryGrace)
+	if err != nil {
+		return err
+	}
+	// The refunds job (step 5, build step 5) needs the provider's key:
+	// without it (allowed only with the default URL, outside production)
+	// fakepay would refuse every refund.
+	var refunder *checkout.Refunder
+	if cfg.ProviderAPIKey == "" {
+		logger.Warn("PAYMENT_PROVIDER_API_KEY is empty: the refunds job is off, so money owed back stays owed; set it to fakepay's FAKEPAY_API_KEY")
+	} else {
+		refunder, err = checkout.NewRefunder(checkout.NewRepository(pool),
+			checkout.NewHTTPProvider("fakepay", cfg.ProviderURL, cfg.ProviderAPIKey, config.PaymentProviderTimeout),
+			checkout.RefundPolicy{
+				RetryMin: cfg.RefundRetryMin, RetryMax: cfg.RefundRetryMax, AlertAfter: cfg.RefundAlertAfter,
+				CallTimeout: config.PaymentProviderTimeout,
+			})
+		if err != nil {
+			return err
+		}
+	}
+	cleaner := auth.NewSessionCleaner(auth.NewRepository(pool), time.Now)
+
+	// The jobs.
+	if warmer != nil {
 		wg.Go(func() {
 			jobs.RunEvery(ctx, "warm-cache", warmInterval, func(ctx context.Context) error {
 				result, err := warmer.WarmUpcoming(ctx)
@@ -139,13 +193,6 @@ func run() error {
 			})
 		})
 	}
-
-	// Expired holds and expired sessions: Postgres first, so they run with
-	// or without Redis. Started last (found in review, 2026-11-30): a job
-	// starts its first run at once, so a setup step failing after it (a bad
-	// REDIS_URL) would return and close the pool under a running
-	// transaction. Nothing after this point can fail.
-	expirer := checkout.NewExpirer(checkout.NewRepository(pool), seatCache)
 	wg.Go(func() {
 		jobs.RunScheduled(ctx, "hold-expiry", jobs.Schedule{
 			MinWait: checkout.ExpiryMinWait, MaxWait: checkout.ExpiryMaxWait, Timeout: holdExpiryTimeout,
@@ -154,7 +201,17 @@ func run() error {
 		})
 	})
 
-	cleaner := auth.NewSessionCleaner(auth.NewRepository(pool), time.Now)
+	if refunder != nil {
+		overdueFailures := logging.NewThrottled(logging.ThrottleEvery, time.Now)
+		wg.Go(func() {
+			jobs.RunScheduled(ctx, "refunds", jobs.Schedule{
+				MinWait: refundsMinWait, MaxWait: refundsMaxWait, Timeout: refundsTimeout,
+			}, func(ctx context.Context) (time.Duration, error) {
+				return runRefunds(ctx, refunder, overdueFailures)
+			})
+		})
+	}
+
 	wg.Go(func() {
 		jobs.RunEvery(ctx, "session-cleanup", cfg.SessionCleanupInterval, func(ctx context.Context) error {
 			return cleanSessions(ctx, cleaner)
@@ -162,7 +219,8 @@ func run() error {
 	})
 
 	logger.Info("worker started", "redis_cache", cfg.RedisURL != "",
-		"session_cleanup_interval", cfg.SessionCleanupInterval.String())
+		"session_cleanup_interval", cfg.SessionCleanupInterval.String(), "refunds", refunder != nil,
+		"payment_expiry_grace", cfg.PaymentExpiryGrace.String())
 	<-ctx.Done()
 	stop() // a second Ctrl+C now kills the process at once
 	logger.Info("shutdown started, waiting for running jobs")
@@ -238,6 +296,49 @@ func expireHolds(ctx context.Context, expirer holdExpirer) (time.Duration, error
 	}
 	if !ok {
 		return checkout.ExpiryMaxWait, nil
+	}
+	return wait, nil
+}
+
+// refunder is what runRefunds needs of a checkout.Refunder (a fake in
+// tests).
+type refunder interface {
+	RefundDue(ctx context.Context) (checkout.RefundResult, error)
+	CheckOverdue(ctx context.Context) error
+	NextRefund(ctx context.Context) (wait time.Duration, ok bool, err error)
+}
+
+// runRefunds is one run of the refunds job: try every refund due, then log
+// the overdue ones (hourly at most), then return how long until the next
+// one is due (RunScheduled keeps it within 1 s and 30 s; with none owed,
+// the 30 s). One Info line when the run claimed anything, even when it
+// then failed, so the counts are never lost; each refund's own outcome is
+// logged by the refunder. A run whose claims failed (the database) or
+// that was stopped returns the error (logged at ERROR by the runner, at
+// Info for the shutdown) and retries in refundsRetry. A failing overdue
+// check is logged (throttled through overdueFailures: one line per 10 s
+// while the database is down, follow-up 2 of build step 5, item 4) and
+// doesn't stop the refunds.
+func runRefunds(ctx context.Context, r refunder, overdueFailures *logging.Throttled) (time.Duration, error) {
+	start := time.Now()
+	result, err := r.RefundDue(ctx)
+	if result.Any() {
+		slog.InfoContext(ctx, "refunds tried", "job", "refunds", "refunded", result.Refunded,
+			"waiting", result.Waiting, "unavailable", result.Unavailable, "unauthorized", result.Unauthorized, "given_up", result.GivenUp,
+			"failed", result.Failed, "duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
+	}
+	if err != nil {
+		return refundsRetry, err
+	}
+	if err := r.CheckOverdue(ctx); err != nil {
+		overdueFailures.Error(ctx, "refunds: checking for overdue refunds failed", "job", "refunds", "error", err)
+	}
+	wait, ok, err := r.NextRefund(ctx)
+	if err != nil {
+		return refundsRetry, err
+	}
+	if !ok {
+		return refundsMaxWait, nil
 	}
 	return wait, nil
 }

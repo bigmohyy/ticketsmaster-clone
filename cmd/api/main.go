@@ -256,6 +256,7 @@ func run() error {
 		RushRate: cfg.Holds.RushRate, RushPeriod: cfg.Holds.RushPeriod,
 		SpinLimit:       cfg.Holds.SpinLimit,
 		PresaleFailures: cfg.Auth.LockoutFailures, PresaleWindow: cfg.Auth.LockoutDuration,
+		PaymentExpiryGrace: cfg.Payments.ExpiryGrace,
 	})
 	if err != nil {
 		return err
@@ -280,6 +281,7 @@ func run() error {
 		checkout.PaymentPolicy{
 			HoldExtension: cfg.Payments.HoldExtension, HoldMaxLifetime: cfg.Payments.HoldMaxLifetime,
 			MaxAttemptsPerHold: cfg.Payments.MaxAttemptsPerHold, MaxRowsPerHold: cfg.Payments.MaxRowsPerHold,
+			ExpiryGrace: cfg.Payments.ExpiryGrace,
 		})
 	if err != nil {
 		return err

@@ -75,6 +75,7 @@ type lockedPayment struct {
 	CheckoutURL        *string
 	PaidAt             *time.Time
 	RefundDueAt        *time.Time
+	ProviderSessionID  *string
 }
 
 // lockPayment locks a payment by ID, after its hold's lock.
@@ -86,7 +87,7 @@ func (r *Repository) lockPayment(ctx context.Context, paymentID int64) (lockedPa
 	return lockedPayment{
 		ID: row.PaymentID, HoldID: row.HoldID, UserID: row.UserID, AmountCents: row.AmountCents,
 		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
-		PaidAt: row.PaidAt, RefundDueAt: row.RefundDueAt,
+		PaidAt: row.PaidAt, RefundDueAt: row.RefundDueAt, ProviderSessionID: row.ProviderSessionID,
 	}, nil
 }
 

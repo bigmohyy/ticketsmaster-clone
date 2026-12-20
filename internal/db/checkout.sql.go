@@ -43,6 +43,81 @@ func (q *Queries) ApplyParkedRefunds(ctx context.Context, paymentID *int64) (int
 	return result.RowsAffected(), nil
 }
 
+const claimDueRefund = `-- name: ClaimDueRefund :one
+UPDATE payments p
+SET
+  refund_attempts = p.refund_attempts + 1,
+  refund_next_at = now() + LEAST(
+    $1::bigint * power(2, LEAST(p.refund_attempts, 30))::bigint,
+    $2::bigint
+  ) * interval '1 millisecond',
+  updated_at = now()
+WHERE
+  p.payment_id = (
+    SELECT
+      d.payment_id
+    FROM
+      payments d
+    WHERE
+      d.refund_due_at IS NOT NULL
+      AND d.payment_status IN ('succeeded', 'failed')
+      AND d.refund_failed_at IS NULL
+      AND COALESCE(d.refund_next_at, d.refund_due_at) <= now()
+    ORDER BY
+      COALESCE(d.refund_next_at, d.refund_due_at),
+      d.payment_id
+    LIMIT
+      1
+    FOR UPDATE
+      SKIP LOCKED
+  )
+RETURNING
+  p.payment_id,
+  p.hold_id,
+  p.provider_payment_id,
+  p.provider_session_id,
+  p.refund_attempts,
+  p.refund_due_at
+`
+
+type ClaimDueRefundParams struct {
+	RetryMinMs int64
+	RetryMaxMs int64
+}
+
+type ClaimDueRefundRow struct {
+	PaymentID         int64
+	HoldID            int64
+	ProviderPaymentID string
+	ProviderSessionID *string
+	RefundAttempts    int32
+	RefundDueAt       *time.Time
+}
+
+// ClaimDueRefund claims the payment whose refund has been due longest
+// (build step 5, decisions 3 and 5): money owed back (refund_due_at set),
+// not refunded yet, not given up on (refund_failed_at NULL), and due
+// (refund_next_at, or refund_due_at before the first claim). One
+// statement, so a short transaction of its own: the row is locked with
+// SKIP LOCKED (a webhook or another worker holding it is left alone, never
+// waited for), its attempt counted and its next try pushed back before
+// the provider is called (retry_min_ms doubling per attempt, at most
+// retry_max_ms), so a worker that dies mid-call leaves it due again
+// later, not at once. No row when nothing is due.
+func (q *Queries) ClaimDueRefund(ctx context.Context, arg ClaimDueRefundParams) (ClaimDueRefundRow, error) {
+	row := q.db.QueryRow(ctx, claimDueRefund, arg.RetryMinMs, arg.RetryMaxMs)
+	var i ClaimDueRefundRow
+	err := row.Scan(
+		&i.PaymentID,
+		&i.HoldID,
+		&i.ProviderPaymentID,
+		&i.ProviderSessionID,
+		&i.RefundAttempts,
+		&i.RefundDueAt,
+	)
+	return i, err
+}
+
 const claimTickets = `-- name: ClaimTickets :many
 WITH
   locked AS MATERIALIZED (
@@ -499,29 +574,6 @@ WHERE
 // an attempt, D7). No row unless pending.
 func (q *Queries) FailPayment(ctx context.Context, paymentID int64) (int64, error) {
 	result, err := q.db.Exec(ctx, failPayment, paymentID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const failUnstartedHoldPayments = `-- name: FailUnstartedHoldPayments :execrows
-UPDATE payments
-SET
-  payment_status = 'failed',
-  updated_at = now()
-WHERE
-  hold_id = $1
-  AND payment_status = 'pending'
-  AND checkout_url IS NULL
-`
-
-// FailUnstartedHoldPayments marks failed the hold's payments still pending
-// without a checkout page, when the expiry worker expires the hold (in
-// the same transaction, under the hold's lock): they could never start
-// now. A payment with a page is left for its webhook (build step 5, D9).
-func (q *Queries) FailUnstartedHoldPayments(ctx context.Context, holdID int64) (int64, error) {
-	result, err := q.db.Exec(ctx, failUnstartedHoldPayments, holdID)
 	if err != nil {
 		return 0, err
 	}
@@ -1088,18 +1140,30 @@ FROM
 WHERE
   hold_status = 'active'
   AND expires_at <= now()
+  AND NOT EXISTS (
+    SELECT
+      1
+    FROM
+      payments p
+    WHERE
+      p.hold_id = holds.hold_id
+      AND p.payment_status = 'pending'
+      AND p.checkout_url IS NOT NULL
+      AND p.session_expires_at > now() - $1::bigint * interval '1 millisecond'
+  )
   AND (expires_at, hold_id) > (
-    $1::timestamptz,
-    $2::bigint
+    $2::timestamptz,
+    $3::bigint
   )
 ORDER BY
   expires_at,
   hold_id
 LIMIT
-  $3
+  $4
 `
 
 type ListExpiredHoldsParams struct {
+	GraceMs        int64
 	AfterExpiresAt time.Time
 	AfterHoldID    int64
 	BatchSize      int32
@@ -1116,9 +1180,16 @@ type ListExpiredHoldsRow struct {
 // run, so a hold it skipped (locked by another transaction) or that failed
 // is not listed again in the same run (holds_active_expires_at_idx). It
 // locks nothing: the worker locks and re-checks each one
-// (LockHoldForExpiry).
+// (LockHoldForExpiry). A hold whose payment is in progress isn't due
+// until its session ended grace_ms ago (build step 5, D9 and D15): the
+// provider's word decides until then.
 func (q *Queries) ListExpiredHolds(ctx context.Context, arg ListExpiredHoldsParams) ([]ListExpiredHoldsRow, error) {
-	rows, err := q.db.Query(ctx, listExpiredHolds, arg.AfterExpiresAt, arg.AfterHoldID, arg.BatchSize)
+	rows, err := q.db.Query(ctx, listExpiredHolds,
+		arg.GraceMs,
+		arg.AfterExpiresAt,
+		arg.AfterHoldID,
+		arg.BatchSize,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1433,14 +1504,27 @@ SELECT
   payment_status,
   checkout_url,
   session_expires_at,
-  created_at
+  created_at,
+  (
+    payment_status = 'pending'
+    AND checkout_url IS NOT NULL
+    AND session_expires_at IS NOT NULL
+    AND NOT (
+      session_expires_at > now() - $1::bigint * interval '1 millisecond'
+    )
+  )::boolean AS abandoned
 FROM
   payments
 WHERE
-  hold_id = $1
+  hold_id = $2
   AND payment_status IN ('pending', 'succeeded')
 FOR UPDATE
 `
+
+type LockLivePaymentParams struct {
+	GraceMs int64
+	HoldID  int64
+}
 
 type LockLivePaymentRow struct {
 	PaymentID         int64
@@ -1452,6 +1536,7 @@ type LockLivePaymentRow struct {
 	CheckoutUrl       *string
 	SessionExpiresAt  *time.Time
 	CreatedAt         time.Time
+	Abandoned         bool
 }
 
 // Payments (step 5, docs/api-design.md "Step 5 design"). The lock order
@@ -1460,9 +1545,13 @@ type LockLivePaymentRow struct {
 // LockLivePayment locks the hold's pending or succeeded payment, if any
 // (at most one: payments_one_live_per_hold_idx). Taken after the hold's
 // lock: POST /payments, and PATCH, DELETE and POST /holds' stale-hold path
-// (D8: whether a payment is in progress).
-func (q *Queries) LockLivePayment(ctx context.Context, holdID int64) (LockLivePaymentRow, error) {
-	row := q.db.QueryRow(ctx, lockLivePayment, holdID)
+// (D8: whether a payment is in progress), and the expiry worker.
+// abandoned (build step 5, D15): a payment in progress (pending with a
+// page) whose session ended over grace_ms ago (PAYMENT_EXPIRY_GRACE) by
+// Postgres's clock without word from the provider: no longer in progress,
+// failed by whoever finds it.
+func (q *Queries) LockLivePayment(ctx context.Context, arg LockLivePaymentParams) (LockLivePaymentRow, error) {
+	row := q.db.QueryRow(ctx, lockLivePayment, arg.GraceMs, arg.HoldID)
 	var i LockLivePaymentRow
 	err := row.Scan(
 		&i.PaymentID,
@@ -1474,6 +1563,7 @@ func (q *Queries) LockLivePayment(ctx context.Context, holdID int64) (LockLivePa
 		&i.CheckoutUrl,
 		&i.SessionExpiresAt,
 		&i.CreatedAt,
+		&i.Abandoned,
 	)
 	return i, err
 }
@@ -1488,7 +1578,8 @@ SELECT
   payment_status,
   checkout_url,
   paid_at,
-  refund_due_at
+  refund_due_at,
+  provider_session_id
 FROM
   payments
 WHERE
@@ -1497,15 +1588,16 @@ FOR UPDATE
 `
 
 type LockPaymentRow struct {
-	PaymentID     int64
-	HoldID        int64
-	UserID        int64
-	AmountCents   int64
-	Currency      string
-	PaymentStatus string
-	CheckoutUrl   *string
-	PaidAt        *time.Time
-	RefundDueAt   *time.Time
+	PaymentID         int64
+	HoldID            int64
+	UserID            int64
+	AmountCents       int64
+	Currency          string
+	PaymentStatus     string
+	CheckoutUrl       *string
+	PaidAt            *time.Time
+	RefundDueAt       *time.Time
+	ProviderSessionID *string
 }
 
 // LockPayment locks one payment by ID for the webhook, after its hold's
@@ -1523,6 +1615,7 @@ func (q *Queries) LockPayment(ctx context.Context, paymentID int64) (LockPayment
 		&i.CheckoutUrl,
 		&i.PaidAt,
 		&i.RefundDueAt,
+		&i.ProviderSessionID,
 	)
 	return i, err
 }
@@ -1599,32 +1692,133 @@ func (q *Queries) MarkFailedPaymentRefundDue(ctx context.Context, arg MarkFailed
 	return result.RowsAffected(), nil
 }
 
+const markRefundFailed = `-- name: MarkRefundFailed :execrows
+UPDATE payments
+SET
+  refund_failed_at = now(),
+  updated_at = now()
+WHERE
+  payment_id = $1
+  AND refund_due_at IS NOT NULL
+  AND payment_status IN ('succeeded', 'failed')
+  AND refund_failed_at IS NULL
+`
+
+// MarkRefundFailed gives up on a refund (decision 4): the provider refused
+// it, or there is no session to refund. Only while the money is still
+// owed (a webhook may have refunded it meanwhile) and only once. The
+// payment's row only.
+func (q *Queries) MarkRefundFailed(ctx context.Context, paymentID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, markRefundFailed, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const nextHoldExpiry = `-- name: NextHoldExpiry :one
+SELECT
+  due.wait_ms
+FROM
+  (
+    SELECT
+      (
+        extract(
+          epoch
+          FROM
+            LEAST(
+              (
+                SELECT
+                  h.expires_at
+                FROM
+                  holds h
+                WHERE
+                  h.hold_status = 'active'
+                  AND NOT EXISTS (
+                    SELECT
+                      1
+                    FROM
+                      payments p
+                    WHERE
+                      p.hold_id = h.hold_id
+                      AND p.payment_status = 'pending'
+                      AND p.checkout_url IS NOT NULL
+                      AND p.session_expires_at > now() - $1::bigint * interval '1 millisecond'
+                  )
+                ORDER BY
+                  h.expires_at
+                LIMIT
+                  1
+              ),
+              (
+                SELECT
+                  min(
+                    GREATEST(
+                      h.expires_at,
+                      p.session_expires_at + $1::bigint * interval '1 millisecond'
+                    )
+                  )
+                FROM
+                  payments p
+                  JOIN holds h ON h.hold_id = p.hold_id
+                WHERE
+                  p.payment_status = 'pending'
+                  AND p.checkout_url IS NOT NULL
+                  AND p.session_expires_at > now() - $1::bigint * interval '1 millisecond'
+                  AND h.hold_status = 'active'
+              )
+            ) - now()
+        ) * 1000
+      )::bigint AS wait_ms
+  ) due
+WHERE
+  due.wait_ms IS NOT NULL
+`
+
+// NextHoldExpiry returns how long until the next active hold is due, in
+// milliseconds by Postgres's clock (negative if one is already due): the
+// expiry worker sleeps that long. A hold is due at its expires_at, or,
+// while its payment is in progress, once that session ended grace_ms ago
+// (build step 5, decision 2), so a paying hold past its expiry doesn't
+// wake the worker every second. The first: the earliest expires_at of
+// the holds without a payment in progress (walking
+// holds_active_expires_at_idx); the second: the earliest end of a paying
+// hold's grace (payments_pending_expiry_idx). No row when neither exists.
+func (q *Queries) NextHoldExpiry(ctx context.Context, graceMs int64) (int64, error) {
+	row := q.db.QueryRow(ctx, nextHoldExpiry, graceMs)
+	var wait_ms int64
+	err := row.Scan(&wait_ms)
+	return wait_ms, err
+}
+
+const nextRefundDue = `-- name: NextRefundDue :one
 SELECT
   (
     extract(
       epoch
       FROM
-        expires_at - now()
+        COALESCE(refund_next_at, refund_due_at) - now()
     ) * 1000
   )::bigint AS wait_ms
 FROM
-  holds
+  payments
 WHERE
-  hold_status = 'active'
+  refund_due_at IS NOT NULL
+  AND payment_status IN ('succeeded', 'failed')
+  AND refund_failed_at IS NULL
 ORDER BY
-  expires_at
+  COALESCE(refund_next_at, refund_due_at),
+  payment_id
 LIMIT
   1
 `
 
-// NextHoldExpiry returns how long until the next active hold expires, in
+// NextRefundDue returns how long until the next refund is due, in
 // milliseconds by Postgres's clock (negative if one is already due): the
-// expiry worker sleeps that long. The earliest expires_at only, read from
-// the start of holds_active_expires_at_idx (the min, without counting the
-// active holds); no row when none is active.
-func (q *Queries) NextHoldExpiry(ctx context.Context) (int64, error) {
-	row := q.db.QueryRow(ctx, nextHoldExpiry)
+// refunds job sleeps that long. No row when none is owed and not given up
+// on.
+func (q *Queries) NextRefundDue(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, nextRefundDue)
 	var wait_ms int64
 	err := row.Scan(&wait_ms)
 	return wait_ms, err
@@ -1663,6 +1857,72 @@ func (q *Queries) OpenWindowsForReleases(ctx context.Context, releaseIds []int64
 	for rows.Next() {
 		var i OpenWindowsForReleasesRow
 		if err := rows.Scan(&i.ReleaseID, &i.StartsAt, &i.PresaleCode); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const overdueRefunds = `-- name: OverdueRefunds :many
+SELECT
+  payment_id,
+  refund_due_at::timestamptz AS refund_due_at,
+  refund_attempts,
+  refund_failed_at,
+  (count(*) OVER ())::int AS total
+FROM
+  payments
+WHERE
+  refund_due_at IS NOT NULL
+  AND payment_status IN ('succeeded', 'failed')
+  AND (
+    refund_failed_at IS NOT NULL
+    OR refund_due_at <= now() - $1::bigint * interval '1 millisecond'
+  )
+ORDER BY
+  refund_due_at,
+  payment_id
+LIMIT
+  $2
+`
+
+type OverdueRefundsParams struct {
+	AlertAfterMs int64
+	MaxRows      int32
+}
+
+type OverdueRefundsRow struct {
+	PaymentID      int64
+	RefundDueAt    time.Time
+	RefundAttempts int32
+	RefundFailedAt *time.Time
+	Total          int32
+}
+
+// OverdueRefunds lists the refunds someone must look at (decision 4 and
+// REFUND_ALERT_AFTER): still owed after alert_after_ms, or given up on
+// (refund_failed_at), the oldest first, at most max_rows; total counts
+// them all.
+func (q *Queries) OverdueRefunds(ctx context.Context, arg OverdueRefundsParams) ([]OverdueRefundsRow, error) {
+	rows, err := q.db.Query(ctx, overdueRefunds, arg.AlertAfterMs, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OverdueRefundsRow
+	for rows.Next() {
+		var i OverdueRefundsRow
+		if err := rows.Scan(
+			&i.PaymentID,
+			&i.RefundDueAt,
+			&i.RefundAttempts,
+			&i.RefundFailedAt,
+			&i.Total,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1830,6 +2090,32 @@ func (q *Queries) RefundPayment(ctx context.Context, paymentID int64) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const refundStillOwed = `-- name: RefundStillOwed :one
+SELECT
+  EXISTS (
+    SELECT
+      1
+    FROM
+      payments
+    WHERE
+      payment_id = $1
+      AND refund_due_at IS NOT NULL
+      AND payment_status IN ('succeeded', 'failed')
+      AND refund_failed_at IS NULL
+  )
+`
+
+// RefundStillOwed says whether a refund the provider answered 401 or 403
+// is still owed (not refunded by its webhook during the call, not given
+// up). The refund itself is left as the claim left it: queued, its
+// backoff pushed (follow-up 2 of build step 5, item 2).
+func (q *Queries) RefundStillOwed(ctx context.Context, paymentID int64) (bool, error) {
+	row := q.db.QueryRow(ctx, refundStillOwed, paymentID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const sellHoldTickets = `-- name: SellHoldTickets :execrows
 UPDATE tickets t
 SET
@@ -1938,6 +2224,34 @@ type SetPaymentEventOutcomeParams struct {
 // payment's lock).
 func (q *Queries) SetPaymentEventOutcome(ctx context.Context, arg SetPaymentEventOutcomeParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setPaymentEventOutcome, arg.Outcome, arg.ProviderID, arg.ProviderEventID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPaymentProviderSession = `-- name: SetPaymentProviderSession :execrows
+UPDATE payments
+SET
+  provider_session_id = $1,
+  updated_at = now()
+WHERE
+  payment_id = $2
+  AND provider_session_id IS NULL
+`
+
+type SetPaymentProviderSessionParams struct {
+	SessionID *string
+	PaymentID int64
+}
+
+// SetPaymentProviderSession saves the provider's session ID (cs_…, the
+// handle its refunds take) the first time we learn it, whatever the
+// payment's status (build step 5, decision 1): from the session request's
+// answer, and from a webhook event's session_id while still NULL. The
+// first one stands. The payment's row only.
+func (q *Queries) SetPaymentProviderSession(ctx context.Context, arg SetPaymentProviderSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPaymentProviderSession, arg.SessionID, arg.PaymentID)
 	if err != nil {
 		return 0, err
 	}

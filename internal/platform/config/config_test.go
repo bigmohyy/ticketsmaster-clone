@@ -30,6 +30,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"HOLD_DURATION", "HOLD_DURATION_RUSH", "HOLD_RUSH_RATE", "HOLD_RUSH_PERIOD", "HOLD_SPIN_LIMIT",
 		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
 		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT", "DB_MAX_CONNS",
+		"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -639,9 +640,11 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 
 // The worker reads only its own settings: in production it starts without
 // the API's secrets, which Load would require, and still checks the
-// settings it does use.
+// settings it does use (the payment provider's, for the refunds job, build
+// step 5).
 func TestLoadWorker(t *testing.T) {
-	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production", "REDIS_URL": "redis://localhost:6379/0"})
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production", "REDIS_URL": "redis://localhost:6379/0",
+		"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SESSION_TOKEN_SECRET is required") {
 		t.Fatalf("Load: %v, want the API's secret required (else this test proves nothing)", err)
 	}
@@ -655,6 +658,18 @@ func TestLoadWorker(t *testing.T) {
 	if cfg.SessionCleanupInterval != time.Hour {
 		t.Errorf("default SessionCleanupInterval = %s, want 1h", cfg.SessionCleanupInterval)
 	}
+	if cfg.ProviderURL != "https://pay.example" || cfg.ProviderAPIKey != "k" || cfg.PaymentExpiryGrace != 2*time.Minute ||
+		cfg.RefundRetryMin != time.Minute || cfg.RefundRetryMax != time.Hour || cfg.RefundAlertAfter != 24*time.Hour {
+		t.Errorf("worker payment settings %+v; want the provider, grace 2m, refunds 1m to 1h, alert after 24h", cfg)
+	}
+	// In production the provider is required, as for the API.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production"})
+	_, err = LoadWorker()
+	for _, want := range []string{"PAYMENT_PROVIDER_URL is required in production", "PAYMENT_PROVIDER_API_KEY is required in production"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("production worker without the provider: %v; want %q", err, want)
+		}
+	}
 
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "SESSION_CLEANUP_INTERVAL": "15m"})
 	if cfg, err := LoadWorker(); err != nil || cfg.SessionCleanupInterval != 15*time.Minute {
@@ -665,6 +680,60 @@ func TestLoadWorker(t *testing.T) {
 		if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "SESSION_CLEANUP_INTERVAL") {
 			t.Errorf("SESSION_CLEANUP_INTERVAL=%s: %v, want refused", raw, err)
 		}
+	}
+
+	// Outside production: fakepay on this machine, the key optional (the
+	// refunds job is then off), but required with a URL set.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	if cfg, err := LoadWorker(); err != nil || cfg.ProviderURL != "http://localhost:8090" || cfg.ProviderAPIKey != "" {
+		t.Errorf("development defaults: %+v, %v; want fakepay on this machine, no key", cfg, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "http://pay.test"})
+	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
+		t.Errorf("a URL without its key: %v; want refused", err)
+	}
+
+	// The refund settings: overrides; all more than 0; the shortest wait
+	// at most the longest (equal is fine); reported together.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "30s", "REFUND_RETRY_MIN": "10s",
+		"REFUND_RETRY_MAX": "10s", "REFUND_ALERT_AFTER": "1h"})
+	if cfg, err := LoadWorker(); err != nil || cfg.PaymentExpiryGrace != 30*time.Second || cfg.RefundRetryMin != 10*time.Second ||
+		cfg.RefundRetryMax != 10*time.Second || cfg.RefundAlertAfter != time.Hour {
+		t.Errorf("refund overrides: %+v, %v", cfg, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "0", "REFUND_RETRY_MIN": "-1m",
+		"REFUND_RETRY_MAX": "soon", "REFUND_ALERT_AFTER": "0s"})
+	_, err = LoadWorker()
+	for _, want := range []string{"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("bad refund settings: %v; want %s reported", err, want)
+		}
+	}
+	// The bounds (build step 5 fixes, item 4): the shortest wait at least
+	// the provider's timeout plus its margin (7s), at most 24h; the
+	// longest at most 7 days; the alert at most 30 days; the grace at most
+	// 1h. Reported together.
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "7s", "REFUND_RETRY_MAX": "168h",
+		"REFUND_ALERT_AFTER": "720h", "PAYMENT_EXPIRY_GRACE": "1h"})
+	if _, err := LoadWorker(); err != nil {
+		t.Errorf("settings at their bounds: %v; want accepted", err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "6999ms", "REFUND_RETRY_MAX": "169h",
+		"REFUND_ALERT_AFTER": "721h", "PAYMENT_EXPIRY_GRACE": "61m"})
+	_, err = LoadWorker()
+	for _, want := range []string{"REFUND_RETRY_MIN must be between 7s", "REFUND_RETRY_MAX must be at most 168h0m0s",
+		"REFUND_ALERT_AFTER must be at most 720h0m0s", "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("settings past their bounds: %v; want %q", err, want)
+		}
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "25h", "REFUND_RETRY_MAX": "48h"})
+	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN must be between") {
+		t.Errorf("a shortest wait over 24h: %v; want refused", err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "2h", "REFUND_RETRY_MAX": "1h"})
+	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN (2h0m0s) must not be longer than REFUND_RETRY_MAX (1h0m0s)") {
+		t.Errorf("min over max: %v; want refused", err)
 	}
 
 	setEnv(t, map[string]string{"ENV": "staging", "REDIS_URL": "not a url", "LOG_LEVEL": "loud"})
@@ -683,15 +752,16 @@ func TestLoadWorker(t *testing.T) {
 func TestLoadPayments(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
 	cfg, err := Load()
-	want := PaymentsConfig{ProviderURL: "http://localhost:8090", ProviderTimeout: 5 * time.Second, HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10}
+	want := PaymentsConfig{ProviderURL: "http://localhost:8090", ProviderTimeout: 5 * time.Second, HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10, ExpiryGrace: 2 * time.Minute}
 	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Fatalf("defaults: %+v, %v; want %+v", cfg.Payments, err, want)
 	}
 
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example/", "PAYMENT_PROVIDER_API_KEY": "k",
-		"HOLD_PAYMENT_EXTENSION": "1m", "HOLD_MAX_LIFETIME": "2h", "PAYMENT_MAX_ATTEMPTS_PER_HOLD": "20", "PAYMENT_MAX_ROWS_PER_HOLD": "25"})
+		"HOLD_PAYMENT_EXTENSION": "1m", "HOLD_MAX_LIFETIME": "2h", "PAYMENT_MAX_ATTEMPTS_PER_HOLD": "20", "PAYMENT_MAX_ROWS_PER_HOLD": "25",
+		"PAYMENT_EXPIRY_GRACE": "45s"})
 	cfg, err = Load()
-	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", WebhookSecret: []byte("0123456789abcdef0123456789abcdef"), ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25}
+	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", WebhookSecret: []byte("0123456789abcdef0123456789abcdef"), ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25, ExpiryGrace: 45 * time.Second}
 	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Errorf("the bounds: %+v, %v; want %+v", cfg.Payments, err, want)
 	}
@@ -851,5 +921,18 @@ func TestLoadDBMaxConns(t *testing.T) {
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_MAX_CONNS") {
 			t.Errorf("DB_MAX_CONNS=%s: %v; want it refused", bad, err)
 		}
+	}
+}
+
+// The API refuses a PAYMENT_EXPIRY_GRACE over 1h, like the worker (build
+// step 5 fixes, item 4); 1h itself is fine.
+func TestLoadPaymentExpiryGraceBound(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "1h"})
+	if cfg, err := Load(); err != nil || cfg.Payments.ExpiryGrace != time.Hour {
+		t.Errorf("1h: %v, %v; want accepted", cfg.Payments.ExpiryGrace, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "1h1s"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s") {
+		t.Errorf("1h1s: %v; want refused", err)
 	}
 }

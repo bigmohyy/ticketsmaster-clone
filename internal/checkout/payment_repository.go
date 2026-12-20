@@ -37,12 +37,17 @@ type paymentRow struct {
 	// payment and holdOrderPayment only; nil elsewhere (a pending payment
 	// has none).
 	OrderID *int64
+	// Abandoned: in progress (pending with a page), but its session ended
+	// over PAYMENT_EXPIRY_GRACE ago without word from the provider (build
+	// step 5, D15). Read by lockLivePayment only.
+	Abandoned bool
 }
 
 // lockLivePayment locks the hold's pending or succeeded payment, ok false
-// when it has none. Called after the hold's lock.
-func (r *Repository) lockLivePayment(ctx context.Context, holdID int64) (paymentRow, bool, error) {
-	row, err := r.q.LockLivePayment(ctx, holdID)
+// when it has none, saying whether it is abandoned (its session ended
+// over grace ago, by Postgres's clock). Called after the hold's lock.
+func (r *Repository) lockLivePayment(ctx context.Context, holdID int64, grace time.Duration) (paymentRow, bool, error) {
+	row, err := r.q.LockLivePayment(ctx, db.LockLivePaymentParams{HoldID: holdID, GraceMs: grace.Milliseconds()})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return paymentRow{}, false, nil
 	}
@@ -52,7 +57,7 @@ func (r *Repository) lockLivePayment(ctx context.Context, holdID int64) (payment
 	return paymentRow{
 		ID: row.PaymentID, HoldID: row.HoldID, Reference: row.ProviderPaymentID, AmountCents: row.AmountCents,
 		Currency: row.Currency, Status: row.PaymentStatus, CheckoutURL: row.CheckoutUrl,
-		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt,
+		SessionExpiresAt: row.SessionExpiresAt, CreatedAt: row.CreatedAt, Abandoned: row.Abandoned,
 	}, true, nil
 }
 
@@ -96,14 +101,13 @@ func (r *Repository) holdPaymentCounts(ctx context.Context, holdID int64) (attem
 	return int(n.Attempts), int(n.PaymentRows), nil
 }
 
-// failUnstartedHoldPayments fails the hold's payments still pending
-// without a page (the expiry worker, expiring the hold), and says how many.
-func (r *Repository) failUnstartedHoldPayments(ctx context.Context, holdID int64) (int64, error) {
-	n, err := r.q.FailUnstartedHoldPayments(ctx, holdID)
-	if err != nil {
-		return 0, fmt.Errorf("fail unstarted payments of hold %d: %w", holdID, err)
+// setProviderSession saves the provider's session ID the first time we
+// learn it, whatever the payment's status (build step 5, decision 1).
+func (r *Repository) setProviderSession(ctx context.Context, paymentID int64, sessionID string) error {
+	if _, err := r.q.SetPaymentProviderSession(ctx, db.SetPaymentProviderSessionParams{PaymentID: paymentID, SessionID: &sessionID}); err != nil {
+		return fmt.Errorf("set provider session of payment %d: %w", paymentID, err)
 	}
-	return n, nil
+	return nil
 }
 
 // failUnstartedPayment marks the payment failed if it is still pending

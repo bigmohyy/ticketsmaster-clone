@@ -19,6 +19,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
@@ -355,6 +356,7 @@ func run() error {
 			Holds:    checkout.NewHandler(holds),
 			Payments: checkout.NewPaymentsHandler(payments),
 			Webhooks: checkout.NewWebhookHandler(payments, cfg.Payments.WebhookSecret, cfg.RateLimit.WebhookConcurrency),
+			Orders:   orders.NewHandler(orders.NewService(orders.NewRepository(pool))),
 			Sessions: auth.NewMiddleware(sessions),
 		}),
 

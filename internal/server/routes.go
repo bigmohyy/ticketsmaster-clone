@@ -74,6 +74,17 @@ func registerRoutes(r chi.Router, deps Deps) {
 			r.Get("/payments/{payment_id}", deps.Payments.GetPayment)
 		})
 
+		// Orders and tickets (step 5, build step 6; 5.5e): the logged-in
+		// fan's own, read-only; another fan's answers 404.
+		r.Group(func(r chi.Router) {
+			r.Use(deps.Sessions.RequireUser)
+			r.Get("/orders", deps.Orders.ListOrders)
+			r.Get("/orders/{order_id}", deps.Orders.GetOrder)
+			r.Get("/orders/{order_id}/tickets", deps.Orders.ListOrderTickets)
+			r.Get("/tickets", deps.Orders.ListTickets)
+			r.Get("/tickets/{ticket_id}", deps.Orders.GetTicket)
+		})
+
 		// The payment provider's webhook (Step 5 design D3, D16): called by
 		// fakepay's server, no session; it skips the Origin check, the rate
 		// limits and the shared in-progress cap (webhookPath, server.go)

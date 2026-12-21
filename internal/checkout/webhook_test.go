@@ -185,6 +185,14 @@ func TestWebhookConvertsAPaidHold(t *testing.T) {
 	if len(codes) != len(f.tickets) {
 		t.Errorf("ticket codes %v; want one each, all different", codes)
 	}
+	// Every sold ticket has a sale row (build step 6 fixes, item 3):
+	// GET /tickets reads its price through ticket_orders, an inner join,
+	// so a sold ticket without one would vanish from the fan's list.
+	var unsold int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tickets t WHERE t.ticket_status = 'sold'
+		AND NOT EXISTS (SELECT 1 FROM ticket_orders tor WHERE tor.ticket_id = t.ticket_id)`).Scan(&unsold); err != nil || unsold != 0 {
+		t.Errorf("sold tickets without a ticket_orders row: %d, %v; want none", unsold, err)
+	}
 	if st, _ := holdStatus(t, tx, hold.ID); st != statusConverted {
 		t.Errorf("the hold: %s; want converted", st)
 	}

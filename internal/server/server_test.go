@@ -22,6 +22,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
@@ -75,6 +76,7 @@ func testDeps(db Pinger) Deps {
 	}
 	deps.Payments = checkout.NewPaymentsHandler(payments)
 	deps.Webhooks = checkout.NewWebhookHandler(payments, nil, 10)
+	deps.Orders = orders.NewHandler(orders.NewService(orders.NewRepository(nil)))
 	return deps
 }
 

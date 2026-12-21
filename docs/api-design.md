@@ -164,11 +164,11 @@ What else a seat carries depends on its status: `available` and `presale` add `t
 
 | Method | Path | Purpose | Phase |
 |---|---|---|---|
-| GET | `/api/v1/orders` | My orders. Read-only; orders exist only after a successful payment. | 1 |
-| GET | `/api/v1/orders/{order_id}` | One order | 1 |
-| GET | `/api/v1/orders/{order_id}/tickets` | Tickets bought in this order, as a receipt | 1 |
-| GET | `/api/v1/tickets` | Tickets I currently own | 1 |
-| GET | `/api/v1/tickets/{ticket_id}` | One ticket and its barcode | 1 |
+| GET | `/api/v1/orders` | My orders, the newest first. Read-only; orders exist only after a successful payment (built ✓, 5.5e) | 1 |
+| GET | `/api/v1/orders/{order_id}` | One order, with its payment's status (built ✓) | 1 |
+| GET | `/api/v1/orders/{order_id}/tickets` | Tickets bought in this order, as a receipt, without codes (built ✓) | 1 |
+| GET | `/api/v1/tickets` | Tickets I currently own: upcoming first, then past (built ✓) | 1 |
+| GET | `/api/v1/tickets/{ticket_id}` | One ticket and its code (built ✓) | 1 |
 
 ## Transfers
 
@@ -279,7 +279,7 @@ Every organizer request checks that the resource belongs to the signed-in organi
 - ~~Held tickets look sold out~~: **decided 2026-12-03**, `sale_status: "all_held"` (Step 4 design, 4.1).
 
 - **Artists and teams:** created by organizers, or by a platform admin (`/admin/...`)?
-- **`/me` for orders and tickets:** keep as is, or move to `/me/orders` and `/me/tickets`?
+- ~~**`/me` for orders and tickets**~~ *Decided 2026-12-21 (5.5e, decision 1): `/orders` and `/tickets`, as D11.*
 - **Email change and email verification:** `PATCH /me` refuses `email` until the API can send a confirmation email (decided 2026-11-28); build it with password reset.
 - **Password reset:** add the password reset pair. (Token refresh is not needed: sessions are stateful with a sliding lifetime, see "Decided: fan auth".)
 - **Insurance and delivery method:** drop, or add later as order fields.
@@ -929,6 +929,34 @@ Given-up refunds stay in `payments_refunds_owed_idx` on purpose (the hourly chec
 
 **Evidence:** `go vet` clean; the full suite under `-race` on a throwaway Postgres (all migrations and the seed) with both Redis servers: 20 of 20 packages ok; **12 of 12 mutations caught** in the first round, **15 of 15** in the fixes and **6 of 6** in the follow-up (`-timeout 120s`, throwaway Postgres only). Tests include the owner's extras: success vs the worker at the end of the grace in both orders (`TestWebhookAndTheExpiryWorkerInEitherOrder`), a refund webhook during the refund call (`TestRefunderWebhookDuringTheCall`), PATCH 409 and `POST /holds` `hold_exists` in the grace and a new hold after it (`TestGracePeriodKeepsThePayingHold`, `TestAfterTheGraceTheHoldIsUsableOnEveryPath`), a success in the grace with `paid_at` after `expires_at` owing a refund (`TestSuccessDuringTheGrace`), a late success before the page finding the session (`TestRefundFindsTheSessionOfAPageNeverStored`), no spinning (`TestExpirerWaitsForThePaymentsGrace`), and the job against the real fakepay router (`TestRefunderAgainstFakepay`).
 
+## 5.5e Build step 6: orders and tickets (agreed and built 2026-12-21)
+
+Read-only, in `internal/orders` (handler → service → repository; queries in `db/queries/orders.sql`). Every route sits behind `RequireUser`, every query filters by the fan (`orders.user_id`, `tickets.owner_id`), so another fan's order or ticket answers 404 (`order_not_found`, `ticket_not_found`). Nothing is cached (`no-store`). No migration: the existing indexes on `orders(user_id)`, `tickets(owner_id)` and `ticket_orders(order_id)` serve it.
+
+**Decisions (owner's choices):**
+1. **(A) Paths** `/api/v1/orders`, `/orders/{order_id}`, `/orders/{order_id}/tickets`, `/tickets`, `/tickets/{ticket_id}`, as D11. The open `/me` question is closed.
+2. **(B) An order carries its event:** `event_id`, `name`, `status`, `starts_at`, `ends_at`, `venue_name` (an order is one hold, so one event), with `order_id`, `status`, `total` (cents), `currency`, `ticket_count`, `created_at`. Orders are listed newest first, keyset `(created_at, order_id)`.
+3. **(A) `GET /tickets` lists every ticket the fan owns, by the event's date, not the purchase:** first the upcoming ones (the event's `ends_at` not passed, by Postgres's clock: an event under way is upcoming), the soonest first; then the past ones, the most recent first. Every event has an `ends_at` (NOT NULL), so no "start + a few hours" fallback is needed. Keyset `(group, starts_at, ticket_id)`, `ticket_id` in the group's direction; each ticket carries `past`. An event ending between two page requests moves its tickets to the past group, so one ticket can be skipped or repeated once: accepted.
+4. **Ticket fields:** `ticket_id`, `status` (`valid`, or `event_cancelled` when the event is cancelled), `past`, the event summary, `section` (`section_id`, `name`), `row`, `number`, `release` (`release_id`, `name`, `type`): the hold lines' shape (fixes, item 6), `price` (cents paid, from its latest `ticket_orders` row), `currency`, `order_id`. The code (`code`, the `barcode` column, D10) only in `GET /tickets/{ticket_id}`, also for a cancelled event.
+5. **(A) The receipt** (`/orders/{id}/tickets`): every ticket of the order, whoever owns it now, never a code, in the same line shape (`section` and `release` objects). Only the `price` is as bought (`ticket_orders.sale_price`); the seat and the release's `name` and `type` are read live (fixes, item 5, no migration): a release renamed after the sale shows its new name on old receipts. A sold ticket never changes release (the rollover moves only unsold tickets), so the release itself is always the one bought. Sorted by section, row and seat, each shorter first (`S2` before `S10`, row `A` before `B`, seat `9` before `10`). Not paged: an order holds at most its event's `ticket_limit`.
+6. **(B) `GET /orders/{id}` adds `payment` (`payment_id`, `status`).** The list doesn't carry it.
+7. **Page size** `limit` 1 to 100, default 20 (the catalog's); `cursor` opaque (JSON + base64, with its list's kind, so an orders cursor is `invalid_cursor` on `/tickets`); unknown or repeated parameters are 400 `invalid_query`; `next_cursor` null on the last page.
+
+**An expected state, not a bug: "paid" order + "refunded" payment + valid tickets.** With 5.5c decision 3 (A), a `payment.refunded` that arrives after the order exists (a refund made on the provider's side) marks the payment `refunded` and changes nothing else: the order stays `paid` and its tickets stay `valid`, with their codes, until Phase 4 (transfers and resale) decides how to take them back. Clients show the order with its refunded payment (decision 6); a reviewer should not report this combination as a bug. Open-items: "A provider-side refund after the order keeps the tickets".
+
+**Tests** (`internal/orders/orders_test.go`, a rolled-back transaction with purchases inserted as the webhook leaves them): newest-first paging with a tie on `created_at`, another fan's left out; `GetOrder` with its payment, and after a provider-side refund (still paid); the receipt in seat order (9 before 10), a ticket resold since still on it; `GET /tickets` upcoming-then-past with an event under way, a cancelled event, and paging at limits 1, 2, 3 and 100 walking the same order; `GetTicket` with its code, 404 for another fan's or an unsold ticket; bad cursors (another list's, too long, without an ID); the handler's checks (401, `invalid_query`, `invalid_cursor`, bad IDs); the JSON contract (a code only in the single ticket, a payment only in the single order). Evidence: `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers, 21 of 21 packages; 17 of 17 mutations caught (9 in the SQL, each regenerated with sqlc; one first only broke the build and was redone).
+
+**Fixes of build step 6 (2026-12-21; owner decisions: tickets without a sale = (a), sections sorted length first, the receipt's release read live, ticket lines in the hold shape).**
+1. A cursor whose time falls outside years 1 to 9999 is 400 `invalid_cursor`.
+2. Tests: the orders list at every limit from 1 to 5, the two orders with the same `created_at` across a page edge at limit 1, and the exact page count (no empty last page); a resold ticket shows the current owner's sale (its price and order), the seller's receipt keeps the first; the receipt across sections `S2`/`S10`, rows `A`/`B`, seats `9`/`10`; the too-long cursor is a real one padded past 200 characters.
+3. **Tickets without a sale row: no code change (a).** `ListUserTickets` and `GetUserTicket` join the latest `ticket_orders` row (an inner join), so a sold ticket without one would not be listed. Every sale today goes through the webhook, which writes the row; `TestWebhookConvertsAPaidHold` now checks that no sold ticket lacks one. Open-items: switch to a `LEFT JOIN LATERAL` (nullable price, currency, order) before comps (step 6) or transfers (Phase 4).
+4. The receipt's sections sort by `length(section_name), section_name`.
+5. The receipt's release is live data (decision 5 above).
+6. Ticket and receipt lines use the hold lines' `section {section_id, name}` and `release {release_id, name, type}`.
+7. Docs, and doc comments of their own for `DefaultPageSize` and `MaxPageSize`.
+
+Evidence: `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers, 21 of 21 packages; 7 of 7 mutations caught (the receipt's section sort, the latest sale's order, the orders tie-break, both cursor bounds, the release ID, the page edge). The latest-sale mutation survived at first: both sale rows had the same `created_at` (one transaction's `now()`), so the test now dates the first sale an hour earlier.
+
 ## 5.6 Settings
 
 `PAYMENT_PROVIDER_URL`, `PAYMENT_WEBHOOK_SECRET`, `WEBHOOK_MAX_CONCURRENT` (3, below `DB_MAX_CONNS`), `DB_MAX_CONNS` (10: the API's pool, closing the webhook work), `HOLD_PAYMENT_EXTENSION` (5m), `HOLD_MAX_LIFETIME` (30m), `PAYMENT_MAX_ATTEMPTS_PER_HOLD` (3), `PAYMENT_MAX_ROWS_PER_HOLD` (10), `PAYMENT_EXPIRY_GRACE` (2m), `RATE_LIMIT_PAYMENTS` (10/1m); the worker's `REFUND_RETRY_MIN` (1m), `REFUND_RETRY_MAX` (1h), `REFUND_ALERT_AFTER` (24h), and its own `PAYMENT_PROVIDER_URL` + `PAYMENT_PROVIDER_API_KEY` (build step 5); fakepay's `FAKEPAY_PORT`, `FAKEPAY_DATABASE_URL`, `FAKEPAY_WEBHOOK_URL`, `FAKEPAY_SECRET`, `FAKEPAY_API_KEY` (our API sends it too, as `PAYMENT_PROVIDER_API_KEY`), `FAKEPAY_RETRY_WINDOW` (10m), `FAKEPAY_RETRY_BASE` (1s), `FAKEPAY_RETRY_MAX` (2m), `FAKEPAY_DELIVERY_TIMEOUT` (10s), `FAKEPAY_DISABLE_AFTER` (5m, at most the retry window minus `FAKEPAY_RETRY_MAX`), `FAKEPAY_POLL_INTERVAL` (500ms).
@@ -944,7 +972,7 @@ Unit tests with the in-memory provider; database tests for every query; the race
 3. `POST /payments`, `GET /payments/{id}`.
 4. The webhook and the conversion transaction. *(Built 2026-12-15, reviewed the same day: 5.5c.)*
 5. Late and abandoned payments: refunds, the payment-expiry job, the hold expiry aware of pending payments. *(Built 2026-12-17: 5.5d.)*
-6. `internal/orders`: orders and tickets (read-only).
+6. `internal/orders`: orders and tickets (read-only). *(Built 2026-12-21: 5.5e.)*
 7. Rate limits, docs, the Postman Payments folder, the full run.
 
 # Decided: seat map and availability (2026-11-19)

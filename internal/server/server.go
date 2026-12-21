@@ -11,6 +11,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
@@ -72,6 +73,8 @@ type Deps struct {
 	Payments *checkout.PaymentsHandler
 	// Webhooks serves the payment provider's webhook (step 5).
 	Webhooks *checkout.WebhookHandler
+	// Orders serves the fan's orders and tickets (step 5, build step 6).
+	Orders *orders.Handler
 	// Sessions finds each request's logged-in fan (LoadSession) and guards
 	// the routes that need one (RequireUser). Required.
 	Sessions *auth.Middleware
@@ -85,8 +88,8 @@ func New(deps Deps) http.Handler {
 		// A zero deadline would cancel every request at once.
 		panic("server.New: Deps.RequestTimeout is required") // a wiring bug in main
 	}
-	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Sessions == nil {
-		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks and Deps.Sessions are required") // a wiring bug in main
+	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Orders == nil || deps.Sessions == nil {
+		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks, Deps.Orders and Deps.Sessions are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()

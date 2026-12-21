@@ -1,0 +1,17 @@
+$kind: http-request
+description: "The first two tickets on sale now for event 1 (decision 3): a purchase can't be undone, so the run buys the first one, whatever is still available, instead of a fixed ID (the second is only offered to a PATCH that is refused). Each run uses one ticket until the seed is reset."
+url: "{{base_url}}/api/v1/events/1/tickets?limit=2"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200 and two on-sale tickets', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.tickets.length).to.eql(2);
+      });
+      pm.collectionVariables.set('pay_ticket_extra', body.tickets[1].ticket_id);
+      pm.collectionVariables.set('pay_ticket', body.tickets[0].ticket_id);
+      pm.collectionVariables.set('pay_price', body.tickets[0].price);
+    language: text/javascript
+order: 1000

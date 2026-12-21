@@ -1,0 +1,22 @@
+$kind: http-request
+description: "Every ticket as bought, never its code (decision 5)."
+url: "{{base_url}}/api/v1/orders/{{pay_order}}/tickets"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, the ticket at its price, no code', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.tickets.length).to.eql(1);
+          const t = body.tickets[0];
+          pm.expect(t.ticket_id).to.eql(pm.collectionVariables.get('pay_ticket'));
+          pm.expect(t.price).to.eql(pm.collectionVariables.get('pay_price'));
+          pm.expect(t.section.section_id).to.be.a('number');
+          pm.expect(t.release.release_id).to.be.a('number');
+          pm.expect(t).to.not.have.property('code');
+      });
+    language: text/javascript
+order: 25000

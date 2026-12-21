@@ -1,0 +1,15 @@
+$kind: http-request
+description: "The only place the ticket code appears (D10): 26 characters, upper-case base32."
+url: "{{base_url}}/api/v1/tickets/{{pay_ticket}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 and the code', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().code).to.match(/^[A-Z2-7]{26}$/);
+      });
+    language: text/javascript
+order: 28000

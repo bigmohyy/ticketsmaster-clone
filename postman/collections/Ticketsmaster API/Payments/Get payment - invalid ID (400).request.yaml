@@ -1,0 +1,14 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/payments/abc"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 invalid_payment_id', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('invalid_payment_id');
+      });
+    language: text/javascript
+order: 10000

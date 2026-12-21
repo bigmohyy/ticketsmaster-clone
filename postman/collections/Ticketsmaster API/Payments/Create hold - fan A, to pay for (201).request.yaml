@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Fan A (from the Holds folder) holds the ticket picked above."
+url: "{{base_url}}/api/v1/holds"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "event_id": 1,
+      "ticket_ids": [{{pay_ticket}}]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const h = pm.response.json();
+      pm.test('201, the ticket held', () => {
+          pm.response.to.have.status(201);
+          pm.expect(h.tickets.map(t => t.ticket_id)).to.eql([pm.collectionVariables.get('pay_ticket')]);
+      });
+      pm.collectionVariables.set('pay_hold', h.hold_id);
+    language: text/javascript
+order: 2000

@@ -1,0 +1,14 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/tickets?cursor=nope"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 invalid_cursor', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.code).to.eql('invalid_cursor');
+      });
+    language: text/javascript
+order: 27000

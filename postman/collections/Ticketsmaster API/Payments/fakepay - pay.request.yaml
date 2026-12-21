@@ -1,0 +1,21 @@
+$kind: http-request
+description: "The fan pays. fakepay sends a signed payment.succeeded; our webhook turns the hold into an order in one transaction."
+url: "{{fakepay_url}}/sessions/{{session_2}}/complete"
+method: POST
+headers:
+  Content-Type: "application/json"
+body:
+  type: json
+  content: |-
+    {
+      "outcome": "succeeded"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, paid', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().status).to.eql('paid');
+      });
+    language: text/javascript
+order: 16000

@@ -1,0 +1,23 @@
+$kind: http-request
+description: "The webhook proves itself with fakepay's signature; anyone else gets 401."
+url: "{{base_url}}/api/v1/webhooks/fakepay"
+method: POST
+headers:
+  Content-Type: "application/json"
+body:
+  type: json
+  content: |-
+    {
+      "id": "evt_forged",
+      "type": "payment.succeeded",
+      "data": {"reference": "pay_forged"}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('401 invalid_signature', () => {
+          pm.response.to.have.status(401);
+          pm.expect(pm.response.json().error.code).to.eql('invalid_signature');
+      });
+    language: text/javascript
+order: 20000

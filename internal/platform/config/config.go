@@ -283,6 +283,10 @@ type RateLimitConfig struct {
 	// Holds limits each user's POST /holds and PATCH /holds/{hold_id}
 	// together, one bucket (Step 4 design 4.5, step 1). (RATE_LIMIT_HOLDS)
 	Holds ratelimit.Rule
+	// Payments limits each user's POST /payments (Step 5 design D13,
+	// build step 7): each one may call the payment provider, and a repeat
+	// counts too. (RATE_LIMIT_PAYMENTS)
+	Payments ratelimit.Rule
 	// KeySecret is the HMAC key for emails in rate limit keys (the login
 	// lockout), so the limits Redis holds no addresses (decided 2026-11-22,
 	// B5). Required with RedisURL; without it, nil, and main makes a random
@@ -530,6 +534,7 @@ func Load() (Config, error) {
 	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
 	cfg.RateLimit.PasswordChange = getRule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
 	cfg.RateLimit.Holds = getRule(&errs, "RATE_LIMIT_HOLDS", "holds", "20/1m")
+	cfg.RateLimit.Payments = getRule(&errs, "RATE_LIMIT_PAYMENTS", "payments", "10/1m")
 	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
 		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 

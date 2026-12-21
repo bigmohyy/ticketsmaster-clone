@@ -1,0 +1,26 @@
+$kind: http-request
+description: "POST /payments on a converted hold answers with the payment that paid for it (D7)."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "hold_id": {{pay_hold}}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const p = pm.response.json();
+      pm.test('200, succeeded, with the order', () => {
+          pm.response.to.have.status(200);
+          pm.expect(p.payment_id).to.eql(pm.collectionVariables.get('payment_2'));
+          pm.expect(p.status).to.eql('succeeded');
+          pm.expect(p.order_id).to.eql(pm.collectionVariables.get('pay_order'));
+      });
+    language: text/javascript
+order: 19000

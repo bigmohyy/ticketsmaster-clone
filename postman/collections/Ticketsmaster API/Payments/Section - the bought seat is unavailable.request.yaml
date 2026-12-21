@@ -1,0 +1,14 @@
+$kind: http-request
+description: "A sold seat shows as unavailable, like a held one."
+url: "{{base_url}}/api/v1/events/1/tickets?limit=100"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, the bought ticket no longer on sale', () => {
+          pm.response.to.have.status(200);
+          const ids = pm.response.json().tickets.map(t => t.ticket_id);
+          pm.expect(ids).to.not.include(pm.collectionVariables.get('pay_ticket'));
+      });
+    language: text/javascript
+order: 30000

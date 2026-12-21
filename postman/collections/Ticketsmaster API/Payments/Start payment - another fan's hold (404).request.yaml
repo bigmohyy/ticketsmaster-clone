@@ -1,0 +1,23 @@
+$kind: http-request
+description: "Fan B can't pay for fan A's hold, and isn't told it exists."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_b}}"
+body:
+  type: json
+  content: |-
+    {
+      "hold_id": {{pay_hold}}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 hold_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('hold_not_found');
+      });
+    language: text/javascript
+order: 6000

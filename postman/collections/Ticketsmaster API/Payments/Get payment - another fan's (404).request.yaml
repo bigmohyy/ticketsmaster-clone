@@ -1,0 +1,15 @@
+$kind: http-request
+description: "Someone else's payment is 404, never 403."
+url: "{{base_url}}/api/v1/payments/{{payment_1}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_b}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 payment_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('payment_not_found');
+      });
+    language: text/javascript
+order: 9000

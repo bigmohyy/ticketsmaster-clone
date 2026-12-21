@@ -1,0 +1,19 @@
+$kind: http-request
+description: "No Origin header: refused before anything else."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "hold_id": {{pay_hold}}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403', () => pm.response.to.have.status(403));
+    language: text/javascript
+order: 4000

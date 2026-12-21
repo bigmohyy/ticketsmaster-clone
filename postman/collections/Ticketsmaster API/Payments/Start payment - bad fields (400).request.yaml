@@ -1,0 +1,21 @@
+$kind: http-request
+description: "hold_id is required."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {}
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 with a hold_id field', () => {
+          pm.response.to.have.status(400);
+          pm.expect(pm.response.json().error.fields).to.have.property('hold_id');
+      });
+    language: text/javascript
+order: 5000

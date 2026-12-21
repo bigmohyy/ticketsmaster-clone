@@ -1,0 +1,14 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/orders/{{pay_order}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_b}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 order_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('order_not_found');
+      });
+    language: text/javascript
+order: 24000

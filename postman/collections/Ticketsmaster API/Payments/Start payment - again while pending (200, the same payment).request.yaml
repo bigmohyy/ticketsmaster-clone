@@ -1,0 +1,23 @@
+$kind: http-request
+description: "A repeat returns the pending payment (D7), so a double click never pays twice."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "hold_id": {{pay_hold}}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200 and the same payment', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().payment_id).to.eql(pm.collectionVariables.get('payment_1'));
+      });
+    language: text/javascript
+order: 8000

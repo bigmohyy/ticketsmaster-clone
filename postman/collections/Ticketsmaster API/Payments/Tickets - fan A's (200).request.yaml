@@ -1,0 +1,21 @@
+$kind: http-request
+description: "The ticket is listed, upcoming, without its code."
+url: "{{base_url}}/api/v1/tickets"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      const t = body.tickets.find(x => x.ticket_id === pm.collectionVariables.get('pay_ticket'));
+      pm.test('200, the ticket valid and upcoming, no code', () => {
+          pm.response.to.have.status(200);
+          pm.expect(t).to.be.an('object');
+          pm.expect(t.status).to.eql('valid');
+          pm.expect(t.past).to.eql(false);
+          pm.expect(t.order_id).to.eql(pm.collectionVariables.get('pay_order'));
+          pm.expect(t).to.not.have.property('code');
+      });
+    language: text/javascript
+order: 26000

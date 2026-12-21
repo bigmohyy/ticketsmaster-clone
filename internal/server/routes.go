@@ -65,12 +65,13 @@ func registerRoutes(r chi.Router, deps Deps) {
 		})
 
 		// Payments (docs/api-design.md, Step 5 design): the logged-in fan's
-		// own; another fan's payment answers 404. The per-user bucket of
-		// POST /payments (RATE_LIMIT_PAYMENTS, D13) comes with build step 7;
-		// until then the per-client limit applies.
+		// own; another fan's payment answers 404. POST /payments has a
+		// per-user bucket (RATE_LIMIT_PAYMENTS, D13, build step 7) on top of
+		// the per-client limit; GET /payments/{id} (the app polls it) only
+		// the per-client limit.
 		r.Group(func(r chi.Router) {
 			r.Use(deps.Sessions.RequireUser)
-			r.Post("/payments", deps.Payments.StartPayment)
+			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Payments, httpx.ByUser)).Post("/payments", deps.Payments.StartPayment)
 			r.Get("/payments/{payment_id}", deps.Payments.GetPayment)
 		})
 

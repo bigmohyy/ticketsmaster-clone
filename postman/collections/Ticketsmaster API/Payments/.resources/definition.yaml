@@ -1,0 +1,23 @@
+$kind: collection
+description: |-
+  Payments, orders and tickets (docs/api-design.md, "Step 5 design" 5.5f,
+  build step 7): one fan buys one ticket end to end, through fakepay.
+
+  Needs fakepay running too (`go run ./cmd/fakepay`, `fakepay_url` in the
+  environment), its webhook pointed at the API (FAKEPAY_WEBHOOK_URL =
+  http://localhost:8081/api/v1/webhooks/fakepay) and the shared secrets
+  matching (PAYMENT_PROVIDER_API_KEY = FAKEPAY_API_KEY,
+  PAYMENT_WEBHOOK_SECRET = FAKEPAY_SECRET).
+
+  Runs after the Holds folder and reuses its fans A and B (decision 2: no
+  signups of its own, so a run stays within RATE_LIMIT_SIGNUP), so it
+  can't run alone. It buys the first ticket on sale for event 1 (decision
+  3): a purchase can't be undone, so each run uses one ticket until the
+  seed is reset. The flow: hold, a payment declined on fakepay, a second
+  one paid, the webhook's order read back through the orders and tickets
+  endpoints, and the errors visible from outside.
+
+  Not here, on purpose: RATE_LIMIT_PAYMENTS' 429 (it would leave the fan
+  locked out for a minute), duplicate and out-of-order webhooks, refunds
+  and abandoned payments; the Go tests cover them.
+order: 5000

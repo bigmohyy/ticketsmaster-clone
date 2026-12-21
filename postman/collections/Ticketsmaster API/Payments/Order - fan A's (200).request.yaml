@@ -1,0 +1,18 @@
+$kind: http-request
+description: "One order, with its payment's status (5.5e, decision 6)."
+url: "{{base_url}}/api/v1/orders/{{pay_order}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const o = pm.response.json();
+      pm.test('200, paid, its payment succeeded', () => {
+          pm.response.to.have.status(200);
+          pm.expect(o.status).to.eql('paid');
+          pm.expect(o.payment.payment_id).to.eql(pm.collectionVariables.get('payment_2'));
+          pm.expect(o.payment.status).to.eql('succeeded');
+      });
+    language: text/javascript
+order: 23000

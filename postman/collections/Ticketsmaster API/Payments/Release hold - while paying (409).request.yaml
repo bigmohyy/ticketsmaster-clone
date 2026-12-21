@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Nor be released (D8)."
+url: "{{base_url}}/api/v1/holds/{{pay_hold}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 payment_in_progress', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('payment_in_progress');
+      });
+    language: text/javascript
+order: 12000

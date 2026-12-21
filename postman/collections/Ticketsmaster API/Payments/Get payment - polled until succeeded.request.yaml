@@ -1,0 +1,26 @@
+$kind: http-request
+description: "Succeeded with its order (succeeded with order_id null would mean the money is owed back)."
+url: "{{base_url}}/api/v1/payments/{{payment_2}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const p = pm.response.json();
+      const tries = (pm.collectionVariables.get('poll_tries') || 0) + 1;
+      if (p.status !== 'succeeded' && tries < 20) {
+          pm.collectionVariables.set('poll_tries', tries);
+          setTimeout(() => {}, 500);
+          pm.execution.setNextRequest(pm.info.requestName);
+      } else {
+          pm.collectionVariables.set('poll_tries', 0);
+          pm.test('200, succeeded (the webhook arrived; ' + tries + ' tries)', () => {
+              pm.response.to.have.status(200);
+              pm.expect(p.status).to.eql('succeeded');
+          });
+          pm.test('an order', () => pm.expect(p.order_id).to.be.a('number'));
+          pm.collectionVariables.set('pay_order', p.order_id);
+      }
+    language: text/javascript
+order: 17000

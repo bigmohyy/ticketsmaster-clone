@@ -1300,3 +1300,45 @@ func TestHoldChangesShareAPerUserLimit(t *testing.T) {
 		t.Errorf("another fan's POST: status %d; want 400, a bucket of their own", rec.Code)
 	}
 }
+
+// POST /payments has a bucket of its own per user (RATE_LIMIT_PAYMENTS,
+// Step 5 design D13, build step 7), after RequireUser; GET /payments/{id}
+// doesn't count, and another fan has a bucket of their own. The bodies
+// and IDs are invalid on purpose: the handler answers 400 first.
+func TestPaymentsHaveAPerUserLimit(t *testing.T) {
+	const origin = "http://localhost:5173"
+	deps := testDeps(fakePinger{})
+	deps.CORS.AllowedOrigins = []string{origin}
+	deps.RateLimit.Payments = ratelimit.Rule{Name: "payments", Limit: 2, Per: time.Minute}
+	service, _ := withDB(t, &deps)
+	fan, other := signUp(t, service), signUp(t, service)
+	h := New(deps)
+	send := func(method, path, token string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, withCookie(req, token))
+		return rec
+	}
+	for i := range 2 {
+		if rec := send(http.MethodPost, "/api/v1/payments", fan.Token); rec.Code != http.StatusBadRequest || rec.Header().Get("X-RateLimit-Limit") != "2" {
+			t.Errorf("POST %d within the limit: status %d, X-RateLimit-Limit %q; want 400 and the payments bucket's 2",
+				i+1, rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+	rec := send(http.MethodPost, "/api/v1/payments", fan.Token)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("over the limit: status %d, Retry-After %q; want 429 with one", rec.Code, rec.Header().Get("Retry-After"))
+	} else {
+		assertErrorCode(t, rec, "rate_limited")
+	}
+	if rec := send(http.MethodGet, "/api/v1/payments/x", fan.Token); rec.Code != http.StatusBadRequest || rec.Header().Get("X-RateLimit-Limit") == "2" {
+		t.Errorf("GET /payments/x: status %d, X-RateLimit-Limit %q; want 400, not counted in the payments bucket",
+			rec.Code, rec.Header().Get("X-RateLimit-Limit"))
+	}
+	if rec := send(http.MethodPost, "/api/v1/payments", other.Token); rec.Code != http.StatusBadRequest {
+		t.Errorf("another fan's POST: status %d; want 400, a bucket of their own", rec.Code)
+	}
+}

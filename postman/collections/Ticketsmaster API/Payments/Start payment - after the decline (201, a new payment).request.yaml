@@ -1,0 +1,27 @@
+$kind: http-request
+description: "The hold is still the fan's; a declined payment counted as one attempt (D7: 3 per hold)."
+url: "{{base_url}}/api/v1/payments"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-session={{holds_token_a}}"
+body:
+  type: json
+  content: |-
+    {
+      "hold_id": {{pay_hold}}
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const p = pm.response.json();
+      pm.test('201, a new pending payment', () => {
+          pm.response.to.have.status(201);
+          pm.expect(p.payment_id).to.not.eql(pm.collectionVariables.get('payment_1'));
+          pm.expect(p.status).to.eql('pending');
+      });
+      pm.collectionVariables.set('payment_2', p.payment_id);
+      pm.collectionVariables.set('session_2', p.checkout_url.split('/').pop());
+    language: text/javascript
+order: 15000

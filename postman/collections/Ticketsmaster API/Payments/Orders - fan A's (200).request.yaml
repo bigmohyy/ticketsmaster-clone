@@ -1,0 +1,25 @@
+$kind: http-request
+description: "The new order first (newest first), with its event."
+url: "{{base_url}}/api/v1/orders"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, the order first', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.orders[0].order_id).to.eql(pm.collectionVariables.get('pay_order'));
+      });
+      pm.test('paid, one ticket, the event and no payment in the list', () => {
+          const o = body.orders[0];
+          pm.expect(o.status).to.eql('paid');
+          pm.expect(o.ticket_count).to.eql(1);
+          pm.expect(o.total).to.eql(pm.collectionVariables.get('pay_price'));
+          pm.expect(o.event.event_id).to.eql(1);
+          pm.expect(o.event.venue_name).to.be.a('string');
+          pm.expect(o).to.not.have.property('payment');
+      });
+    language: text/javascript
+order: 21000

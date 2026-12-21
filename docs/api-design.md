@@ -957,6 +957,23 @@ Read-only, in `internal/orders` (handler → service → repository; queries in 
 
 Evidence: `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers, 21 of 21 packages; 7 of 7 mutations caught (the receipt's section sort, the latest sale's order, the orders tie-break, both cursor bounds, the release ID, the page edge). The latest-sale mutation survived at first: both sale rows had the same `created_at` (one transaction's `now()`), so the test now dates the first sale an hour earlier.
 
+## 5.5f Build step 7: rate limit, Postman, docs (agreed and built 2026-12-21)
+
+**Decisions (owner's choices, all the recommendations):**
+1. **(B) The Payments folder covers a successful payment and a declined one:** a decline on fakepay fails the payment, the hold stays usable, and a second payment succeeds. Duplicate webhooks (C) stay in the Go tests.
+2. **(A) It reuses fans A and B from the Holds folder**, so a run still makes 9 signups and needs no special setting; it can't run alone. (Logging in as seeded fans was considered: the seed has none.)
+3. **(B) It buys the first ticket on sale for event 1**, found at the start of the folder, not a fixed ID. In practice that is ticket 6, which the Holds folder also uses, so a second full run without a reseed fails in the Holds folder anyway: a full run still needs a fresh seed (the collection's notes say so).
+4. **(A) Waiting for the webhook: a polling request** that repeats itself (`pm.execution.setNextRequest`) every 500 ms, up to 20 tries, then reports the last status. The rehearsal needed 2 tries each time.
+5. **(A) `RATE_LIMIT_PAYMENTS`' 429 is tested in Go only** (`TestPaymentsHaveAPerUserLimit`), like `RATE_LIMIT_HOLDS`.
+6. **(B) A README** for someone new to the project: what it is, what works, the stack, running it locally (the three processes and the matching secrets), tests, the roadmap.
+
+**Built:**
+- `RATE_LIMIT_PAYMENTS` (default `10/1m`, `config.RateLimitConfig.Payments`), one bucket per user on `POST /payments` after `RequireUser`, on top of the per-client limit; `GET /payments/{id}` doesn't count. The test: two within the limit carry the bucket's `X-RateLimit-Limit`, the third is 429 `rate_limited` with `Retry-After`, a GET isn't counted, another fan has a bucket of their own.
+- **The Postman Payments folder** (30 requests, order 5000): pick an on-sale ticket; hold it; `POST /payments` without a session (401), from another site (403), with bad fields (400), for another fan's hold (404); 201 with a `checkout_url`; again (200, the same payment); another fan's payment (404) and a bad ID (400); `PATCH` and `DELETE` on the hold (409 `payment_in_progress`); decline on fakepay; poll until `failed`; a second payment (201); pay on fakepay; poll until `succeeded` with an `order_id`; the hold now 410 `hold_converted`; `POST /payments` on it (200, the payment that paid); an unsigned webhook (401 `invalid_signature`); the orders list, the order with its payment, another fan's order (404), the receipt (no code), the ticket list (no code), the ticket with its 26-character code, another fan's ticket (404), bad `limit` and `cursor`; and the bought seat gone from the ticket list.
+- The environment's `fakepay_url`; the collection-wide checks (X-Request-ID, security headers, the error body) skip fakepay's responses, another company's server; the run notes list fakepay and its settings.
+
+**Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers: 20 of 21 packages at once, `internal/platform/cache`'s `TestCannotServeRepliesOpenTheBreaker` failing once under the full run's load (its second time; open-items), then 4 of 4 alone and its package whole; the rate limit's mutation (the bucket removed) caught. **The full Postman run, rehearsed** on a throwaway Postgres freshly migrated and seeded, with its own API and fakepay (test-only secrets, no Redis): **112 requests, 555 assertions, 0 failures**, no ERROR in either server's log. **The official run:** **112 requests, 555 assertions, 0 failures** on the dev database (2026-12-21), freshly reset, with the API and fakepay run from the owner's `.env` and both Redis servers: both polls succeeded, and afterwards one order, one sold ticket, one failed and one succeeded payment, no active hold, no refund owed. **Step 5 is complete.**
+
 ## 5.6 Settings
 
 `PAYMENT_PROVIDER_URL`, `PAYMENT_WEBHOOK_SECRET`, `WEBHOOK_MAX_CONCURRENT` (3, below `DB_MAX_CONNS`), `DB_MAX_CONNS` (10: the API's pool, closing the webhook work), `HOLD_PAYMENT_EXTENSION` (5m), `HOLD_MAX_LIFETIME` (30m), `PAYMENT_MAX_ATTEMPTS_PER_HOLD` (3), `PAYMENT_MAX_ROWS_PER_HOLD` (10), `PAYMENT_EXPIRY_GRACE` (2m), `RATE_LIMIT_PAYMENTS` (10/1m); the worker's `REFUND_RETRY_MIN` (1m), `REFUND_RETRY_MAX` (1h), `REFUND_ALERT_AFTER` (24h), and its own `PAYMENT_PROVIDER_URL` + `PAYMENT_PROVIDER_API_KEY` (build step 5); fakepay's `FAKEPAY_PORT`, `FAKEPAY_DATABASE_URL`, `FAKEPAY_WEBHOOK_URL`, `FAKEPAY_SECRET`, `FAKEPAY_API_KEY` (our API sends it too, as `PAYMENT_PROVIDER_API_KEY`), `FAKEPAY_RETRY_WINDOW` (10m), `FAKEPAY_RETRY_BASE` (1s), `FAKEPAY_RETRY_MAX` (2m), `FAKEPAY_DELIVERY_TIMEOUT` (10s), `FAKEPAY_DISABLE_AFTER` (5m, at most the retry window minus `FAKEPAY_RETRY_MAX`), `FAKEPAY_POLL_INTERVAL` (500ms).
@@ -973,7 +990,7 @@ Unit tests with the in-memory provider; database tests for every query; the race
 4. The webhook and the conversion transaction. *(Built 2026-12-15, reviewed the same day: 5.5c.)*
 5. Late and abandoned payments: refunds, the payment-expiry job, the hold expiry aware of pending payments. *(Built 2026-12-17: 5.5d.)*
 6. `internal/orders`: orders and tickets (read-only). *(Built 2026-12-21: 5.5e.)*
-7. Rate limits, docs, the Postman Payments folder, the full run.
+7. Rate limits, docs, the Postman Payments folder, the full run. *(Built 2026-12-21: 5.5f; the full run on the dev database passed. Step 5 complete.)*
 
 # Decided: seat map and availability (2026-11-19)
 

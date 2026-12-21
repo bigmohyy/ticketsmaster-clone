@@ -1,0 +1,21 @@
+$kind: http-request
+description: "The fan's card is declined on fakepay's page (decision 1, B). fakepay then sends payment.failed to our webhook."
+url: "{{fakepay_url}}/sessions/{{session_1}}/complete"
+method: POST
+headers:
+  Content-Type: "application/json"
+body:
+  type: json
+  content: |-
+    {
+      "outcome": "declined"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, declined', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().status).to.eql('declined');
+      });
+    language: text/javascript
+order: 13000

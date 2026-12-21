@@ -1,0 +1,15 @@
+$kind: http-request
+description: "A converted hold has ended."
+url: "{{base_url}}/api/v1/holds/{{pay_hold}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('410 hold_converted', () => {
+          pm.response.to.have.status(410);
+          pm.expect(pm.response.json().error.code).to.eql('hold_converted');
+      });
+    language: text/javascript
+order: 18000

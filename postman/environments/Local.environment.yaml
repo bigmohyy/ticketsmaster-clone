@@ -6,3 +6,6 @@ values:
   - key: origin
     value: http://localhost:5173
     enabled: true
+  - key: fakepay_url
+    value: http://localhost:8090
+    enabled: true

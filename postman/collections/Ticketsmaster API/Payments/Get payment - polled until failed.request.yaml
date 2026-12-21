@@ -1,0 +1,25 @@
+$kind: http-request
+description: "The fan's app polls our API, never fakepay (5.0). Repeats every 500 ms, up to 20 tries."
+url: "{{base_url}}/api/v1/payments/{{payment_1}}"
+method: GET
+headers:
+  Cookie: "__Host-session={{holds_token_a}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const p = pm.response.json();
+      const tries = (pm.collectionVariables.get('poll_tries') || 0) + 1;
+      if (p.status !== 'failed' && tries < 20) {
+          pm.collectionVariables.set('poll_tries', tries);
+          setTimeout(() => {}, 500);
+          pm.execution.setNextRequest(pm.info.requestName);
+      } else {
+          pm.collectionVariables.set('poll_tries', 0);
+          pm.test('200, failed (the webhook arrived; ' + tries + ' tries)', () => {
+              pm.response.to.have.status(200);
+              pm.expect(p.status).to.eql('failed');
+          });
+          pm.test('no order', () => pm.expect(p.order_id).to.eql(null));
+      }
+    language: text/javascript
+order: 14000

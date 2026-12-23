@@ -43,7 +43,8 @@ TRUNCATE
   ticket_orders, tickets, orders, payments, payment_providers, holds,
   release_windows, releases, event_matches, event_artists, events,
   seats, sections, layouts, artist_tags, artists, tags, teams,
-  subcategories, categories, venues, cities, users, organizations
+  subcategories, categories, venues, cities, org_sessions, organization_members,
+  sessions, users, organizations
   RESTART IDENTITY CASCADE;
 
 -- pg_temp.ny(days, local_time): that local time in New York, `days` days
@@ -64,12 +65,13 @@ $$;
 INSERT INTO payment_providers (provider_name) VALUES ('fakepay');
 
 -- ---------------------------------------------------------------------
--- Organizers. The password hash is a placeholder, so they can't log in;
--- organizer accounts come in step 6.
+-- Organizers. No members yet (step 6, build step 1): an organization's
+-- staff are users, and the seed has no users. Give one an owner with
+-- go run ./cmd/orgadmin add-owner (after that person signs up).
 -- ---------------------------------------------------------------------
-INSERT INTO organizations (org_name, org_email, password_hash) VALUES
-  ('Live Nation',     'concerts@livenation.example', 'seed-placeholder-not-a-valid-hash'),
-  ('New York Giants', 'tickets@giants.example',      'seed-placeholder-not-a-valid-hash');
+INSERT INTO organizations (org_name) VALUES
+  ('Live Nation'),
+  ('New York Giants');
 
 -- ---------------------------------------------------------------------
 -- Place

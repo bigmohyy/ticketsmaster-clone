@@ -156,7 +156,7 @@ func TestSessionsWithTheRealRedisCache(t *testing.T) {
 	phone, _, _ := s.Create(ctx, userID, "stored-hash")
 	laptop, _, _ := s.Create(ctx, userID, "stored-hash")
 	cacheEntries(t, s, redisCache, phone, laptop)
-	if err := s.DeleteAll(ctx, userID); err != nil {
+	if err := logOutEverywhere(s, repo, userID); err != nil {
 		t.Fatal(err)
 	}
 	expectLoggedOut(t, s, redisCache, phone, laptop)

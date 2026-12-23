@@ -102,3 +102,10 @@ func (c *SessionCleaner) DeleteExpired(ctx context.Context) (CleanupResult, erro
 		result.Deleted += n
 	}
 }
+
+// NewOrgSessionCleaner returns a cleaner deleting expired organizer
+// sessions (step 6), with the same batches and rules as the fan sessions'.
+// The worker's session-cleanup job runs both.
+func NewOrgSessionCleaner(repo *Repository, now func() time.Time) *SessionCleaner {
+	return &SessionCleaner{now: now, batchSize: cleanupBatchSize, deleteBatch: repo.deleteExpiredOrgSessions}
+}

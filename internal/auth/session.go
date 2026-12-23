@@ -43,6 +43,10 @@ var errPasswordChanged = errors.New("auth: password changed during login")
 // Session is a valid session: whose it is, and until when.
 type Session struct {
 	UserID int64 `json:"user_id"`
+	// OrgID and Role are an organizer session's organization and the
+	// member's role in it (step 6); zero and "" for a fan session.
+	OrgID int64  `json:"org_id,omitempty"`
+	Role  string `json:"role,omitempty"`
 	// ExpiresAt is when it stops working unless activity extends it.
 	ExpiresAt time.Time `json:"expires_at"`
 	// AbsoluteExpiresAt is the hard limit, which never moves.
@@ -98,16 +102,31 @@ var tokenLen = base64.RawURLEncoding.EncodedLen(tokenBytes) // 86
 // v2 (its length differs too, but the context doesn't rely on that).
 const tokenTagContext = "ticketsmaster session token v2:"
 
+// orgTokenTagContext is the context of organizer session tokens (step 6,
+// D2 A). With its own context, a fan token can never verify as an
+// organizer token, or the reverse, though both are signed with
+// SESSION_TOKEN_SECRET.
+const orgTokenTagContext = "ticketsmaster organizer session token v1:"
+
 // tokenSigner makes and checks session tokens with the server's secret.
 type tokenSigner struct {
 	key []byte
+	// context is mixed into every tag: tokenTagContext for fan sessions,
+	// orgTokenTagContext for organizer sessions.
+	context string
 }
 
+// newTokenSigner returns the signer of fan session tokens.
 func newTokenSigner(key []byte) (tokenSigner, error) {
+	return newTokenSignerFor(key, tokenTagContext)
+}
+
+// newTokenSignerFor returns a signer whose tags carry context.
+func newTokenSignerFor(key []byte, context string) (tokenSigner, error) {
 	if len(key) < minTokenSecret {
 		return tokenSigner{}, fmt.Errorf("auth: the session token secret must be at least %d bytes", minTokenSecret)
 	}
-	return tokenSigner{key: key}, nil
+	return tokenSigner{key: key, context: context}, nil
 }
 
 // tokenClaims is what a token says about its session, once its tag has
@@ -134,7 +153,7 @@ func (t tokenSigner) newToken(userID int64, absoluteExpiresAt time.Time) (token 
 // tag is the first tokenTagBytes of HMAC-SHA256(secret, context | payload).
 func (t tokenSigner) tag(payload []byte) []byte {
 	mac := hmac.New(sha256.New, t.key)
-	mac.Write([]byte(tokenTagContext))
+	mac.Write([]byte(t.context))
 	mac.Write(payload)
 	return mac.Sum(nil)[:tokenTagBytes]
 }
@@ -186,8 +205,6 @@ type sessionStore interface {
 	// delete removes one session and reports whether there was one;
 	// deleting a missing one is not an error.
 	delete(ctx context.Context, tokenHash []byte) (deleted bool, err error)
-	// deleteUser removes all of a user's sessions and returns their hashes.
-	deleteUser(ctx context.Context, userID int64) ([][]byte, error)
 }
 
 func (r *Repository) create(ctx context.Context, tokenHash []byte, userID int64, verifiedHash string,
@@ -294,7 +311,12 @@ const lookupTimeout = 2 * time.Second
 // Sessions creates, finds and ends sessions. Its store is the repository,
 // or the repository behind the Redis cache.
 type Sessions struct {
-	store       sessionStore
+	store sessionStore
+	// createOrg stores an organizer session (Repository.createOrgSession)
+	// and returns the member's role; nil for fan sessions. New sessions
+	// skip the cache and the read cap anyway (see createIn), so it calls the
+	// repository directly.
+	createOrg   func(ctx context.Context, tokenHash []byte, userID, orgID int64, verifiedHash string, createdAt, expiresAt, absoluteExpiresAt time.Time) (role string, created bool, err error)
 	markDeleted func(ctx context.Context, hashes [][]byte) // nil without a cache
 	lifetime    SessionLifetime
 	tokens      tokenSigner
@@ -318,13 +340,33 @@ type Sessions struct {
 // call Get on nil (the same trap as the optional pingers in main).
 func NewSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, lifetime SessionLifetime,
 	tokenSecret []byte, now func() time.Time) (*Sessions, error) {
+	return newSessions(repo, tokenTagContext, sessionCacheKeyPrefix, cache, reads, lifetime, tokenSecret, now)
+}
+
+// NewOrgSessions returns organizer sessions (step 6, D2 A): the same rules
+// as NewSessions, kept in org_sessions, with tokens of their own context
+// and cache entries of their own prefix, so a fan session and an organizer
+// session can never be taken for each other. reads is the same per-user
+// cap as the fan sessions' (one person, one budget of Postgres reads).
+func NewOrgSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, lifetime SessionLifetime,
+	tokenSecret []byte, now func() time.Time) (*Sessions, error) {
+	s, err := newSessions(orgSessionStore{r: repo}, orgTokenTagContext, orgSessionCacheKeyPrefix, cache, reads, lifetime, tokenSecret, now)
+	if err != nil {
+		return nil, err
+	}
+	s.createOrg = repo.createOrgSession
+	return s, nil
+}
+
+func newSessions(repo sessionStore, tokenContext, cachePrefix string, cache SessionCache, reads SessionReadLimit,
+	lifetime SessionLifetime, tokenSecret []byte, now func() time.Time) (*Sessions, error) {
 	if lifetime.Idle <= slideEvery || lifetime.Absolute < lifetime.Idle {
 		// With an idle timeout of an hour or less, sliding (at most once an
 		// hour) would never happen in time.
 		return nil, fmt.Errorf("session lifetime: idle %s must be over %s and at most absolute %s",
 			lifetime.Idle, slideEvery, lifetime.Absolute)
 	}
-	tokens, err := newTokenSigner(tokenSecret)
+	tokens, err := newTokenSignerFor(tokenSecret, tokenContext)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +379,7 @@ func NewSessions(repo *Repository, cache SessionCache, reads SessionReadLimit, l
 	s := &Sessions{store: limited, lifetime: lifetime, tokens: tokens, now: now,
 		slideFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), mismatches: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 	if cache != nil {
-		cached := newCachedSessionStore(limited, cache)
+		cached := newCachedSessionStoreFor(limited, cache, cachePrefix)
 		s.store, s.markDeleted = cached, cached.markDeleted
 	}
 	return s, nil
@@ -355,7 +397,42 @@ func (s *Sessions) clock() time.Time {
 // signup just stored): if the user's hash has changed since, nothing is
 // created and errPasswordChanged is returned.
 func (s *Sessions) Create(ctx context.Context, userID int64, verifiedHash string) (token string, session Session, err error) {
+	if s.createOrg != nil {
+		return "", Session{}, errors.New("create session: organizer sessions need an organization (CreateForOrg)") // a bug
+	}
 	return s.createIn(ctx, s.store, userID, verifiedHash)
+}
+
+// CreateForOrg starts an organizer session for userID in orgID and returns
+// its token, and the session with the member's role as the insert read it
+// (not as the caller last saw it: a role changed meanwhile shows the new
+// one). Like Create, nothing is created if the password hash changed since
+// verifiedHash was checked, and also if the person is no longer a member of
+// orgID: both return errPasswordChanged.
+func (s *Sessions) CreateForOrg(ctx context.Context, userID, orgID int64, verifiedHash string) (token string, session Session, err error) {
+	if s.createOrg == nil {
+		return "", Session{}, errors.New("create session: fan sessions have no organization (Create)") // a bug
+	}
+	if userID <= 0 || orgID <= 0 {
+		return "", Session{}, fmt.Errorf("create session: invalid user %d or organization %d", userID, orgID)
+	}
+	now := s.clock()
+	absolute := now.Add(s.lifetime.Absolute).Truncate(time.Second)
+	session = Session{
+		UserID: userID, OrgID: orgID,
+		ExpiresAt:         minTime(now.Add(s.lifetime.Idle), absolute),
+		AbsoluteExpiresAt: absolute,
+	}
+	token, hash := s.tokens.newToken(userID, absolute)
+	role, created, err := s.createOrg(ctx, hash, userID, orgID, verifiedHash, now, session.ExpiresAt, session.AbsoluteExpiresAt)
+	if err != nil {
+		return "", Session{}, err
+	}
+	if !created {
+		return "", Session{}, errPasswordChanged
+	}
+	session.Role = role
+	return token, session, nil
 }
 
 // createIn is Create, storing the session in store: Sessions' own, or a
@@ -484,12 +561,6 @@ func (s *Sessions) Delete(ctx context.Context, token string) error {
 		return nil
 	}
 	_, err := s.store.delete(ctx, hashToken(token))
-	return err
-}
-
-// DeleteAll ends every session of userID (log out everywhere).
-func (s *Sessions) DeleteAll(ctx context.Context, userID int64) error {
-	_, err := s.store.deleteUser(ctx, userID)
 	return err
 }
 

@@ -16,6 +16,12 @@ import (
 // set or overwrite it (decided 2026-11-22).
 const SessionCookie = "__Host-session"
 
+// OrgSessionCookie is the organizer session cookie's name (step 6, D2 A):
+// its own cookie, with the same attributes, so a browser can hold a fan
+// session and an organizer session at once and neither is ever read in
+// place of the other (the organizer routes read only this one).
+const OrgSessionCookie = "__Host-org-session"
+
 // Handler serves the auth endpoints: it speaks HTTP and leaves the rules
 // to Service.
 type Handler struct {
@@ -206,7 +212,12 @@ func (h *Handler) LogoutAll(w http.ResponseWriter, r *http.Request) {
 
 // sessionToken returns the request's session cookie, or "".
 func sessionToken(r *http.Request) string {
-	c, err := r.Cookie(SessionCookie)
+	return cookieValue(r, SessionCookie)
+}
+
+// cookieValue returns the request's cookie named name, or "".
+func cookieValue(r *http.Request, name string) string {
+	c, err := r.Cookie(name)
 	if err != nil {
 		return ""
 	}
@@ -220,10 +231,16 @@ func sessionToken(r *http.Request) string {
 // server decides validity, with the idle timeout and sliding; the browser
 // only keeps the cookie that long.
 func (h *Handler) setSessionCookie(w http.ResponseWriter, result LoggedIn) {
-	maxAge := int(math.Ceil(result.Session.AbsoluteExpiresAt.Sub(h.now()).Seconds()))
+	setCookie(w, SessionCookie, result.Token, result.Session.AbsoluteExpiresAt, h.now())
+}
+
+// setCookie sends a session cookie named name holding token, kept until
+// absoluteExpiresAt (see setSessionCookie).
+func setCookie(w http.ResponseWriter, name, token string, absoluteExpiresAt, now time.Time) {
+	maxAge := int(math.Ceil(absoluteExpiresAt.Sub(now).Seconds()))
 	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookie,
-		Value:    result.Token,
+		Name:     name,
+		Value:    token,
 		Path:     "/",
 		MaxAge:   max(maxAge, 1),
 		HttpOnly: true,
@@ -235,8 +252,13 @@ func (h *Handler) setSessionCookie(w http.ResponseWriter, result LoggedIn) {
 // clearSessionCookie tells the browser to delete the cookie, with the same
 // attributes (a __Host- cookie without them would be refused).
 func clearSessionCookie(w http.ResponseWriter) {
+	clearCookie(w, SessionCookie)
+}
+
+// clearCookie deletes the session cookie named name.
+func clearCookie(w http.ResponseWriter, name string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookie,
+		Name:     name,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1, // sent as Max-Age=0: delete now

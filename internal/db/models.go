@@ -54,6 +54,8 @@ type Event struct {
 	EndsAt        time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	CreatedBy     *int64
+	UpdatedBy     *int64
 }
 
 type EventArtist struct {
@@ -70,6 +72,8 @@ type EventMatch struct {
 	EndsAt    time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	CreatedBy *int64
+	UpdatedBy *int64
 }
 
 type Hold struct {
@@ -91,6 +95,8 @@ type Layout struct {
 	ImagePath  string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	CreatedBy  *int64
+	UpdatedBy  *int64
 }
 
 type Order struct {
@@ -103,13 +109,28 @@ type Order struct {
 	UpdatedAt   time.Time
 }
 
+type OrgSession struct {
+	TokenHash         []byte
+	UserID            int64
+	OrgID             int64
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	AbsoluteExpiresAt time.Time
+}
+
 type Organization struct {
-	OrgID        int64
-	OrgName      string
-	OrgEmail     string
-	PasswordHash string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	OrgID     int64
+	OrgName   string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type OrganizationMember struct {
+	OrgID      int64
+	UserID     int64
+	MemberRole string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 type Payment struct {
@@ -158,6 +179,8 @@ type Release struct {
 	Price       pgtype.Numeric
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+	CreatedBy   *int64
+	UpdatedBy   *int64
 }
 
 type ReleaseWindow struct {
@@ -169,6 +192,8 @@ type ReleaseWindow struct {
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	EventID     int64
+	CreatedBy   *int64
+	UpdatedBy   *int64
 }
 
 type Seat struct {
@@ -261,4 +286,6 @@ type Venue struct {
 	VenueDetails []byte
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+	CreatedBy    *int64
+	UpdatedBy    *int64
 }

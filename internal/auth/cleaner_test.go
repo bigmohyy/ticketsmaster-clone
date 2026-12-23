@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 )
 
 // The session cleanup against the real Postgres, each test in a rolled-back
@@ -81,6 +83,71 @@ func TestSessionCleanerDeletesOnlyExpiredSessions(t *testing.T) {
 		}
 	}
 	// 6 sessions in batches of 2, and the run ends on a batch deleting none.
+	if result != (CleanupResult{Deleted: 6, Batches: 4}) {
+		t.Errorf("result %+v, want 6 deleted in 4 batches", result)
+	}
+}
+
+// The organizer sessions' cleaner has the same rules (step 6): expired
+// ones go, in batches until one deletes none; valid ones and one expiring
+// during the run stay. Fan sessions are left alone.
+func TestOrgSessionCleanerDeletesOnlyExpiredSessions(t *testing.T) {
+	st := newServiceTest(t)
+	fan := st.signup(t, uniqueEmail("org-cleanup"))
+	orgID, err := st.queries.CreateOrganization(ctx, uniqueEmail("org-cleanup"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.queries.AddMember(ctx, db.AddMemberParams{OrgID: orgID, UserID: fan.User.ID, MemberRole: RoleOwner}); err != nil {
+		t.Fatal(err)
+	}
+	now := cutoff1990
+	insert := func(expiresAt time.Time) []byte {
+		t.Helper()
+		hash := make([]byte, 32)
+		_, _ = rand.Read(hash)
+		if _, err := st.tx.Exec(ctx, `INSERT INTO org_sessions (token_hash, user_id, org_id, created_at, expires_at, absolute_expires_at)
+			VALUES ($1, $2, $3, $4, $5, $5)`, hash, fan.User.ID, orgID, expiresAt.Add(-time.Hour), expiresAt); err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	exists := func(hash []byte) bool {
+		t.Helper()
+		var n int
+		if err := st.tx.QueryRow(ctx, `SELECT count(*) FROM org_sessions WHERE token_hash = $1`, hash).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+	var expired [][]byte
+	for i := range 5 {
+		expired = append(expired, insert(now.Add(-time.Duration(i+1)*time.Minute)))
+	}
+	atTheEdge := insert(now)
+	later := insert(now.Add(time.Second))
+	valid := insert(now.Add(24 * time.Hour))
+	fanExpired := insertSession(t, st, fan.User.ID, now.Add(-time.Minute))
+
+	cleaner := NewOrgSessionCleaner(st.repo, func() time.Time { return now })
+	cleaner.batchSize = 2
+	result, err := cleaner.DeleteExpired(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, hash := range append(expired, atTheEdge) {
+		if exists(hash) {
+			t.Errorf("expired organizer session %d is still stored", i+1)
+		}
+	}
+	for name, hash := range map[string][]byte{"the one expiring during the run": later, "the valid one": valid} {
+		if !exists(hash) {
+			t.Errorf("%s was deleted", name)
+		}
+	}
+	if !sessionExists(t, st, fanExpired) {
+		t.Error("the organizer cleaner deleted a fan session")
+	}
 	if result != (CleanupResult{Deleted: 6, Batches: 4}) {
 		t.Errorf("result %+v, want 6 deleted in 4 batches", result)
 	}

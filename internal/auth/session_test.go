@@ -35,7 +35,7 @@ var testLifetime = SessionLifetime{Idle: 7 * 24 * time.Hour, Absolute: 30 * 24 *
 // tokens those sessions accept (issued here, but stored nowhere).
 var (
 	testTokenSecret = []byte(strings.Repeat("s", minTokenSecret))
-	testTokens      = tokenSigner{key: testTokenSecret}
+	testTokens      = tokenSigner{key: testTokenSecret, context: tokenTagContext}
 )
 
 // fakeStore is an in-memory sessionStore that behaves like the queries:
@@ -415,7 +415,22 @@ func TestLookupEndsWhenTheSessionVanishesBeforeTheSlide(t *testing.T) {
 	}
 }
 
-func TestDeleteEndsOneSessionAndDeleteAllEveryOne(t *testing.T) {
+// userSessionDeleter is a store that can delete all of a user's sessions:
+// the Repository, or the fake one.
+type userSessionDeleter interface {
+	deleteUser(ctx context.Context, userID int64) ([][]byte, error)
+}
+
+// logOutEverywhere does to one kind of session what Service.LogoutAll does
+// inside its transaction: delete the user's sessions in the store, then
+// mark them deleted in the cache.
+func logOutEverywhere(s *Sessions, store userSessionDeleter, userID int64) error {
+	hashes, err := store.deleteUser(ctx, userID)
+	s.MarkDeleted(ctx, hashes)
+	return err
+}
+
+func TestDeleteEndsOneSessionAndLogOutEverywhereEveryOne(t *testing.T) {
 	var log []string
 	store := newFakeStore(&log)
 	s, _ := newTestSessions(store, nil, testLifetime)
@@ -437,14 +452,14 @@ func TestDeleteEndsOneSessionAndDeleteAllEveryOne(t *testing.T) {
 		t.Errorf("Delete of a malformed token: %v, want nil", err)
 	}
 
-	if err := s.DeleteAll(ctx, 42); err != nil {
+	if err := logOutEverywhere(s, store, 42); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Lookup(ctx, laptop); !errors.Is(err, ErrNoSession) {
-		t.Errorf("after DeleteAll: %v, want ErrNoSession", err)
+		t.Errorf("after log out everywhere: %v, want ErrNoSession", err)
 	}
 	if _, err := s.Lookup(ctx, otherFan); err != nil {
-		t.Errorf("another fan's session after DeleteAll: %v, want untouched", err)
+		t.Errorf("another fan's session after log out everywhere: %v, want untouched", err)
 	}
 }
 
@@ -511,7 +526,7 @@ func TestTokenSignerRefuses(t *testing.T) {
 		b[i] ^= 0x80
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	other := tokenSigner{key: []byte(strings.Repeat("o", minTokenSecret))}
+	other := tokenSigner{key: []byte(strings.Repeat("o", minTokenSecret)), context: tokenTagContext}
 	otherServers, _ := other.newToken(42, t0.Add(testLifetime.Absolute))
 	zeroUser, _ := testTokens.newToken(0, t0.Add(testLifetime.Absolute))
 	negativeUser, _ := testTokens.newToken(-1, t0.Add(testLifetime.Absolute))

@@ -71,7 +71,7 @@ type world struct {
 func newWorld(t *testing.T, tx pgx.Tx, seats int) *world {
 	t.Helper()
 	w := &world{tag: "ord" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)}
-	w.orgID = queryID(t, tx, `INSERT INTO organizations (org_name, org_email, password_hash) VALUES ($1, $1 || '@org.example', 'x') RETURNING org_id`, w.tag)
+	w.orgID = queryID(t, tx, `INSERT INTO organizations (org_name) VALUES ($1) RETURNING org_id`, w.tag)
 	city := queryID(t, tx, `INSERT INTO cities (city_name, country) VALUES ($1, 'Testland') RETURNING city_id`, w.tag)
 	w.venueID = queryID(t, tx, `INSERT INTO venues (venue_name, city_id) VALUES ($1, $2) RETURNING venue_id`, w.tag+" Arena", city)
 	cat := queryID(t, tx, `INSERT INTO categories (category_name) VALUES ($1) RETURNING category_id`, w.tag)

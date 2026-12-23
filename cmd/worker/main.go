@@ -7,7 +7,9 @@
 //     sale setup) of events whose sale opens in the next 15 minutes into
 //     Redis (needs REDIS_URL).
 //   - session-cleanup: every SESSION_CLEANUP_INTERVAL (1h by default),
-//     deletes expired sessions (Postgres only).
+//     deletes expired fan sessions (Postgres only).
+//   - org-session-cleanup: the same for organizer sessions (step 6), a
+//     job of its own, with its own deadline and error log.
 //   - hold-expiry: expires holds past their expiry and frees their
 //     tickets, waking at the next expiry (at least 1 s, at most 30 s
 //     apart); clears the freed sections' cached seat statuses when
@@ -175,6 +177,7 @@ func run() error {
 		}
 	}
 	cleaner := auth.NewSessionCleaner(auth.NewRepository(pool), time.Now)
+	orgCleaner := auth.NewOrgSessionCleaner(auth.NewRepository(pool), time.Now)
 
 	// The jobs.
 	if warmer != nil {
@@ -214,7 +217,15 @@ func run() error {
 
 	wg.Go(func() {
 		jobs.RunEvery(ctx, "session-cleanup", cfg.SessionCleanupInterval, func(ctx context.Context) error {
-			return cleanSessions(ctx, cleaner)
+			return cleanSessions(ctx, "session-cleanup", "sessions", cleaner)
+		})
+	})
+	// Organizer sessions (step 6) in a job of their own: a slow or failing
+	// fan cleanup never uses up their deadline, and each has its own error
+	// line.
+	wg.Go(func() {
+		jobs.RunEvery(ctx, "org-session-cleanup", cfg.SessionCleanupInterval, func(ctx context.Context) error {
+			return cleanSessions(ctx, "org-session-cleanup", "organizer sessions", orgCleaner)
 		})
 	})
 
@@ -356,11 +367,17 @@ type expiredSessionDeleter interface {
 // always logs them at ERROR (a run stopped by the shutdown, at Info: that
 // is expected). Whether the job is alive at all is for a metric later, or
 // RunEvery's own "job started" line, not for this one.
-func cleanSessions(ctx context.Context, cleaner expiredSessionDeleter) error {
+//
+// job is the job's name and kind names the sessions in the log line
+// ("sessions" or "organizer sessions").
+func cleanSessions(ctx context.Context, job, kind string, cleaner expiredSessionDeleter) error {
 	start := time.Now()
 	result, err := cleaner.DeleteExpired(ctx)
+	if err != nil {
+		err = fmt.Errorf("%s: %w", kind, err)
+	}
 	if result.Deleted > 0 {
-		slog.InfoContext(ctx, "expired sessions deleted", "job", "session-cleanup", "deleted", result.Deleted,
+		slog.InfoContext(ctx, "expired "+kind+" deleted", "job", job, "deleted", result.Deleted,
 			"batches", result.Batches, "duration_ms", time.Since(start).Milliseconds(), "finished", err == nil)
 	}
 	return err

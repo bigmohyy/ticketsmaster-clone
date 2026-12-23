@@ -20,6 +20,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/organizer"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/buildinfo"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
@@ -326,6 +327,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Organizer sessions (step 6, D2 A): the same rules, lifetimes, secret,
+	// cache and per-user read cap as the fan sessions, in their own table,
+	// cookie and cache keys, with tokens of their own context.
+	orgSessions, err := auth.NewOrgSessions(authRepo, sessionCache,
+		auth.SessionReadLimit{Limiter: limiter, Rule: cfg.RateLimit.User},
+		auth.SessionLifetime{Idle: cfg.Auth.SessionIdle, Absolute: cfg.Auth.SessionAbsolute}, sessionTokenSecret, time.Now)
+	if err != nil {
+		return err
+	}
+	if err := authService.EnableOrganizerLogin(orgSessions); err != nil {
+		return err
+	}
 
 	srv := &http.Server{
 		Addr: cfg.Addr(),
@@ -358,6 +371,9 @@ func run() error {
 			Webhooks: checkout.NewWebhookHandler(payments, cfg.Payments.WebhookSecret, cfg.RateLimit.WebhookConcurrency),
 			Orders:   orders.NewHandler(orders.NewService(orders.NewRepository(pool))),
 			Sessions: auth.NewMiddleware(sessions),
+			// The organizer side (step 6).
+			OrgSessions: auth.NewOrgMiddleware(orgSessions),
+			Members:     organizer.NewMembersHandler(organizer.NewMembers(organizer.NewRepository(pool), orgSessions)),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or

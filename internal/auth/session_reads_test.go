@@ -133,7 +133,7 @@ func TestReadCapForADeadTokenWithoutACache(t *testing.T) {
 // bucket, so made-up cookies can't fill the limiter either.
 func TestUnsignedTokensNeverReachTheReadCap(t *testing.T) {
 	s, _, _, token, limiter := newCappedTest(t, 3, false)
-	otherServers := unstoredToken(tokenSigner{key: []byte(strings.Repeat("o", minTokenSecret))}, 42)
+	otherServers := unstoredToken(tokenSigner{key: []byte(strings.Repeat("o", minTokenSecret)), context: tokenTagContext}, 42)
 	for _, madeUp := range []string{strings.Repeat("a", tokenLen), flipLastTagBit(t, s.tokens), otherServers, token[:tokenLen-1]} {
 		if _, err := s.Lookup(ctx, madeUp); !errors.Is(err, ErrNoSession) {
 			t.Errorf("err = %v, want ErrNoSession", err)

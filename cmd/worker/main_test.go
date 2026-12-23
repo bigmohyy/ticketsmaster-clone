@@ -53,7 +53,7 @@ func TestCleanSessionsLogging(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
-			err := cleanSessions(context.Background(), tt.fake)
+			err := cleanSessions(context.Background(), "session-cleanup", "sessions", tt.fake)
 			if !errors.Is(err, tt.fake.err) {
 				t.Errorf("err = %v, want %v returned", err, tt.fake.err)
 			}

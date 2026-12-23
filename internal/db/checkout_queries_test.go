@@ -38,7 +38,7 @@ func createHoldFixture(t *testing.T, conn db.DBTX, seats int) holdFixture {
 	ctx := context.Background()
 	tag := "hold" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
 	_, err := conn.Exec(ctx, fmt.Sprintf(`
-INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('%[1]s', '%[1]s@org.example', 'x');
+INSERT INTO organizations (org_name) VALUES ('%[1]s');
 INSERT INTO cities (city_name, country) VALUES ('%[1]s', 'Testland');
 INSERT INTO venues (venue_name, city_id) SELECT '%[1]s', city_id FROM cities WHERE city_name = '%[1]s';
 INSERT INTO categories (category_name) VALUES ('%[1]s');

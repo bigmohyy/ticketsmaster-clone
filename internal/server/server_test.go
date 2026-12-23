@@ -23,6 +23,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/organizer"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
@@ -59,7 +60,8 @@ func testDeps(db Pinger) Deps {
 			Sales:   noEvents{},
 		}, time.Now)),
 	}
-	_, deps.Auth, deps.Sessions = testAuth(nil, roomyReadLimit())
+	_, deps.Auth, deps.Sessions, deps.OrgSessions = testAuth(nil, roomyReadLimit())
+	deps.Members = organizer.NewMembersHandler(organizer.NewMembers(organizer.NewRepository(nil), noMarker{}))
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
 	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil, ratelimit.NewMemoryCeiling(10),
@@ -89,7 +91,7 @@ func roomyReadLimit() auth.SessionReadLimit {
 // conn: nil (no database) for the tests that check routing and middleware
 // only, or a test transaction for the tests that log a fan in. There is no
 // cache Redis, so every session lookup reads Postgres, capped by reads.
-func testAuth(conn auth.Conn, reads auth.SessionReadLimit) (*auth.Service, *auth.Handler, *auth.Middleware) {
+func testAuth(conn auth.Conn, reads auth.SessionReadLimit) (*auth.Service, *auth.Handler, *auth.Middleware, *auth.Middleware) {
 	repo := auth.NewRepository(conn)
 	sessions, err := auth.NewSessions(repo, nil, reads,
 		auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, []byte(strings.Repeat("t", 32)), time.Now)
@@ -102,8 +104,21 @@ func testAuth(conn auth.Conn, reads auth.SessionReadLimit) (*auth.Service, *auth
 	if err != nil {
 		panic(err)
 	}
-	return service, auth.NewHandler(service), auth.NewMiddleware(sessions)
+	orgSessions, err := auth.NewOrgSessions(repo, nil, reads,
+		auth.SessionLifetime{Idle: 2 * time.Hour, Absolute: 2 * time.Hour}, []byte(strings.Repeat("t", 32)), time.Now)
+	if err != nil {
+		panic(err)
+	}
+	if err := service.EnableOrganizerLogin(orgSessions); err != nil {
+		panic(err)
+	}
+	return service, auth.NewHandler(service), auth.NewMiddleware(sessions), auth.NewOrgMiddleware(orgSessions)
 }
+
+// noMarker is an organizer.SessionMarker with no cache.
+type noMarker struct{}
+
+func (noMarker) MarkDeleted(context.Context, [][]byte) {}
 
 // withDB puts auth on a transaction of the test database, rolled back when
 // the test ends (skipped without DATABASE_URL), and returns the service, to
@@ -125,7 +140,7 @@ func withDB(t *testing.T, deps *Deps) (*auth.Service, pgx.Tx) {
 	}
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	var service *auth.Service
-	service, deps.Auth, deps.Sessions = testAuth(tx, roomyReadLimit())
+	service, deps.Auth, deps.Sessions, deps.OrgSessions = testAuth(tx, roomyReadLimit())
 	return service, tx
 }
 
@@ -250,7 +265,7 @@ func TestSessionReadCapThroughTheWholeChain(t *testing.T) {
 	deps.RateLimit.User = ratelimit.Rule{Name: "client_user", Limit: 100, Per: 24 * time.Hour}
 	_, tx := withDB(t, &deps)
 	var service *auth.Service
-	service, deps.Auth, deps.Sessions = testAuth(tx,
+	service, deps.Auth, deps.Sessions, deps.OrgSessions = testAuth(tx,
 		auth.SessionReadLimit{Limiter: deps.Limiter, Rule: ratelimit.Rule{Limit: 2, Per: time.Hour}})
 	fan := signUp(t, service)
 	logs := captureServerLogs(t)

@@ -51,8 +51,7 @@ func testTx(t *testing.T) pgx.Tx {
 // $129.50 with 2 available tickets and 1 held, a VIP release with a presale
 // window, and a release with no tickets at all.
 const fixture = `
-INSERT INTO organizations (org_name, org_email, password_hash)
-  VALUES ('Repo Test Org', 'repo-test@org.example', 'x');
+INSERT INTO organizations (org_name) VALUES ('Repo Test Org');
 INSERT INTO cities (city_name, country) VALUES ('Repo Test City', 'Testland');
 INSERT INTO venues (venue_name, city_id)
   SELECT 'Repo Test Venue', city_id FROM cities WHERE city_name = 'Repo Test City';

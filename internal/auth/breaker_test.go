@@ -106,7 +106,7 @@ func TestSessionsWithTheCacheBreakerOpen(t *testing.T) {
 		o.LookupUser = got.UserID
 		_, o.DeadErr = s.Lookup(ctx, dead)
 		o.DeleteErr = s.Delete(ctx, token)
-		o.DeleteAllErr = s.DeleteAll(ctx, 42)
+		o.DeleteAllErr = logOutEverywhere(s, store, 42)
 		s.MarkDeleted(ctx, [][]byte{hashToken(token), hashToken(other)})
 		o.StoreLeft = len(store.sessions)
 		o.Calls = *log
@@ -282,7 +282,7 @@ func TestLogoutWithTheCacheBreakerOpen(t *testing.T) {
 		marked = append(marked, sessionCacheKey(hashToken(token)))
 	}
 	t.Cleanup(func() { _ = direct.Delete(context.Background(), marked...) })
-	if err := s.DeleteAll(ctx, 42); err != nil {
+	if err := logOutEverywhere(s, store, 42); err != nil {
 		t.Fatalf("log out everywhere: %v", err)
 	}
 	s.MarkDeleted(ctx, [][]byte{hashToken(changed[0]), hashToken(changed[1])})

@@ -297,7 +297,8 @@ func (s *Service) changePassword(ctx context.Context, userID int64, in UpdateMeI
 		// the cost is that those sessions look logged out for up to the
 		// marker's 5 minutes, though Postgres still has them: accepted, an
 		// error there is rare. Even if the fan leaves now, this still runs.
-		s.sessions.MarkDeleted(context.WithoutCancel(ctx), ended)
+		s.sessions.MarkDeleted(context.WithoutCancel(ctx), ended.fan)
+		s.markOrgSessionsDeleted(context.WithoutCancel(ctx), ended.org)
 		if err == nil {
 			return result, nil
 		}
@@ -338,9 +339,11 @@ func (s *Service) changePassword(ctx context.Context, userID int64, in UpdateMeI
 // tab in between isn't checked against it; the rule only keeps passwords
 // from containing the fan's own names, and the fan made both changes. ended
 // holds the hashes of the sessions deleteUser deleted, even when err isn't
-// nil (changePassword marks them).
+// nil (changePassword marks them). The person's organizer sessions, in
+// every organization, end in the same transaction (step 6): the same
+// password logs into both.
 func (s *Service) writePasswordChange(ctx context.Context, userID int64, stored, newHash string,
-	in UpdateMeInput) (result LoggedIn, ended [][]byte, err error) {
+	in UpdateMeInput) (result LoggedIn, ended endedSessions, err error) {
 	err = s.repo.inTx(ctx, func(tx *Repository) error {
 		changed, err := tx.changePassword(ctx, userID, stored, newHash)
 		if err != nil {
@@ -360,7 +363,10 @@ func (s *Service) writePasswordChange(ctx context.Context, userID int64, stored,
 		if err != nil {
 			return err
 		}
-		if ended, err = tx.deleteUser(ctx, userID); err != nil {
+		if ended.fan, err = tx.deleteUser(ctx, userID); err != nil {
+			return err
+		}
+		if ended.org, err = tx.deleteUserOrgSessions(ctx, userID); err != nil {
 			return err
 		}
 		token, session, err := s.sessions.createIn(ctx, tx, userID, newHash)
@@ -422,4 +428,10 @@ func trimmed(p *string) *string {
 	}
 	t := strings.TrimSpace(*p)
 	return &t
+}
+
+// endedSessions are the hashes of the sessions a transaction deleted, fan
+// and organizer, for their cache markers after it.
+type endedSessions struct {
+	fan, org [][]byte
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -12,6 +13,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/orders"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/organizer"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
@@ -78,6 +80,12 @@ type Deps struct {
 	// Sessions finds each request's logged-in fan (LoadSession) and guards
 	// the routes that need one (RequireUser). Required.
 	Sessions *auth.Middleware
+	// OrgSessions finds each organizer request's signed-in member
+	// (LoadSession, on the organizer routes only) and guards those routes
+	// (RequireOrganizer). Required (step 6).
+	OrgSessions *auth.Middleware
+	// Members serves /organizer/members (step 6). Required.
+	Members *organizer.MembersHandler
 }
 
 func New(deps Deps) http.Handler {
@@ -90,6 +98,9 @@ func New(deps Deps) http.Handler {
 	}
 	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Orders == nil || deps.Sessions == nil {
 		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks, Deps.Orders and Deps.Sessions are required") // a wiring bug in main
+	}
+	if deps.OrgSessions == nil || deps.Members == nil {
+		panic("server.New: Deps.OrgSessions and Deps.Members are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()
@@ -135,7 +146,12 @@ func New(deps Deps) http.Handler {
 	// RATE_LIMIT_GLOBAL. It never sets a cookie and never rejects:
 	// RequireUser rejects on protected routes. Before the request timeout:
 	// the lookup has its own 2s deadline.
-	r.Use(deps.Sessions.LoadSession)
+	//
+	// The organizer routes read the organizer cookie instead (step 6, D2
+	// A): one loader per request, chosen by the path, so a fan cookie is
+	// never read on an organizer route nor an organizer cookie on a fan
+	// route, and the user slot is filled once either way.
+	r.Use(loadSessionByPath(deps.Sessions, deps.OrgSessions))
 	// After LoadSession: logged-in fans are limited per user
 	// (RATE_LIMIT_USER), everyone else per IP (RATE_LIMIT_ANONYMOUS).
 	r.Use(httpx.ClientLimit(deps.Limiter, rl.Anonymous, rl.User, notLimited...))
@@ -170,4 +186,22 @@ func handleNotFound(w http.ResponseWriter, r *http.Request) {
 func handleMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteErrorStatus(w, r, http.StatusMethodNotAllowed,
 		"method_not_allowed", "This endpoint does not support the "+r.Method+" method")
+}
+
+// organizerPrefix starts every organizer route.
+const organizerPrefix = "/api/v1/organizer"
+
+// loadSessionByPath runs org's LoadSession on the organizer routes and
+// fan's on every other path.
+func loadSessionByPath(fan, org *auth.Middleware) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		fanNext, orgNext := fan.LoadSession(next), org.LoadSession(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p := r.URL.Path; p == organizerPrefix || strings.HasPrefix(p, organizerPrefix+"/") {
+				orgNext.ServeHTTP(w, r)
+				return
+			}
+			fanNext.ServeHTTP(w, r)
+		})
+	}
 }

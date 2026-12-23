@@ -120,8 +120,8 @@ func TestCachedLookupReadsPostgresOnceThenTheCache(t *testing.T) {
 		t.Errorf("Postgres read %d times, want once", n)
 	}
 	key := sessionCacheKey(hashToken(token))
-	if !strings.HasPrefix(key, "auth:session:v1:") || len(key) != len("auth:session:v1:")+64 {
-		t.Errorf("key %q, want auth:session:v1: and the hash in hex", key)
+	if !strings.HasPrefix(key, "auth:session:v2:") || len(key) != len("auth:session:v2:")+64 {
+		t.Errorf("key %q, want auth:session:v2: and the hash in hex", key)
 	}
 	if cache.ttls[key] != sessionCacheTTL {
 		t.Errorf("cached for %s, want %s", cache.ttls[key], sessionCacheTTL)
@@ -207,7 +207,7 @@ func TestLookupRefusesACachedSessionOfAnotherUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := sessionCacheKey(hashToken(token))
-	cached, ok := decodeCachedSession(cache.data[key])
+	cached, ok := decodeCachedSession(cache.data[key], false)
 	if !ok {
 		t.Fatalf("the cache holds no session after a lookup: %q", cache.data[key])
 	}
@@ -403,12 +403,12 @@ func TestUnreadableCacheEntryFallsBackToPostgres(t *testing.T) {
 // "deleted" marker.
 func TestChangesGoToPostgresFirstThenToTheCache(t *testing.T) {
 	tests := map[string]struct {
-		change     func(s *Sessions, clock *testClock, token string) error
+		change     func(s *Sessions, store *fakeStore, clock *testClock, token string) error
 		want       []string
 		wantMarker bool
 	}{
 		"slide": {
-			func(s *Sessions, clock *testClock, token string) error {
+			func(s *Sessions, _ *fakeStore, clock *testClock, token string) error {
 				clock.advance(2 * time.Hour)
 				_, err := s.Lookup(ctx, token)
 				return err
@@ -416,21 +416,23 @@ func TestChangesGoToPostgresFirstThenToTheCache(t *testing.T) {
 			[]string{"cache.get", "store.slide", "cache.delete"}, false,
 		},
 		"logout": {
-			func(s *Sessions, _ *testClock, token string) error { return s.Delete(ctx, token) },
+			func(s *Sessions, _ *fakeStore, _ *testClock, token string) error { return s.Delete(ctx, token) },
 			[]string{"store.delete", "cache.set"}, true,
 		},
 		"log out everywhere": {
-			func(s *Sessions, _ *testClock, _ string) error { return s.DeleteAll(ctx, 42) },
+			func(s *Sessions, store *fakeStore, _ *testClock, _ string) error {
+				return logOutEverywhere(s, store, 42)
+			},
 			[]string{"store.deleteUser", "cache.set"}, true,
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			s, _, cache, clock, token, log := newCachedTest(t, testLifetime)
+			s, store, cache, clock, token, log := newCachedTest(t, testLifetime)
 			_, _ = s.Lookup(ctx, token) // cached
 			*log = nil
 
-			if err := tt.change(s, clock, token); err != nil {
+			if err := tt.change(s, store, clock, token); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(*log, tt.want) {
@@ -586,13 +588,13 @@ func TestLogoutMarksTheCacheEvenIfTheRequestEnds(t *testing.T) {
 // copy. That lookup started before the logout and may still finish, but
 // its copy must not keep the deleted token working afterwards.
 func TestLateCacheFillCannotUndoALogout(t *testing.T) {
-	for name, logout := range map[string]func(s *Sessions, token string){
-		"logout":             func(s *Sessions, token string) { _ = s.Delete(ctx, token) },
-		"log out everywhere": func(s *Sessions, _ string) { _ = s.DeleteAll(ctx, 42) },
+	for name, logout := range map[string]func(s *Sessions, store *fakeStore, token string){
+		"logout":             func(s *Sessions, _ *fakeStore, token string) { _ = s.Delete(ctx, token) },
+		"log out everywhere": func(s *Sessions, store *fakeStore, _ string) { _ = logOutEverywhere(s, store, 42) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, store, _, _, token, _ := newCachedTest(t, testLifetime)
-			store.afterGet = func() { logout(s, token) } // right after the read
+			store.afterGet = func() { logout(s, store, token) } // right after the read
 
 			if _, err := s.Lookup(ctx, token); err != nil {
 				t.Fatalf("the lookup that raced: %v", err)
@@ -638,7 +640,7 @@ func TestMarkingDeletedHasAShortDeadline(t *testing.T) {
 	newFanSession(t, s, store) // a second device
 	*log = nil
 
-	if err := s.DeleteAll(ctx, 42); err != nil {
+	if err := logOutEverywhere(s, store, 42); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(*log, "cache.setmany") {

@@ -358,7 +358,7 @@ cookie __Host-session=<token>
   → tag check (HMAC, 3.4 D1): not issued here → no session, nothing read
   → the token's own absolute expiry <= now (the service's clock) → no session, nothing read, no marker
   → SHA-256 of the whole token → hash
-  → Redis GET auth:session:v1:<hash hex>
+  → Redis GET auth:session:v2:<hash hex>
        hit  → {user_id, expires_at, absolute_expires_at}, or the "deleted" marker → no session
        miss → the read cap of the token's user (3.4 D14; over it: no read, anonymous, protected routes 429)
             → Postgres: SELECT … WHERE token_hash = $1 AND user_id = <the token's> AND expires_at > now()
@@ -991,6 +991,107 @@ Unit tests with the in-memory provider; database tests for every query; the race
 5. Late and abandoned payments: refunds, the payment-expiry job, the hold expiry aware of pending payments. *(Built 2026-12-17: 5.5d.)*
 6. `internal/orders`: orders and tickets (read-only). *(Built 2026-12-21: 5.5e.)*
 7. Rate limits, docs, the Postman Payments folder, the full run. *(Built 2026-12-21: 5.5f; the full run on the dev database passed. Step 5 complete.)*
+
+# Step 6 design: the organizer side (agreed 2026-12-22)
+
+**Goal:** an organization's staff sign in and set up a whole event through the API (venue, layout, event, releases, seats, sale windows, publish) that a fan can then buy from. The SQL seed stays for development and the Go tests (D18).
+
+## 6.0 Rules for every organizer request
+
+- **"Is it yours?" applies to every ID, in the URL and in the body** (IDOR on referenced IDs, owner's rule 2026-12-22). A failed check answers `404`, the same as the URL. A layout (and through it its venue) must belong to the signed-in organization; `seat_ids` / `section_ids` to the event's layout; a release or window to an event of the organization; `artist_ids` must exist.
+- **Ticket changes lock the tickets in ticket ID order** (`FOR UPDATE`, the order holds use), then check, then change (owner's rule 2026-12-22): seat assignment (D11) and release deletion (D12). A fan's hold committing first makes the organizer's request 409; the organizer committing first makes the fan's claim fail (its `ticket_status = 'available'` and same-release conditions).
+- **One seat, one ticket:** `UNIQUE (event_id, seat_id)` already exists on `tickets`; creating a ticket is `INSERT ... ON CONFLICT DO NOTHING`, then the row is locked, so two organizers assigning one seat at once make one ticket.
+- **Roles (M2):** `owner` (members, and everything a manager does), `manager` (venues, layouts, events, releases, windows, matches), `viewer` (reads only). One role check per endpoint group; too low a role → `403 forbidden_role`.
+- **Every organizer change deletes the affected cache keys after the commit** (decided 2026-11-20), and the event-sales entry is read in one snapshot ("Caching plan").
+- **Who changed what (M5):** `created_by` / `updated_by` (user IDs) on venues, layouts, events, releases, windows and matches.
+
+## 6.1 Decisions (2026-12-22)
+
+| # | Decision |
+|---|---|
+| D1 (B) | **Members.** Staff are people with their own login, linked to organizations with a role. |
+| M1 (A) | A member is a normal **user** (one person, one account and password). `organization_members (org_id, user_id, role)`, primary key `(org_id, user_id)`: one person can belong to many organizations, with a role in each. `organizations.org_email` and `password_hash` are dropped (the organization no longer logs in). |
+| M2 (A) | Roles `owner`, `manager`, `viewer`. An organization always keeps at least one owner. |
+| M3 (A) | Login takes an optional `org_id`: one membership → used; several and none given → `409 organization_required` with the list (`details`); switching organization = logging in again. Each session belongs to one person **and** one organization. |
+| M4 (A) | An owner adds an **existing** user by email with a role. Invitations once emails exist (open item). Removing a member or changing a role ends that person's organizer sessions for the organization in the same transaction. |
+| M5 (A) | `created_by` / `updated_by` columns now. |
+| D2 (A) | A separate `org_sessions` table and cookie `__Host-org-session`, reusing the fan session code (signed tokens, sliding expiry, the Redis cache). |
+| D3 (A) | `go run ./cmd/orgadmin create`: an organization and its first owner (an existing user's email). No public organizer signup. |
+| D4 | Organizer login reuses the fan login's protections (per-IP limit, email + IP lockout, challenge ceiling). **It shares their counters** (owner, 2026-12-22, after M1 made members normal users): one password, one budget of guesses, so the two logins can't double an attacker's attempts. |
+| D5 (B) | **Venues are shared:** a real place is created once and used by every organization. |
+| V1 (A) | Creating a venue that exists → `409 venue_exists` with its `venue_id`. Names compared ignoring case and outer spaces within a city (a new unique index). |
+| V2 (A) | Only the creating organization edits a venue (`venues.created_by_org`). |
+| V3 (A) | **Layouts are not shared:** `layouts.org_id`; only that organization edits it or uses it for events. |
+| D6 (B) | A layout can be edited until any event using it has a ticket. The edit and seat assignment both lock the layout's row first. |
+| D7 (B) | Layouts in a request: row ranges (`{"row": "A", "from": 1, "to": 20, "rating": 3}`) and explicit seats; at most 100,000 seats; body ~2 MiB; one bulk insert. `image_path` a plain field (uploads Phase 4). |
+| D8 (A) | Organizers pick existing cities, subcategories, artists and teams; an event takes `artist_ids`. |
+| D9 (A) | Draft: every field editable. Published: name, times, `ticket_limit`, `high_demand`. Venue and layout locked once the event has any ticket (refused, not moved). Times must still contain the event's matches. |
+| D10 | `events.high_demand`: forces rush holds from the first minute. |
+| D11 (B) | Assign seats by `seat_ids` and/or `section_ids`: all or nothing; seats in the event's layout; a seat without a ticket gets one; an available ticket of another release of the event moves; a held or sold one → `409` with the ticket IDs. Locked per 6.0. |
+| D12 (B) | Delete a release only when none of its tickets is held or sold; its available tickets are deleted (those seats go back to no ticket). Price changes at any time (holds keep their copied price, sales theirs). Type locked once anything sells. |
+| D13 | Windows: add and delete only. A code used by another release → `409 presale_code_taken`; malformed → `400` with the field. Deleting an open window keeps existing holds. Overlapping windows allowed. |
+| D14 (B) | Publishing needs a release with a window **and** a ticket in such a release. |
+| D15 (C′) | Back to draft while the event has **no sales**: its active holds are released in the same transaction (seat cache cleared); `409` while any payment is in progress. Once sold, only cancel (Phase 3). |
+| D16 (A) | Cancelling (with refunds of orders) stays in Phase 3. |
+| D17 | **A per-fan limit per release, `releases.per_fan_limit`** (built at the end of build step 5): see 6.2. |
+| D18 (A) | The SQL seed stays; the Postman Organizer folder builds an event from nothing. |
+
+## 6.2 The per-fan release limit (D17, owner's rules 2026-12-22; built at the end of build step 5, deep review)
+
+- `releases.per_fan_limit`, nullable (null = no limit of its own), for any release type, presale or not.
+- It counts the fan's tickets **in that release**: those in their active hold plus those sold to them. Checked in `POST /holds` and in `PATCH /holds` when it adds tickets, in the same place and under the same lock as `ticket_limit`. Over it → `409 release_limit_reached` (with the release and its limit in `details`).
+- When both are set, `per_fan_limit` ≤ the event's `ticket_limit`. Lowering it keeps existing holds (like `ticket_limit`).
+- Tests: exactly at the limit; over it via POST and via PATCH; other releases unaffected; sold tickets counted.
+
+## 6.4 Build step 1: members and organizer login (built 2026-12-22)
+
+**What's built:**
+- **Migration `20261222120000_organizer_members`:** `organizations.org_email` and `password_hash` dropped; `organization_members (org_id, user_id, member_role)` with roles `owner`/`manager`/`viewer`; `org_sessions` like `sessions` plus `org_id`, with a composite foreign key to the membership (`ON DELETE CASCADE`, so a removed member's sessions go even if the code forgot); `created_by`/`updated_by` on venues, layouts, events, releases, windows and matches (M5).
+- **Sessions of two kinds, one set of rules** (`internal/auth`): `NewOrgSessions` runs the fan session code (signed tokens, sliding, the read cap, the Redis cache with its deleted markers) over the same `auth.Repository` (its organizer methods, adapted to the session store by `orgSessionStore`; merged after review), with its own token signing context (`orgTokenTagContext`: a fan token never verifies as an organizer token, or the reverse, with the same `SESSION_TOKEN_SECRET`), its own cache prefix (`auth:org-session:v1:`) and its own cookie (`__Host-org-session`). A session records the person, the organization and the role (read live with the session).
+- **Login:** `POST /api/v1/organizer/auth/login` takes the person's email and password and an optional `org_id` (M3: one membership → it; several and none → `409 organization_required` with the list; not a member → `403 not_a_member`; none at all → `403 not_an_organizer`). The fan login's checks moved into one function (`authenticate`) that both logins call, so they **share the lockout and the challenge ceiling** (D4). A right password whose organization choice is refused gives its attempt back. `POST /organizer/auth/logout` clears only the organizer cookie.
+- **Which cookie a route reads:** one loader per request, chosen by the path (`loadSessionByPath`): `/api/v1/organizer…` reads only the organizer cookie, every other path only the fan cookie.
+- **Ending sessions:** a password change and log out everywhere also end the person's organizer sessions (every organization); a role change or removal ends that member's sessions for that organization, in the same transaction, then marks them in the cache.
+- **Members** (`internal/organizer`): `GET /organizer/members` (any member), `POST` (owner: an existing account by email and a role; `404 user_not_found`, `409 member_exists`), `PATCH /members/{user_id}` (owner: the role; setting the same role ends nothing), `DELETE /members/{user_id}` (owner). An organization keeps at least one owner (`409 last_owner`); every member write locks the organization's row first, so two owners demoting each other can't leave none. `auth.RequireRole` answers `403 forbidden_role`.
+- **`GET /organizer/me`:** the person, the organization and the role.
+- **`cmd/orgadmin`:** `create -name … -owner EMAIL` and `add-owner -org ID -owner EMAIL` (the account must exist). The seed's two organizations have no members (the seed has no users).
+- **The worker's session-cleanup job** deletes expired organizer sessions too.
+
+**My calls, for review:**
+- **Log out everywhere ends organizer sessions too:** "everywhere" means every session of the account.
+- **Organizer choice refusals refund the attempt but don't reset the counts:** only a session resets them.
+- **The role is read live with the session,** but a role change also ends the sessions (M4), so a cached session never keeps an old role.
+- **The organizer login and the fan login share one per-IP bucket (`RATE_LIMIT_LOGIN`)** (confirmed in review, call 1 = (a)): both routes use the same `Login` rule keyed by IP, so they always shared it; my first report said "a separate bucket per route", which was wrong. The lockout, which guards the password, is shared too.
+- **`404 user_not_found` when an owner adds an email with no account:** it tells the owner whether the email has an account, which signup's `409 email_taken` already tells anyone.
+
+**Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres (all migrations and the seed) with both Redis servers: 22 of 22 packages. New tests: the two token kinds never cross; the login's organization choice in every case; the shared lockout (3 fan + 2 organizer failures lock both logins); refusals refunded; a session needs the membership; removal, role change, password change and log out everywhere end organizer sessions; the members rules and the last owner; two owners demoting each other at once (exactly one succeeds); `cmd/orgadmin`'s `CreateOrganization`; the whole router (cookies never cross routes, roles, logout). Mutations: 12 of 12 caught, each with `-timeout 120s` on the throwaway database (one, the membership check in `CreateOrgSession`, survived at first because the test's organization had no members at all; the test now gives it another member).
+
+**Review of build step 1 (2026-12-22).** Owner decisions: call 1 = (a), one per-IP login bucket for both logins (already so; the report corrected); call 2 = (a), organizer sessions stay cached like the fan ones; #7, the organizer session methods merged into `auth.Repository`.
+- **Log out everywhere is one transaction:** fan and organizer sessions are deleted together, then both kinds are marked in the cache (whatever the outcome, as the password change). A failing organizer delete ends neither; a retry ends both.
+- **`orgadmin add-owner` promotes an existing member** (`Members.MakeOwner`: their organizer sessions for that organization end, as on any role change) and says when the account was already an owner; an unknown `-org` answers `organization_not_found`, a taken name "an organization named … already exists". Every argument is checked before connecting. It passes a no-op `SessionMarker` (no Redis): a promoted member's cached session, with the old lower role, lives at most the cache's 5 minutes.
+- **A removal or role change locks the member's row** (`LockMember`, `FOR UPDATE`) before deleting the sessions, so a login creating a session at that moment either waits and finds no membership, or finishes first and its session is deleted and marked with the others. (The insert's foreign key check on the membership already waits for that lock; `CreateOrgSession`'s `FOR SHARE` keeps it explicit and also guards the `users` row against a password change.)
+- **The login's role comes from the insert:** `CreateOrgSession` returns `member_role` (a CTE with `RETURNING`), and the session and the login's answer use it, not the role the membership list read just before.
+- **Cached organizer entries are checked for their kind:** an organizer entry without an organization or with an unknown role, or a fan entry with either, is unreadable (back to Postgres).
+- **`OrgMe` is in the service,** over a repository method (`organizationName`); no sqlc outside the repository.
+- **Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres (all migrations and the seed) with both Redis servers: 23 of 23 packages (`cmd/orgadmin` now has tests). New tests: log out everywhere's single transaction (on committed data: inside a rolled-back test transaction a split transaction looked atomic, so the first version of the test couldn't catch one); `add-owner` (newcomer, promotion, already an owner, unknown organization or email; a taken name); `run()`'s argument errors (13 cases, no database); a removal racing a login (the login waits on the member's lock, then fails; no session left); a role change and a removal in one organization leaving the other unchanged; a manager's 403 on POST, PATCH and DELETE `/members`; the cache markers of a removal, a password change and log out everywhere (the real organizer `Sessions` over a fake cache); logging in again ends the old organizer session; `NewOrgSessions` signs with the organizer context; the organizer session cleanup (expired go, live stay, batches, fan sessions untouched); cached entries of the wrong kind; the two logins' shared per-IP bucket. Mutations (throwaway Postgres, `-timeout 120s`): 16 of 17 caught. The survivor: `CreateOrgSession` without `FOR SHARE` still passes the race test, because the foreign key check waits for the member's lock on its own (kept, see above).
+
+**Final nits of build step 1 (2026-12-23), committed with it.**
+- **`GET /organizer/members` stays unpaged** (decided): an organization has a handful of members, so the whole list is one small answer, oldest first. Paging can be added later without breaking clients (a `next_cursor` that is simply absent today).
+- The worker cleans fan and organizer sessions in **two jobs** (`session-cleanup`, `org-session-cleanup`), each with its own deadline and error line.
+- `Members.Add` and `ChangeRole` refuse an unknown role themselves (`validation_failed`, `fields.role`), not only the handlers' `Validate`; `MakeOwner` takes no role (always owner).
+- **Packages follow transactions:** `DeleteMemberOrgSessions` moved into the organizer's queries (`organizer_members.sql`) and repository; `organizer.Repository` no longer builds an `auth.Repository`.
+- **The fan session cache prefix is `auth:session:v2:`** (`Session` gained `org_id` and `role`, and the decoder now refuses a fan entry carrying either); old v1 entries are never read again and expire within 5 minutes.
+- **Test hooks in `export_test.go`** (`setHooks`, as checkout): auth's `beforeOrgSessionsDelete` (log out everywhere) and organizer's `afterLock` (removal). `Sessions.DeleteAll` is removed (no production caller since log out everywhere became one transaction; it didn't end organizer sessions), and with it the store interface's `deleteUser` and the cache decorator's: log out everywhere and the password change call `Repository.deleteUser` in their transaction, then `MarkDeleted`. The tests that used `DeleteAll` now do exactly that (`logOutEverywhere`).
+- **Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers, 23 of 23 packages; no mutations this round (nits only).
+
+## 6.3 Build order (paused after each for review)
+
+1. **Members and organizer login:** migration (`organization_members`, `org_sessions`, the old login columns dropped, `created_by`/`updated_by`), `cmd/orgadmin`, login, logout, `GET /organizer/me`, `GET`/`POST`/`PATCH`/`DELETE /organizer/members`, the role checks. *(Built 2026-12-22: 6.4.)*
+2. **Venues (shared) and layouts (per organization, editable until tickets exist).**
+3. **Events:** artists, `high_demand`, field locks, body IDs checked.
+4. **Releases and seats:** the locked assignment and delete.
+5. **Windows, publish, back to draft (C′), cache invalidation; the per-fan release limit (deep review).**
+6. **Matches.**
+7. **Postman Organizer folder, docs, full run.**
 
 # Decided: seat map and availability (2026-11-19)
 

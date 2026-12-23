@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
@@ -24,12 +25,20 @@ const (
 	// overReadCapKey holds the Retry-After (a time.Duration) of a request
 	// whose user was over the session read cap: RequireUser answers 429.
 	overReadCapKey
+	// organizerKey holds the request's Organizer (an organizer session).
+	organizerKey
 )
 
 // Middleware finds the logged-in fan of each request (LoadSession) and
 // guards the routes that need one (RequireUser). See docs/api-design.md 3.4.
 type Middleware struct {
 	sessions *Sessions
+	// cookie is the session cookie this middleware reads: SessionCookie or
+	// OrgSessionCookie.
+	cookie string
+	// org is true for organizer sessions: LoadSession also puts the
+	// Organizer in the context.
+	org bool
 	// lookupFailures logs failed lookups at most every 10 s: during an
 	// outage, every request with a cookie fails the same way.
 	lookupFailures *logging.Throttled
@@ -40,7 +49,19 @@ type Middleware struct {
 
 // NewMiddleware returns the session middleware.
 func NewMiddleware(sessions *Sessions) *Middleware {
-	return &Middleware{sessions: sessions,
+	return newMiddleware(sessions, SessionCookie, false)
+}
+
+// NewOrgMiddleware returns the organizer session middleware (step 6): the
+// same LoadSession reading the organizer cookie, with the person and their
+// organization and role put in the context (OrganizerFrom), and
+// RequireOrganizer / RequireRole guarding the organizer routes.
+func NewOrgMiddleware(sessions *Sessions) *Middleware {
+	return newMiddleware(sessions, OrgSessionCookie, true)
+}
+
+func newMiddleware(sessions *Sessions, cookie string, org bool) *Middleware {
+	return &Middleware{sessions: sessions, cookie: cookie, org: org,
 		lookupFailures: logging.NewThrottled(logging.ThrottleEvery, time.Now), overReadCap: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 }
 
@@ -95,7 +116,7 @@ func NewMiddleware(sessions *Sessions) *Middleware {
 // (lookupTimeout).
 func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := sessionToken(r)
+		token := cookieValue(r, m.cookie)
 		if token == "" {
 			next.ServeHTTP(w, r)
 			return
@@ -123,6 +144,10 @@ func (m *Middleware) LoadSession(next http.Handler) http.Handler {
 		default:
 			ctx := reqctx.WithUserID(r.Context(), session.UserID)
 			ctx = context.WithValue(ctx, tokenHashKey, hashToken(token))
+			if m.org {
+				ctx = context.WithValue(ctx, organizerKey,
+					Organizer{UserID: session.UserID, OrgID: session.OrgID, Role: session.Role})
+			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		}
 	})
@@ -142,18 +167,38 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if failed, _ := r.Context().Value(lookupFailedKey).(bool); failed {
-			w.Header().Set("Retry-After", "5")
-			httpx.WriteErrorStatus(w, r, http.StatusServiceUnavailable, "service_unavailable",
-				"We can't check your login right now. Please try again in a moment.")
-			return
-		}
-		if retryAfter, over := r.Context().Value(overReadCapKey).(time.Duration); over {
-			httpx.WriteRateLimited(w, r, retryAfter)
-			return
-		}
-		httpx.WriteError(w, r, errUnauthenticated)
+		writeNoSession(w, r)
 	})
+}
+
+// RequireOrganizer guards the organizer routes, after LoadSession of an
+// organizer middleware: with an Organizer in the context the request goes
+// on; otherwise the same answers as RequireUser (503, 429 or 401). A fan
+// session is never enough: its cookie isn't read on organizer routes.
+func (m *Middleware) RequireOrganizer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := OrganizerFrom(r.Context()); ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeNoSession(w, r)
+	})
+}
+
+// writeNoSession is the answer to a request without the session its route
+// needs: 503 when the lookup failed, 429 over the read cap, else 401.
+func writeNoSession(w http.ResponseWriter, r *http.Request) {
+	if failed, _ := r.Context().Value(lookupFailedKey).(bool); failed {
+		w.Header().Set("Retry-After", "5")
+		httpx.WriteErrorStatus(w, r, http.StatusServiceUnavailable, "service_unavailable",
+			"We can't check your login right now. Please try again in a moment.")
+		return
+	}
+	if retryAfter, over := r.Context().Value(overReadCapKey).(time.Duration); over {
+		httpx.WriteRateLimited(w, r, retryAfter)
+		return
+	}
+	httpx.WriteError(w, r, errUnauthenticated)
 }
 
 // sessionTokenHash returns the hash of the current request's session token,
@@ -165,4 +210,64 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 func sessionTokenHash(ctx context.Context) (hash []byte, ok bool) {
 	hash, ok = ctx.Value(tokenHashKey).([]byte)
 	return hash, ok
+}
+
+// Organizer is the signed-in organizer of a request: the person, the
+// organization the session is for, and their role in it (step 6, M2-M3).
+type Organizer struct {
+	UserID, OrgID int64
+	Role          string
+}
+
+// The member roles (M2), from the most rights to the fewest.
+const (
+	RoleOwner   = "owner"
+	RoleManager = "manager"
+	RoleViewer  = "viewer"
+)
+
+// roleRank orders the roles: a higher rank has every right of a lower one.
+var roleRank = map[string]int{RoleViewer: 1, RoleManager: 2, RoleOwner: 3}
+
+// ValidRole reports whether role is one of the member roles.
+func ValidRole(role string) bool {
+	_, ok := roleRank[role]
+	return ok
+}
+
+// AtLeast reports whether the organizer's role has min's rights.
+func (o Organizer) AtLeast(min string) bool {
+	return roleRank[o.Role] >= roleRank[min] && roleRank[min] > 0
+}
+
+// OrganizerFrom returns the request's Organizer, put there by an organizer
+// middleware's LoadSession; ok is false without an organizer session.
+func OrganizerFrom(ctx context.Context) (Organizer, bool) {
+	o, ok := ctx.Value(organizerKey).(Organizer)
+	return o, ok
+}
+
+// errRoleTooLow is the answer to a member whose role can't do this.
+var errRoleTooLow = apperr.Forbidden("forbidden_role", "Your role in this organization can't do this.")
+
+// RequireRole guards a route for members with at least min's rights, after
+// RequireOrganizer: 403 forbidden_role otherwise (M2).
+func RequireRole(min string) func(http.Handler) http.Handler {
+	if !ValidRole(min) {
+		panic("auth.RequireRole: unknown role " + min) // a wiring bug
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			o, ok := OrganizerFrom(r.Context())
+			if !ok {
+				writeNoSession(w, r)
+				return
+			}
+			if !o.AtLeast(min) {
+				httpx.WriteError(w, r, errRoleTooLow)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

@@ -84,6 +84,20 @@ type Service struct {
 	challengeTimeout time.Duration
 	challenges       ChallengeVerifier // nil: no challenge can be passed
 	keySecret        []byte
+	// orgSessions are the organizer sessions (step 6), set by
+	// EnableOrganizerLogin; nil until then.
+	orgSessions *Sessions
+	hooks       testHooks // its functions are unset in production
+}
+
+// testHooks are points where a test can make something happen at an exact
+// moment (as checkout's). Its functions are unset in production, and set
+// only from test code (export_test.go).
+type testHooks struct {
+	// beforeOrgSessionsDelete runs inside LogoutAll's transaction, after the
+	// fan delete; an error it returns fails the transaction there (proves
+	// the two deletes are one transaction).
+	beforeOrgSessionsDelete func() error
 }
 
 // LockoutPolicy is how many wrong passwords lock an email + IP out, and
@@ -236,7 +250,7 @@ func (s *Service) Signup(ctx context.Context, in SignupInput, oldToken string) (
 	if err != nil {
 		return LoggedIn{}, err
 	}
-	s.endOldSession(ctx, oldToken)
+	s.endOldSession(ctx, s.sessions, oldToken)
 	return result, nil
 }
 
@@ -313,36 +327,64 @@ func (s *Service) Signup(ctx context.Context, in SignupInput, oldToken string) (
 // email is normalized here too (the request validation already did it):
 // the account looked up and the lockout key must not depend on the caller.
 func (s *Service) Login(ctx context.Context, in LoginInput) (LoggedIn, error) {
+	var out LoggedIn
+	err := s.authenticate(ctx, in, func(account userWithHash, verified string) error {
+		token, session, err := s.sessions.Create(ctx, account.ID, verified)
+		if err != nil {
+			return err
+		}
+		out = LoggedIn{User: account.User, Token: token, Session: session}
+		return nil
+	})
+	if err != nil {
+		return LoggedIn{}, err
+	}
+	s.endOldSession(ctx, s.sessions, in.OldToken)
+	return out, nil
+}
+
+// authenticate is the login's checks, steps 1 to 6 above, shared by the
+// fan login (Login) and the organizer login (OrgLogin, step 6): one
+// password, so one set of counts (D4, decided 2026-12-22: the two logins
+// share the lockout and the challenge ceiling, so they can't double an
+// attacker's guesses). Step 7 is startSession, given the verified account
+// and the password hash it checked: it creates the session of its kind and
+// returns errPasswordChanged if the hash (or, for an organizer, the
+// membership) changed meanwhile, which answers 401. Any error from it
+// refunds the attempts, the password having been right; an apperr from it
+// is the answer (the organizer login's choice of organization). Only when
+// it succeeds are the counts reset.
+func (s *Service) authenticate(ctx context.Context, in LoginInput, startSession func(account userWithHash, verified string) error) error {
 	if passwordTooLong(in.Password) {
-		return LoggedIn{}, errPasswordTooLong() // before any count: it can't be a guess
+		return errPasswordTooLong() // before any count: it can't be a guess
 	}
 	email := normalizeEmail(in.Email)
 	key, emailKey := s.lockoutKey(email, in.Client), s.emailKey(email)
 	seen, err := s.lockout.Peek(ctx, s.lockoutRule, key)
 	if err != nil {
-		return LoggedIn{}, fmt.Errorf("login lockout: %w", err)
+		return fmt.Errorf("login lockout: %w", err)
 	}
 	if seen.Exhausted(s.lockoutRule) {
-		return LoggedIn{}, errLoginLocked(seen.ResetIn) // no Postgres read
+		return errLoginLocked(seen.ResetIn) // no Postgres read
 	}
 	account, err := s.repo.userByEmail(ctx, email)
 	if errors.Is(err, errNoUser) {
 		// The same work as a wrong password, and nothing counted.
 		if err := s.hasher.CheckNoAccount(in.Password); err != nil {
-			return LoggedIn{}, hashingError(err)
+			return hashingError(err)
 		}
-		return LoggedIn{}, errInvalidCredentials
+		return errInvalidCredentials
 	}
 	if err != nil {
-		return LoggedIn{}, err
+		return err
 	}
 
 	attempt, err := s.lockout.Attempt(ctx, s.lockoutRule, key)
 	if err != nil {
-		return LoggedIn{}, fmt.Errorf("login lockout: %w", err)
+		return fmt.Errorf("login lockout: %w", err)
 	}
 	if attempt.Locked(s.lockoutRule) {
-		return LoggedIn{}, errLoginLocked(attempt.ResetIn) // a burst passed the peek together
+		return errLoginLocked(attempt.ResetIn) // a burst passed the peek together
 	}
 	// refund takes back both attempts, for a login that checked no password.
 	refund := func() {
@@ -352,11 +394,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoggedIn, error) {
 	emailAttempt, err := s.ceiling.Attempt(ctx, s.challengeRule, emailKey)
 	if err != nil {
 		s.refund(ctx, s.lockout, s.lockoutRule, key)
-		return LoggedIn{}, fmt.Errorf("login challenge ceiling: %w", err)
+		return fmt.Errorf("login challenge ceiling: %w", err)
 	}
 	if emailAttempt.Locked(s.challengeRule) && !s.challengePassed(ctx, in) {
 		refund()
-		return LoggedIn{}, errChallengeRequired
+		return errChallengeRequired
 	}
 
 	ok, needsRehash, err := s.hasher.Check(in.Password, account.PasswordHash)
@@ -364,27 +406,27 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoggedIn, error) {
 		// No answer (the hasher is busy, or the stored hash is unreadable):
 		// no password was really checked.
 		refund()
-		return LoggedIn{}, hashingError(err)
+		return hashingError(err)
 	}
 	if !ok {
-		return LoggedIn{}, s.loginFailed(ctx, attempt)
+		return s.loginFailed(ctx, attempt)
 	}
 
 	verified := account.PasswordHash
 	if needsRehash {
 		verified = s.rehash(ctx, account, in.Password)
 	}
-	token, session, err := s.sessions.Create(ctx, account.ID, verified)
+	err = startSession(account, verified)
 	if errors.Is(err, errPasswordChanged) {
 		// The password changed between the check and now (or, rarely,
 		// another login re-hashed it: an accepted false 401). Refunded, not
 		// a failure: this password was right a moment ago.
 		refund()
-		return LoggedIn{}, errInvalidCredentials
+		return errInvalidCredentials
 	}
 	if err != nil {
 		refund() // the password was right
-		return LoggedIn{}, fmt.Errorf("login: %w", err)
+		return fmt.Errorf("login: %w", err)
 	}
 
 	// Without the request's cancellation, like refund: a fan who closes the
@@ -398,8 +440,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoggedIn, error) {
 			slog.WarnContext(ctx, "login lockout reset failed", "rule", r.rule.Name, "user_id", account.ID, "error", err)
 		}
 	}
-	s.endOldSession(ctx, in.OldToken)
-	return LoggedIn{User: account.User, Token: token, Session: session}, nil
+	return nil
 }
 
 // challengeVerifyTimeout bounds one challenge check (decided 2026-11-27,
@@ -492,17 +533,44 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 // waits at most its 15 minutes to change the password. A reset here was
 // tried and dropped: a stale cookie still served from the cache could
 // trigger it again and again.
+//
+// It also ends the person's organizer sessions, in every organization
+// (step 6): "everywhere" means every session of the account. Both kinds
+// are deleted in one transaction, so a failure ends neither (the fan can
+// simply try again) instead of leaving organizer sessions alive behind a
+// success-looking fan logout. Like the password change, both kinds are
+// marked in the cache after the transaction, whatever its outcome (see
+// changePassword).
 func (s *Service) LogoutAll(ctx context.Context, userID int64) error {
-	return s.sessions.DeleteAll(ctx, userID)
+	var ended endedSessions
+	err := s.repo.inTx(ctx, func(tx *Repository) error {
+		var err error
+		if ended.fan, err = tx.deleteUser(ctx, userID); err != nil {
+			return err
+		}
+		if h := s.hooks.beforeOrgSessionsDelete; h != nil {
+			if err := h(); err != nil {
+				return err
+			}
+		}
+		ended.org, err = tx.deleteUserOrgSessions(ctx, userID)
+		return err
+	})
+	s.sessions.MarkDeleted(context.WithoutCancel(ctx), ended.fan)
+	s.markOrgSessionsDeleted(context.WithoutCancel(ctx), ended.org)
+	if err != nil {
+		return fmt.Errorf("log out everywhere: %w", err)
+	}
+	return nil
 }
 
 // endOldSession ends the session a browser had before logging in again.
 // It never fails the login: a session it can't end expires by itself.
-func (s *Service) endOldSession(ctx context.Context, oldToken string) {
+func (s *Service) endOldSession(ctx context.Context, sessions *Sessions, oldToken string) {
 	if oldToken == "" {
 		return
 	}
-	if err := s.sessions.Delete(ctx, oldToken); err != nil {
+	if err := sessions.Delete(ctx, oldToken); err != nil {
 		slog.WarnContext(ctx, "ending the previous session failed", "error", err)
 	}
 }

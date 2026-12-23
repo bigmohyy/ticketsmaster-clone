@@ -40,11 +40,22 @@ const deletedMarker = "deleted"
 // SetMany (whose own limit, meant for the worker's bulk writes, is 2 s).
 const markDeletedTimeout = 200 * time.Millisecond
 
-// sessionCacheKey is e.g. "auth:session:v1:3f5a…" (the token's SHA-256 in
+// sessionCacheKey is e.g. "auth:session:v2:3f5a…" (the token's SHA-256 in
 // hex). Bump the version if Session's fields change.
 func sessionCacheKey(tokenHash []byte) string {
-	return "auth:session:v1:" + hex.EncodeToString(tokenHash)
+	return sessionCacheKeyPrefix + hex.EncodeToString(tokenHash)
 }
+
+// sessionCacheKeyPrefix and orgSessionCacheKeyPrefix start the cache keys
+// of fan and organizer sessions: e.g. "auth:org-session:v1:3f5a…". Their
+// own prefixes keep one kind's entry from ever answering for the other.
+// The fan prefix is v2 since step 6 (Session gained org_id and role, and
+// the decoder now refuses a fan entry carrying either): entries written by
+// the old code are simply never read again and expire within 5 minutes.
+const (
+	sessionCacheKeyPrefix    = "auth:session:v2:"
+	orgSessionCacheKeyPrefix = "auth:org-session:v1:"
+)
 
 // cachedSessionStore is a sessionStore that keeps valid sessions in a
 // cache in front of another store (the repository): the decorator pattern,
@@ -83,6 +94,12 @@ func sessionCacheKey(tokenHash []byte) string {
 type cachedSessionStore struct {
 	next  sessionStore
 	cache SessionCache
+	// prefix starts every key: sessionCacheKeyPrefix or
+	// orgSessionCacheKeyPrefix.
+	prefix string
+	// org is true for organizer sessions: an entry must then carry an
+	// organization and a known role to be readable (decodeCachedSession).
+	org bool
 	// readFailures and writeFailures log failed cache reads and writes at
 	// most every 10 s: while Redis is down, every request with a cookie
 	// fails the same way.
@@ -95,9 +112,18 @@ type cachedSessionStore struct {
 }
 
 func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStore {
+	return newCachedSessionStoreFor(next, c, sessionCacheKeyPrefix)
+}
+
+func newCachedSessionStoreFor(next sessionStore, c SessionCache, prefix string) *cachedSessionStore {
 	throttled := func() *logging.Throttled { return logging.NewThrottled(logging.ThrottleEvery, time.Now) }
-	return &cachedSessionStore{next: next, cache: c, readFailures: throttled(), writeFailures: throttled(),
+	return &cachedSessionStore{next: next, cache: c, prefix: prefix, org: prefix == orgSessionCacheKeyPrefix, readFailures: throttled(), writeFailures: throttled(),
 		slideDeleteFailures: throttled(), markerFailures: throttled()}
+}
+
+// key is tokenHash's cache key.
+func (c *cachedSessionStore) key(tokenHash []byte) string {
+	return c.prefix + hex.EncodeToString(tokenHash)
 }
 
 // get returns the cached session if there is one; else it reads it from
@@ -123,7 +149,7 @@ func newCachedSessionStore(next sessionStore, c SessionCache) *cachedSessionStor
 //
 // userID only passes through, to the read cap below.
 func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID int64, now time.Time) (Session, error) {
-	key := sessionCacheKey(tokenHash)
+	key := c.key(tokenHash)
 	b, found, err := c.cache.Get(ctx, key)
 	readFailed := err != nil
 	switch {
@@ -134,7 +160,7 @@ func (c *cachedSessionStore) get(ctx context.Context, tokenHash []byte, userID i
 	case found && string(b) == deletedMarker:
 		return Session{}, ErrNoSession
 	case found:
-		if s, ok := decodeCachedSession(b); ok {
+		if s, ok := decodeCachedSession(b, c.org); ok {
 			if !s.ExpiresAt.After(now) {
 				return Session{}, ErrNoSession
 			}
@@ -181,13 +207,23 @@ func (c *cachedSessionStore) fill(ctx context.Context, key string, value []byte,
 // decodeCachedSession reads a cache entry. Anything that isn't a complete
 // session counts as unreadable, including valid JSON like "null" or "{}":
 // those decode to a zero Session, which would otherwise read as "expired"
-// and log the fan out, instead of falling back to Postgres.
-func decodeCachedSession(b []byte) (Session, bool) {
+// and log the fan out, instead of falling back to Postgres. org says which
+// kind the entry must be: an organizer session needs an organization and a
+// known role (an entry without them would pass RequireOrganizer with no
+// rights, or with a role the code doesn't know); a fan session has
+// neither.
+func decodeCachedSession(b []byte, org bool) (Session, bool) {
 	var s Session
 	if err := json.Unmarshal(b, &s); err != nil {
 		return Session{}, false
 	}
 	if s.UserID <= 0 || s.ExpiresAt.IsZero() || s.AbsoluteExpiresAt.IsZero() {
+		return Session{}, false
+	}
+	if org && (s.OrgID <= 0 || !ValidRole(s.Role)) {
+		return Session{}, false
+	}
+	if !org && (s.OrgID != 0 || s.Role != "") {
 		return Session{}, false
 	}
 	return s, true
@@ -213,7 +249,7 @@ func (c *cachedSessionStore) slide(ctx context.Context, tokenHash []byte, expire
 	got, err := c.next.slide(ctx, tokenHash, expiresAt, now)
 	switch {
 	case err == nil:
-		key := sessionCacheKey(tokenHash)
+		key := c.key(tokenHash)
 		// Past the cache's breaker (decided 2026-12-08): see markDeleted. So
 		// during an outage a slide (once a day per session) waits up to the
 		// call's 200 ms limit.
@@ -236,17 +272,6 @@ func (c *cachedSessionStore) delete(ctx context.Context, tokenHash []byte) (bool
 	}
 	c.markDeleted(ctx, [][]byte{tokenHash})
 	return true, nil
-}
-
-// deleteUser removes every session of the user from next, then marks
-// those it deleted.
-func (c *cachedSessionStore) deleteUser(ctx context.Context, userID int64) ([][]byte, error) {
-	hashes, err := c.next.deleteUser(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	c.markDeleted(ctx, hashes)
-	return hashes, nil
 }
 
 // markDeleted writes deletedMarker for each session, overwriting whatever
@@ -275,11 +300,11 @@ func (c *cachedSessionStore) markDeleted(ctx context.Context, hashes [][]byte) {
 	defer cancel()
 	var err error
 	if len(hashes) == 1 {
-		err = c.cache.Set(ctx, sessionCacheKey(hashes[0]), []byte(deletedMarker), sessionCacheTTL)
+		err = c.cache.Set(ctx, c.key(hashes[0]), []byte(deletedMarker), sessionCacheTTL)
 	} else {
 		markers := make(map[string][]byte, len(hashes))
 		for _, h := range hashes {
-			markers[sessionCacheKey(h)] = []byte(deletedMarker)
+			markers[c.key(h)] = []byte(deletedMarker)
 		}
 		err = c.cache.SetMany(ctx, markers, sessionCacheTTL)
 	}

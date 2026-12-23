@@ -3,6 +3,7 @@ package server
 import (
 	"github.com/go-chi/chi/v5"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 )
 
@@ -40,6 +41,27 @@ func registerRoutes(r chi.Router, deps Deps) {
 			r.Group(func(r chi.Router) {
 				r.Use(deps.Sessions.RequireUser)
 				r.Post("/logout-all", deps.Auth.LogoutAll)
+			})
+		})
+
+		// The organizer side (docs/api-design.md "Step 6 design"). Its own
+		// cookie and sessions (loadSessionByPath); login has the fan login's
+		// per-IP limit, and shares its lockout counts (D4).
+		r.Route("/organizer", func(r chi.Router) {
+			r.With(httpx.RateLimit(deps.Limiter, deps.RateLimit.Login, httpx.ByIP)).Post("/auth/login", deps.Auth.OrgLogin)
+			r.Post("/auth/logout", deps.Auth.OrgLogout)
+
+			r.Group(func(r chi.Router) {
+				r.Use(deps.OrgSessions.RequireOrganizer)
+				r.Get("/me", deps.Auth.OrgMe)
+				r.Get("/members", deps.Members.List)
+				// Members are managed by owners only (M2).
+				r.Group(func(r chi.Router) {
+					r.Use(auth.RequireRole(auth.RoleOwner))
+					r.Post("/members", deps.Members.Add)
+					r.Patch("/members/{user_id}", deps.Members.ChangeRole)
+					r.Delete("/members/{user_id}", deps.Members.Remove)
+				})
 			})
 		})
 

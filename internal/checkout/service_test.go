@@ -111,7 +111,7 @@ func newFixtureTagged(t *testing.T, conn db.DBTX, tag string, seats int) fixture
 	t.Helper()
 	ctx := context.Background()
 	_, err := conn.Exec(ctx, fmt.Sprintf(`
-INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('%[1]s', '%[1]s@org.example', 'x');
+INSERT INTO organizations (org_name) VALUES ('%[1]s');
 INSERT INTO cities (city_name, country) VALUES ('%[1]s', 'Testland');
 INSERT INTO venues (venue_name, city_id) SELECT '%[1]s', city_id FROM cities WHERE city_name = '%[1]s';
 INSERT INTO categories (category_name) VALUES ('%[1]s');

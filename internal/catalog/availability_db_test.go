@@ -36,7 +36,7 @@ var availNow = time.Date(2029, 5, 3, 12, 0, 0, 0, time.UTC)
 // Buyable now: S1A1 (10000), S1A2 (20000 presale), S2A1 (30000), S2A2
 // (10000), S2A3 (20000 presale). Ticket IDs follow that seat order.
 const availFixture = `
-INSERT INTO organizations (org_name, org_email, password_hash) VALUES ('Avail Org', 'avail@org.example', 'x');
+INSERT INTO organizations (org_name) VALUES ('Avail Org');
 INSERT INTO cities (city_name, country) VALUES ('Avail City', 'Testland');
 INSERT INTO venues (venue_name, city_id) SELECT 'Avail Venue', city_id FROM cities WHERE city_name = 'Avail City';
 INSERT INTO categories (category_name) VALUES ('Avail Category');

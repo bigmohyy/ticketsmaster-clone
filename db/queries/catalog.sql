@@ -117,16 +117,23 @@ ORDER BY
   r.release_id;
 
 -- name: GetLayout :one
--- GetLayout returns one layout (a seating configuration of a venue).
+-- GetLayout returns one layout (a seating configuration of a venue). public
+-- says whether fans may see it: an event fans can see (not a draft) uses it
+-- (docs/api-design.md 6.5, decision 5). Organizers read their own layouts
+-- whatever it says.
 SELECT
-  layout_id,
-  venue_id,
-  layout_name,
-  image_path
+  l.layout_id,
+  l.venue_id,
+  l.layout_name,
+  l.image_path,
+  EXISTS (
+    SELECT 1 FROM events e
+    WHERE e.layout_id = l.layout_id AND e.event_status <> 'draft'
+  ) AS public
 FROM
-  layouts
+  layouts l
 WHERE
-  layout_id = $1;
+  l.layout_id = $1;
 
 -- name: ListLayoutSeats :many
 -- ListLayoutSeats returns every seat of a layout, one row per seat, sorted

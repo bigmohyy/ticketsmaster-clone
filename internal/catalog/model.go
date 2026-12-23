@@ -120,6 +120,9 @@ type Layout struct {
 	Name      string
 	ImagePath string // object-storage key of the map image
 	Sections  []LayoutSection
+	// Public says whether fans may see the layout: an event fans can see
+	// (not a draft) uses it. Organizers read their own whatever it says.
+	Public bool
 }
 
 // LayoutSection is one section of a layout and its rows.

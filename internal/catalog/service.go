@@ -21,7 +21,8 @@ type EventReader interface {
 	EventData(ctx context.Context, eventID int64) (EventData, error)
 }
 
-// LayoutReader loads layouts.
+// LayoutReader loads layouts: with their seats when fans may see them
+// (Layout.Public), possibly without when they may not.
 type LayoutReader interface {
 	Layout(ctx context.Context, layoutID int64) (Layout, error)
 }
@@ -75,10 +76,20 @@ func NewService(src Sources, now func() time.Time) *Service {
 	return &Service{src: src, now: now}
 }
 
-// Layout returns a layout with all its sections and seats. Layouts are
-// public: they are the venue's map, the same for every event using them.
+// Layout returns a layout with all its sections and seats, the same for
+// every event using it. Only a layout an event fans can see uses is
+// returned; any other answers not found (6.5, decision 5).
 func (s *Service) Layout(ctx context.Context, layoutID int64) (Layout, error) {
-	return s.src.Layouts.Layout(ctx, layoutID)
+	layout, err := s.src.Layouts.Layout(ctx, layoutID)
+	if err != nil {
+		return Layout{}, err
+	}
+	if !layout.Public {
+		// No event fans can see uses it (a draft's, or not used yet): the
+		// same answer as a layout that doesn't exist (6.5, decision 5).
+		return Layout{}, errLayoutNotFound
+	}
+	return layout, nil
 }
 
 // SectionPage returns every seat of one section of an event, in map order,

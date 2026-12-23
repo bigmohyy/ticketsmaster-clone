@@ -14,6 +14,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,8 +59,8 @@ INSERT INTO venues (venue_name, city_id)
 INSERT INTO categories (category_name) VALUES ('Repo Test Category');
 INSERT INTO subcategories (category_id, subcategory_name)
   SELECT category_id, 'Repo Test Sub' FROM categories WHERE category_name = 'Repo Test Category';
-INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, 'Repo Test Layout', 'x.png' FROM venues WHERE venue_name = 'Repo Test Venue';
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Repo Test Org'), venue_id, 'Repo Test Layout', 'x.png' FROM venues WHERE venue_name = 'Repo Test Venue';
 INSERT INTO sections (layout_id, section_name)
   SELECT layout_id, 'S' FROM layouts WHERE layout_name = 'Repo Test Layout';
 INSERT INTO seats (section_id, row_label, seat_number)
@@ -186,8 +187,8 @@ func TestEventStockCountsOnlySeatsInTheLayout(t *testing.T) {
 	// Another layout of the same venue, with one seat, and an available
 	// Standard ticket on it.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO layouts (venue_id, layout_name, image_path)
-		  SELECT venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
+		INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+		  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Repo Test Org'), venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
 		INSERT INTO sections (layout_id, section_name)
 		  SELECT layout_id, 'Elsewhere' FROM layouts WHERE layout_name = 'Repo Other Layout';
 		INSERT INTO seats (section_id, row_label, seat_number)
@@ -221,8 +222,9 @@ const layoutFixture = `
 INSERT INTO cities (city_name, country) VALUES ('Layout Test City', 'Testland');
 INSERT INTO venues (venue_name, city_id)
   SELECT 'Layout Test Venue', city_id FROM cities WHERE city_name = 'Layout Test City';
-INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, 'Layout Test', 'layouts/test.png' FROM venues WHERE venue_name = 'Layout Test Venue';
+INSERT INTO organizations (org_name) VALUES ('Layout Test Org');
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Layout Test Org'), venue_id, 'Layout Test', 'layouts/test.png' FROM venues WHERE venue_name = 'Layout Test Venue';
 INSERT INTO sections (layout_id, section_name)
   SELECT layout_id, s FROM layouts, (VALUES ('Main'), ('Box')) AS x (s)
   WHERE layout_name = 'Layout Test';
@@ -244,9 +246,11 @@ func TestLayoutGroupsSeatsInMapOrder(t *testing.T) {
 		t.Fatalf("find layout: %v", err)
 	}
 
-	l, err := catalog.NewRepository(tx).Layout(ctx, layoutID)
+	// No event uses the fixture's layout, so fans' Layout would return it
+	// without seats: read it the organizer's way.
+	l, err := catalog.NewRepository(tx).LayoutForOrganizer(ctx, layoutID)
 	if err != nil {
-		t.Fatalf("Layout: %v", err)
+		t.Fatalf("LayoutForOrganizer: %v", err)
 	}
 
 	if l.Name != "Layout Test" || l.ImagePath != "layouts/test.png" {
@@ -280,6 +284,84 @@ func TestLayoutGroupsSeatsInMapOrder(t *testing.T) {
 	}
 }
 
+// Public says whether fans may see the layout: an event fans can see (not
+// a draft) uses it (6.5, decision 5).
+func TestLayoutPublicFollowsItsEvents(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	if _, err := tx.Exec(ctx, layoutFixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var layoutID, venueID, orgID, subID int64
+	if err := tx.QueryRow(ctx, `SELECT layout_id, venue_id, org_id FROM layouts WHERE layout_name = 'Layout Test'`).Scan(&layoutID, &venueID, &orgID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `WITH c AS (INSERT INTO categories (category_name) VALUES ('Layout Test Cat') RETURNING category_id)
+		INSERT INTO subcategories (category_id, subcategory_name) SELECT category_id, 'Layout Test Sub' FROM c RETURNING subcategory_id`).Scan(&subID); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingConn{Conn: tx}
+	repo := catalog.NewRepository(rec)
+	public := func() bool {
+		t.Helper()
+		rec.queries = nil
+		l, err := repo.Layout(ctx, layoutID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The seats are loaded only for fans' eyes: a hidden layout's 404
+		// never runs the seat query (100,000 rows for a stadium).
+		if ran := rec.ran("ListLayoutSeats"); ran != l.Public || (len(l.Sections) > 0) != l.Public {
+			t.Errorf("public %v: seat query ran %v, %d sections", l.Public, ran, len(l.Sections))
+		}
+		return l.Public
+	}
+	addEvent := func(status string) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, `INSERT INTO events (org_id, venue_id, layout_id, subcategory_id, event_name, event_status, ticket_limit, starts_at, ends_at)
+			VALUES ($1, $2, $3, $4, $5, $5, 4, now(), now() + interval '1 hour')`, orgID, venueID, layoutID, subID, status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if public() {
+		t.Error("a layout no event uses is public")
+	}
+	// Its organization reads it with every seat all the same.
+	if l, err := repo.LayoutForOrganizer(ctx, layoutID); err != nil || l.Public || len(l.Sections) == 0 {
+		t.Errorf("LayoutForOrganizer of a hidden layout: public %v, %d sections, %v", l.Public, len(l.Sections), err)
+	}
+	addEvent("draft")
+	if public() {
+		t.Error("a layout only a draft uses is public")
+	}
+	addEvent("cancelled") // a cancelled event's page is still shown
+	if !public() {
+		t.Error("a layout a cancelled event uses is hidden")
+	}
+}
+
+// recordingConn records the sqlc queries (by name) run through Query.
+type recordingConn struct {
+	catalog.Conn
+	queries []string
+}
+
+func (c *recordingConn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c.queries = append(c.queries, sql)
+	return c.Conn.Query(ctx, sql, args...)
+}
+
+// ran says whether the sqlc query of that name ran (sqlc starts each
+// query's text with "-- name: <Name> ").
+func (c *recordingConn) ran(name string) bool {
+	for _, q := range c.queries {
+		if strings.HasPrefix(q, "-- name: "+name+" ") {
+			return true
+		}
+	}
+	return false
+}
+
 func TestLayoutNotFound(t *testing.T) {
 	tx := testTx(t)
 
@@ -304,9 +386,12 @@ func TestLayoutSectionMatchesTheWholeLayout(t *testing.T) {
 	}
 	repo := catalog.NewRepository(tx)
 
-	layout, err := repo.Layout(ctx, layoutID)
+	layout, err := repo.LayoutForOrganizer(ctx, layoutID) // hidden: no event uses it
 	if err != nil {
-		t.Fatalf("Layout: %v", err)
+		t.Fatalf("LayoutForOrganizer: %v", err)
+	}
+	if len(layout.Sections) == 0 {
+		t.Fatal("the fixture's layout has no sections")
 	}
 	for _, want := range layout.Sections {
 		got, err := repo.LayoutSection(ctx, layoutID, want.ID)
@@ -511,8 +596,8 @@ func TestEventPageAllHeld(t *testing.T) {
 	// Move every ticket's seat outside the event's layout: they no longer
 	// count, held, sold or not.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO layouts (venue_id, layout_name, image_path)
-		  SELECT venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
+		INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+		  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Repo Test Org'), venue_id, 'Repo Other Layout', 'y.png' FROM venues WHERE venue_name = 'Repo Test Venue';
 		UPDATE sections SET layout_id = (SELECT layout_id FROM layouts WHERE layout_name = 'Repo Other Layout')
 		WHERE section_id IN (SELECT st.section_id FROM tickets t JOIN seats st USING (seat_id)
 		                     JOIN events e USING (event_id) WHERE e.event_name = 'Repo Test Event');

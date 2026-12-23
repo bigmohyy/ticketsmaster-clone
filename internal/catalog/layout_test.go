@@ -128,7 +128,7 @@ func rating(n int) *int { return &n }
 // testLayout is a small layout: one section, two rows, a seat with no rating.
 func testLayout() Layout {
 	return Layout{
-		ID: 1, VenueID: 1, Name: "Concert - End Stage", ImagePath: "layouts/x.png",
+		ID: 1, VenueID: 1, Name: "Concert - End Stage", ImagePath: "layouts/x.png", Public: true,
 		Sections: []LayoutSection{{
 			ID: 1, Name: "Floor",
 			Rows: []LayoutRow{
@@ -227,5 +227,16 @@ func TestGetLayoutAnswers304ToAnUpToDateClient(t *testing.T) {
 	again := serveLayout(t, &fakeStore{layout: testLayout()}, "/layouts/1", etag)
 	if again.Code != http.StatusNotModified || again.Body.Len() != 0 {
 		t.Errorf("got %d with %d bytes, want 304 with no body", again.Code, again.Body.Len())
+	}
+}
+
+// A layout no event fans can see uses (a draft's, or unused) answers 404,
+// like a missing one (docs/api-design.md 6.5, decision 5).
+func TestGetLayoutHidesALayoutFansCantSee(t *testing.T) {
+	hidden := testLayout()
+	hidden.Public = false
+	rec := serveLayout(t, &fakeStore{layout: hidden}, "/layouts/1", "")
+	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "layout_not_found" {
+		t.Errorf("got %d %s, want 404 layout_not_found", rec.Code, rec.Body.String())
 	}
 }

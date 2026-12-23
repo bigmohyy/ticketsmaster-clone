@@ -62,6 +62,8 @@ func testDeps(db Pinger) Deps {
 	}
 	_, deps.Auth, deps.Sessions, deps.OrgSessions = testAuth(nil, roomyReadLimit())
 	deps.Members = organizer.NewMembersHandler(organizer.NewMembers(organizer.NewRepository(nil), noMarker{}))
+	deps.Venues = organizer.NewVenuesHandler(organizer.NewVenues(organizer.NewRepository(nil)))
+	deps.Layouts = organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(nil), noLayouts{}, nil))
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
 	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil, ratelimit.NewMemoryCeiling(10),
@@ -507,10 +509,14 @@ func (noEvents) EventSales(context.Context, int64) (catalog.EventSales, error) {
 	return catalog.EventSales{}, apperr.NotFound("event_not_found", "This event doesn't exist")
 }
 
-// noLayouts is a LayoutReader with no layouts at all.
+// noLayouts is a catalog and organizer LayoutReader with no layouts at all.
 type noLayouts struct{}
 
 func (noLayouts) Layout(context.Context, int64) (catalog.Layout, error) {
+	return catalog.Layout{}, apperr.NotFound("layout_not_found", "This layout doesn't exist")
+}
+
+func (noLayouts) LayoutForOrganizer(context.Context, int64) (catalog.Layout, error) {
 	return catalog.Layout{}, apperr.NotFound("layout_not_found", "This layout doesn't exist")
 }
 

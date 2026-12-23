@@ -220,9 +220,22 @@ func (r *Repository) SectionTickets(ctx context.Context, eventID, sectionID int6
 	return tickets, nil
 }
 
-// Layout loads a layout with every section, row and seat. A missing layout
-// returns an apperr NotFound error.
+// Layout loads a layout for fans: with every section, row and seat when
+// fans may see it (Layout.Public), and without any seat when they may not,
+// so a hidden layout's 404 never runs the seat query (a stadium's is
+// 100,000 rows). A missing layout returns an apperr NotFound error.
 func (r *Repository) Layout(ctx context.Context, layoutID int64) (Layout, error) {
+	return r.layout(ctx, layoutID, false)
+}
+
+// LayoutForOrganizer loads a layout with every seat whether or not fans may
+// see it: its organization's own read (the caller checks the ownership).
+func (r *Repository) LayoutForOrganizer(ctx context.Context, layoutID int64) (Layout, error) {
+	return r.layout(ctx, layoutID, true)
+}
+
+// layout loads a layout, its seats only when fans may see it or always.
+func (r *Repository) layout(ctx context.Context, layoutID int64, always bool) (Layout, error) {
 	row, err := r.q.GetLayout(ctx, layoutID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Layout{}, errLayoutNotFound
@@ -230,19 +243,22 @@ func (r *Repository) Layout(ctx context.Context, layoutID int64) (Layout, error)
 	if err != nil {
 		return Layout{}, fmt.Errorf("get layout %d: %w", layoutID, err)
 	}
-
-	seats, err := r.q.ListLayoutSeats(ctx, layoutID)
-	if err != nil {
-		return Layout{}, fmt.Errorf("list seats of layout %d: %w", layoutID, err)
-	}
-
-	return Layout{
+	layout := Layout{
 		ID:        row.LayoutID,
 		VenueID:   row.VenueID,
 		Name:      row.LayoutName,
 		ImagePath: row.ImagePath,
-		Sections:  groupSections(seats),
-	}, nil
+		Public:    row.Public,
+	}
+	if !row.Public && !always {
+		return layout, nil
+	}
+	seats, err := r.q.ListLayoutSeats(ctx, layoutID)
+	if err != nil {
+		return Layout{}, fmt.Errorf("list seats of layout %d: %w", layoutID, err)
+	}
+	layout.Sections = groupSections(seats)
+	return layout, nil
 }
 
 // LayoutSection loads one section of a layout with its rows and seats. A

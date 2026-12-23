@@ -55,6 +55,25 @@ func registerRoutes(r chi.Router, deps Deps) {
 				r.Use(deps.OrgSessions.RequireOrganizer)
 				r.Get("/me", deps.Auth.OrgMe)
 				r.Get("/members", deps.Members.List)
+				// Venues (shared) and layouts (the organization's own):
+				// every member reads (6.5).
+				r.Get("/venues", deps.Venues.List)
+				r.Get("/venues/{venue_id}", deps.Venues.Get)
+				r.Get("/venues/{venue_id}/layouts", deps.Layouts.ListForVenue)
+				r.Get("/layouts/{layout_id}", deps.Layouts.Get)
+				// Managers and owners change them (M2). Creating and
+				// replacing a layout, up to 100,000 seats each, share one
+				// per-user bucket (RATE_LIMIT_LAYOUTS, 6.5 decision 6).
+				r.Group(func(r chi.Router) {
+					r.Use(auth.RequireRole(auth.RoleManager))
+					layoutWrites := httpx.RateLimit(deps.Limiter, deps.RateLimit.Layouts, httpx.ByUser)
+					r.Post("/venues", deps.Venues.Create)
+					r.Patch("/venues/{venue_id}", deps.Venues.Update)
+					r.With(layoutWrites).Post("/venues/{venue_id}/layouts", deps.Layouts.Create)
+					r.Patch("/layouts/{layout_id}", deps.Layouts.Update)
+					r.With(layoutWrites).Put("/layouts/{layout_id}/sections", deps.Layouts.ReplaceSections)
+					r.Delete("/layouts/{layout_id}", deps.Layouts.Delete)
+				})
 				// Members are managed by owners only (M2).
 				r.Group(func(r chi.Router) {
 					r.Use(auth.RequireRole(auth.RoleOwner))

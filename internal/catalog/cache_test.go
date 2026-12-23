@@ -220,9 +220,9 @@ func TestRefreshFailsWhenTheDatabaseDoes(t *testing.T) {
 
 func TestCacheKeys(t *testing.T) {
 	tests := map[string]string{
-		layoutCacheKey(1):            "catalog:layout:v1:1",
+		layoutCacheKey(1):            "catalog:layout:v2:1",
 		layoutSectionCacheKey(1, 2):  "catalog:layout-section:v1:1:2",
-		layoutWarmMarkerKey(1):       "catalog:layout-warm:v1-v1:1",
+		layoutWarmMarkerKey(1):       "catalog:layout-warm:v2-v1:1",
 		eventSalesCacheKey(1):        "catalog:event-sales:v2:1",
 		sectionTicketsCacheKey(1, 2): "catalog:section-tickets:v1:1:2",
 	}
@@ -305,5 +305,26 @@ func TestRefreshLayoutWritesNoMarkerAfterAFailedWrite(t *testing.T) {
 	}
 	if _, ok := c.data[layoutWarmMarkerKey(1)]; ok {
 		t.Error("the marker was written although the entries may not all have been")
+	}
+}
+
+// A layout fans can't see is never cached (it must not stay hidden once
+// its event is published), and RefreshLayout doesn't warm it.
+func TestCachedStoreNeverCachesAHiddenLayout(t *testing.T) {
+	hidden := testLayout()
+	hidden.Public = false
+	store := &fakeStore{layout: hidden}
+	c := newFakeCache()
+	cached := NewCachedStore(store, c)
+	for range 2 {
+		if _, err := cached.Layout(context.Background(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.calls["Layout"] != 2 || len(c.data) != 0 {
+		t.Errorf("database reads %d, cache %v; want 2 reads and nothing cached", store.calls["Layout"], c.data)
+	}
+	if err := cached.RefreshLayout(context.Background(), 1); err != nil || len(c.data) != 0 {
+		t.Errorf("RefreshLayout: %v, cache %v; want nothing written", err, c.data)
 	}
 }

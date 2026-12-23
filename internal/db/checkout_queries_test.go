@@ -44,8 +44,8 @@ INSERT INTO venues (venue_name, city_id) SELECT '%[1]s', city_id FROM cities WHE
 INSERT INTO categories (category_name) VALUES ('%[1]s');
 INSERT INTO subcategories (category_id, subcategory_name)
   SELECT category_id, '%[1]s' FROM categories WHERE category_name = '%[1]s';
-INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, '%[1]s', 'x.png' FROM venues WHERE venue_name = '%[1]s';
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT (SELECT org_id FROM organizations WHERE org_name = '%[1]s'), venue_id, '%[1]s', 'x.png' FROM venues WHERE venue_name = '%[1]s';
 INSERT INTO sections (layout_id, section_name) SELECT layout_id, 'S' FROM layouts WHERE layout_name = '%[1]s';
 INSERT INTO seats (section_id, row_label, seat_number)
   SELECT s.section_id, 'A', n::text FROM sections s JOIN layouts l USING (layout_id), generate_series(1, %[2]d) n

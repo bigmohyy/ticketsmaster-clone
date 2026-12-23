@@ -42,8 +42,8 @@ INSERT INTO venues (venue_name, city_id) SELECT 'Avail Venue', city_id FROM citi
 INSERT INTO categories (category_name) VALUES ('Avail Category');
 INSERT INTO subcategories (category_id, subcategory_name)
   SELECT category_id, 'Avail Sub' FROM categories WHERE category_name = 'Avail Category';
-INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, 'Avail Layout', 'x.png' FROM venues WHERE venue_name = 'Avail Venue';
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Avail Org'), venue_id, 'Avail Layout', 'x.png' FROM venues WHERE venue_name = 'Avail Venue';
 INSERT INTO sections (layout_id, section_name)
   SELECT layout_id, s FROM layouts, (VALUES ('S1'), ('S2'), ('S3')) AS x (s) WHERE layout_name = 'Avail Layout';
 INSERT INTO seats (section_id, row_label, seat_number, seat_rating)
@@ -602,8 +602,8 @@ func TestTicketsOutsideTheEventsLayoutAreIgnored(t *testing.T) {
 	// A second layout at the same venue, with one seat, and a ticket for
 	// this event on that seat, in a release that is on sale now.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO layouts (venue_id, layout_name, image_path)
-		  SELECT venue_id, 'Avail Other Layout', 'y.png' FROM venues WHERE venue_name = 'Avail Venue';
+		INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+		  SELECT (SELECT org_id FROM organizations WHERE org_name = 'Avail Org'), venue_id, 'Avail Other Layout', 'y.png' FROM venues WHERE venue_name = 'Avail Venue';
 		INSERT INTO sections (layout_id, section_name)
 		  SELECT layout_id, 'OTHER' FROM layouts WHERE layout_name = 'Avail Other Layout';
 		INSERT INTO seats (section_id, row_label, seat_number)

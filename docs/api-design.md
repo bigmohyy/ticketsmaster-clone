@@ -207,13 +207,17 @@ Every organizer request checks that the resource belongs to the signed-in organi
 
 | Method | Path | Purpose | Phase |
 |---|---|---|---|
-| GET | `/api/v1/organizer/venues` | My venues | 1 |
-| POST | `/api/v1/organizer/venues` | Create a venue | 1 |
-| GET | `/api/v1/organizer/venues/{venue_id}` | One venue | 1 |
-| PATCH | `/api/v1/organizer/venues/{venue_id}` | Edit a venue | 1 |
+| GET | `/api/v1/organizer/venues` | Every venue (shared, D5), by name; `q`, `city_id`, cursor paging; `editable` per venue (built ✓, 6.5) | 1 |
+| POST | `/api/v1/organizer/venues` | Create a venue; `409 venue_exists` with its ID (built ✓) | 1 |
+| GET | `/api/v1/organizer/venues/{venue_id}` | One venue (built ✓) | 1 |
+| PATCH | `/api/v1/organizer/venues/{venue_id}` | Edit a venue your organization created; others `403 venue_not_editable` (built ✓) | 1 |
 | DELETE | `/api/v1/organizer/venues/{venue_id}` | Archive, or `409` if events reference it | 3 |
-| GET | `/api/v1/organizer/venues/{venue_id}/layouts` | The venue's layouts | 1 |
-| POST | `/api/v1/organizer/venues/{venue_id}/layouts` | Create a layout with its sections and seats | 1 |
+| GET | `/api/v1/organizer/venues/{venue_id}/layouts` | Your organization's layouts at the venue (built ✓) | 1 |
+| POST | `/api/v1/organizer/venues/{venue_id}/layouts` | Create a layout with its sections and seats (built ✓) | 1 |
+| GET | `/api/v1/organizer/layouts/{layout_id}` | One of your layouts, every seat (built ✓) | 1 |
+| PATCH | `/api/v1/organizer/layouts/{layout_id}` | Rename, change the image, any time (built ✓) | 1 |
+| PUT | `/api/v1/organizer/layouts/{layout_id}/sections` | Replace every section and seat while no event using it has a ticket (`409 layout_has_tickets`) or is published (`409 layout_published`) (built ✓) | 1 |
+| DELETE | `/api/v1/organizer/layouts/{layout_id}` | Delete a layout no event uses (built ✓) | 1 |
 
 ## Events
 
@@ -1022,7 +1026,7 @@ Unit tests with the in-memory provider; database tests for every query; the race
 | V1 (A) | Creating a venue that exists → `409 venue_exists` with its `venue_id`. Names compared ignoring case and outer spaces within a city (a new unique index). |
 | V2 (A) | Only the creating organization edits a venue (`venues.created_by_org`). |
 | V3 (A) | **Layouts are not shared:** `layouts.org_id`; only that organization edits it or uses it for events. |
-| D6 (B) | A layout can be edited until any event using it has a ticket. The edit and seat assignment both lock the layout's row first. |
+| D6 (B) | A layout can be edited until any event using it has a ticket, **or is published** (revised 2026-12-23, the review of build step 2: fans may be looking at its seat map, cached 24 h, so it never changes under them; a draft without tickets doesn't stop it). The edit, seat assignment and publishing all lock the layout's row first. Renaming it and changing its image stay allowed at any time. |
 | D7 (B) | Layouts in a request: row ranges (`{"row": "A", "from": 1, "to": 20, "rating": 3}`) and explicit seats; at most 100,000 seats; body ~2 MiB; one bulk insert. `image_path` a plain field (uploads Phase 4). |
 | D8 (A) | Organizers pick existing cities, subcategories, artists and teams; an event takes `artist_ids`. |
 | D9 (A) | Draft: every field editable. Published: name, times, `ticket_limit`, `high_demand`. Venue and layout locked once the event has any ticket (refused, not moved). Times must still contain the event's matches. |
@@ -1083,10 +1087,57 @@ Unit tests with the in-memory provider; database tests for every query; the race
 - **Test hooks in `export_test.go`** (`setHooks`, as checkout): auth's `beforeOrgSessionsDelete` (log out everywhere) and organizer's `afterLock` (removal). `Sessions.DeleteAll` is removed (no production caller since log out everywhere became one transaction; it didn't end organizer sessions), and with it the store interface's `deleteUser` and the cache decorator's: log out everywhere and the password change call `Repository.deleteUser` in their transaction, then `MarkDeleted`. The tests that used `DeleteAll` now do exactly that (`logOutEverywhere`).
 - **Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres with both Redis servers, 23 of 23 packages; no mutations this round (nits only).
 
+## 6.5 Build step 2: venues and layouts (agreed 2026-12-23)
+
+**Decisions (A for all seven, with the owner's additions):**
+
+| # | Decision |
+|---|---|
+| 1 (A) | `layouts.org_id` is `NOT NULL`. The migration fills it from the organization of the events using each layout and fails loudly if a layout has no events, or events of two organizations (only the dev database has old rows: a reseed fixes it). Existing venues keep `venues.created_by_org` null: nobody can edit them. **The seed sets `layouts.org_id` and leaves `venues.created_by_org` null too**, so the seed's venues (MetLife Stadium) are nobody's to edit: every organization gets `403 venue_not_editable`. |
+| 2 (A) | `GET /organizer/venues` lists **every** venue, filtered by `q` (name) and `city_id`, cursor-paged; each with `editable` (created by your organization). |
+| 3 (A) | Venue details are fixed, checked fields stored in `venue_details`: `address` (required), `postal_code`, `capacity`, `website` (an `http://` or `https://` URL). |
+| 4 (A) | Seats are edited by **replacing** them all: `PUT /organizer/layouts/{layout_id}/sections` takes the creation body, deletes the old sections and seats, and inserts the new ones, while no event using the layout has a ticket (`409 layout_has_tickets`) or is published (`409 layout_published`, D6 as revised). It locks the layout's row `FOR UPDATE` before checking, and deletes the cache keys after the commit. `PATCH /organizer/layouts/{layout_id}` changes only the name and `image_path`, at any time. Deleting seats makes Postgres check `tickets.seat_id` for each one: `tickets_seat_id_idx` (`ON tickets (seat_id)`, from the first schema) serves that lookup, so no new index is needed. Test: create, then replace, a 100,000-seat layout within `REQUEST_TIMEOUT`, with a realistic number of tickets in the table. |
+| 5 (A) | `GET /organizer/venues/{venue_id}/layouts` lists your organization's layouts at the venue, with section and seat counts, `in_use` and `editable`. `GET /organizer/layouts/{layout_id}` reads one of yours: the public layout query plus the ownership check, straight from Postgres (never the cache). `DELETE /organizer/layouts/{layout_id}` while no event uses it; racing an event's creation it answers `409 layout_in_use`, never a 500. **The public `GET /layouts/{layout_id}`** answered `200` for any layout, drafts' and unused ones included; it now answers `404` unless an event fans can see (not a draft) uses it. |
+| 6 (A) | `RATE_LIMIT_LAYOUTS` (10/1m per user) on creating and replacing layouts. |
+| 7 (A) | Section names up to 100 characters, row labels and seat numbers up to 10; ranges from 1 to 9,999 with `from <= to`, numbers stored as text; ratings 1 to 5 or absent; a duplicate seat → 400 naming section, row and seat. **The seats in the ranges are added up before any is expanded:** more than 100,000 → 400 `too_many_seats` without allocating them. Test: a small body whose ranges add up to millions of seats. |
+
+**What's built (2026-12-23):**
+- **Migration `20261223120000_venues_layouts`:** `venues.created_by_org`; `layouts.org_id` (`NOT NULL`, filled from the events using each layout; the migration stops with a clear error, and rolls back, for a layout with no events or with events of two organizations); the layout name unique per organization and venue (`layouts_org_venue_name_key`, replacing `(venue_id, layout_name)`); `venues_city_name_ci_key` on `(city_id, lower(btrim(venue_name)))`; `layouts_org_id_idx`. The seed gives each layout to the organization whose events use it.
+- **Venues** (`internal/organizer/venues.go`, `venue_repository.go`, `venues_handler.go`): list (sorted by the lowered, trimmed name, then ID; keyset cursor of that key and the ID), get, create (`INSERT ... ON CONFLICT DO NOTHING`: a racing create of the same place waits, then finds it → `409 venue_exists` with `details.venue_id`), patch (absent = unchanged, `null` clears `postal_code`, `capacity`, `website` and is refused for the required fields; `404 city_not_found` for an unknown city).
+- **Layouts** (`layouts.go`, `layout_plan.go`, `layout_repository.go`, `layouts_handler.go`): the body is checked in two passes (`planLayout`): every field and the ranges' seat count without expanding any, then the expansion with duplicate detection. Sections go in with one `unnest` insert, seats with one `COPY` (sqlc `:copyfrom`). `GET /organizer/layouts/{id}` checks ownership, then reads through `catalog.Repository.LayoutForOrganizer` (the public queries, always with the seats, never the cache) and answers in the public shape (`catalog.LayoutBody`). Bodies up to 2 MiB (`MaxLayoutBody`).
+- **Public layouts:** `GetLayout` returns `public` (an event that isn't a draft uses the layout); `catalog.Repository.Layout` runs the seat query only then, and `catalog.Service.Layout` answers `404 layout_not_found` otherwise. A hidden layout is never cached (`isPublic`, like `notDraft`) and `RefreshLayout` skips it; the layout cache key is `catalog:layout:v2:` (the cached struct gained `Public`).
+- **The cache:** `catalog.LayoutForgetter.ForgetLayout` deletes the layout's entry, its warm marker and the old sections' entries, after a rename, a replacement or a delete commits; tried once, failures logged throttled.
+- **Roles and limits:** every member reads; managers and owners write (`auth.RequireRole(auth.RoleManager)`); creating and replacing a layout share one per-user bucket, `RATE_LIMIT_LAYOUTS` (10/1m).
+
+**My calls, for review:**
+- **Layout names are unique per organization and venue,** not per venue: with layouts unshared (V3), two organizations may each name a MetLife layout "Concert", and the old constraint would have leaked one organization's names to the other through a 409.
+- **`403 venue_not_editable`** for a venue another organization created (or nobody, like the seed's), not 404: venues are shared and readable by everyone, so "not found" would be false.
+- **"Fans can see it" means any event that isn't a draft:** published, postponed and cancelled events' pages are shown, so their layouts are too. You wrote "no published event"; a cancelled event's page needs its map.
+- **`PUT .../sections` takes `{"sections": [...]}` only;** the name and image change through PATCH.
+- **Section names are compared exactly** (as the database's unique constraint does): "Floor" and "floor" are two sections.
+- **A section needs at least one seat,** and a layout at most 1,000 sections; a 400 lists at most 20 field problems.
+- **The ticket check before a replacement and the use check before a delete are kept although the foreign keys also refuse:** they answer before up to 100,000 seats are deleted and rolled back. The foreign key refusals map to the same 409s (`layout_has_tickets`, `layout_in_use`), so neither path answers a 500.
+- **Seat numbers in a range are plain "1", "2", …;** explicit seats may use any text up to 10 characters ("4a").
+- **The fixture flake `TestCreateHold` fixed:** its seats were inserted without `ORDER BY`, so seat IDs didn't always follow the numbers; it failed once in this round's full run.
+
+**Review fixes (2026-12-23; call 1 (a), call 2 (a) with the rule below):**
+1. **The public `GET /layouts/{id}` checks `public` first** and loads the seats only for a public layout (`catalog.Repository.Layout`); organizers read theirs through `LayoutForOrganizer`, which always loads them. Test: a hidden layout's read never runs `ListLayoutSeats` (`TestLayoutPublicFollowsItsEvents`, through a connection that records the queries).
+2. **A published event stops a replacement, tickets or not** (D6 revised): `409 layout_published`, checked under the layout's lock after the ticket check; `editable` in the venue's layout list follows (no event using it has a ticket or is published). Publishing (build step 5) must lock the layout's row too (open-items).
+3. **`PATCH /organizer/layouts/{id}` locks the row `FOR UPDATE`**, then reads, merges and writes in one transaction: a rename and an image change at once are applied one after the other, both kept (`TestUpdateLayoutRenameAndImageAtOnce`).
+4. **Control characters (`unicode.IsControl`: NUL, tabs, line breaks, C1 codes) are refused** in section names, row labels, seat numbers, the layout's name and image (`textProblem`), every venue text field (`checkText`), `q`, and the decoded venue cursor's key → 400. A NUL would otherwise reach Postgres, which refuses it in text: a 500. `q` and the cursor key must be valid UTF-8 too, for the same reason.
+5. **Flaky tests:** `TestReplaceSections` sorts the forgotten section IDs (the `DELETE ... RETURNING` order isn't fixed); `TestReplacingAHundredThousandSeatsInTime` skips itself under `-race` (`raceEnabled`, from a `race` build-tagged test file).
+6. **Seat numbers that differ only by leading zeros** ("01" and "1", "007" and "7") in the same section and row are one seat → 400; numbers are stored as given. "A01" and "A1" stay two (that zero isn't leading).
+7. **Tests:** the cap of 20 reported problems (field problems and duplicates); `Delete` tells the cache after the commit (the layout and its sections) and not on a refusal; the public route answers 200 with the seats through the whole router once a published event uses the layout.
+8. **Decision 1** corrected: the seed leaves `venues.created_by_org` null.
+
+**The 100,000-seat timings, remeasured (four runs, no `-race`, 300,000 tickets in the table):** creating 1.65-2.26 s, replacing 2.74-3.39 s (the first run of the round had 1.26 s and 1.51 s: this machine varies). Each is the service call, the closing read of all 100,000 seats included; the HTTP layer adds decoding a body of about 2 MiB and encoding the answer. **Against `REQUEST_TIMEOUT` (10 s):** 3-4 s is 30-40 % of it, so the margin is about 6 s on an idle machine, and the test fails at 5 s (half). The margin isn't large: a replacement under load (other requests on the database, a slow disk) could approach it, and a timeout rolls the replacement back (nothing is half-replaced) and answers 503 `timeout`. A stadium layout is replaced rarely, by one organizer; if it gets close in production, the options are a longer timeout for this route only, or returning the layout without its seats (the client reads them with GET).
+
+**Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres (all migrations, the seed) with both Redis servers, after the review fixes: all 23 packages pass. Mutations of the fixes (throwaway Postgres, `-timeout 120s`): 13 of 14 caught; the survivor (an all-zeros seat number keyed "" instead of "0") was equivalent, and the special case was removed. **Before the review:** 22 of 23 packages on the first run, `checkout` failing once on the `TestCreateHold` fixture flake, then passing after the fix. The migration was also run against the old seed's data: owners filled from events (Concert - End Stage → Live Nation, Football → New York Giants); a layout with no events, and a layout used by two organizations' events, each stop it with their message and leave the schema at the previous version. **The 100,000-seat test:** with 300,000 tickets in the table, creating a 100,000-seat layout took 1.26 s and replacing it 1.51 s (`REQUEST_TIMEOUT` 10 s; the test allows half). Race tests: two organizations creating one venue (the second waits on the first's insert, then gets its ID); a ticket committed between a replacement's check and its delete (409, layout unchanged); an event's insert committing while a delete waits on the layout's lock (409) and the other order (the delete succeeds, the event's insert fails on its foreign key). **Mutations** (throwaway Postgres, `-timeout 120s`): 12 of 14 caught; the 2 survivors remove the ticket check and the use check, whose answers the foreign keys then give anyway (the call above).
+
 ## 6.3 Build order (paused after each for review)
 
 1. **Members and organizer login:** migration (`organization_members`, `org_sessions`, the old login columns dropped, `created_by`/`updated_by`), `cmd/orgadmin`, login, logout, `GET /organizer/me`, `GET`/`POST`/`PATCH`/`DELETE /organizer/members`, the role checks. *(Built 2026-12-22: 6.4.)*
-2. **Venues (shared) and layouts (per organization, editable until tickets exist).**
+2. **Venues (shared) and layouts (per organization, editable until tickets exist).** *(Built 2026-12-23: 6.5.)*
 3. **Events:** artists, `high_demand`, field locks, body IDs checked.
 4. **Releases and seats:** the locked assignment and delete.
 5. **Windows, publish, back to draft (C′), cache invalidation; the per-fan release limit (deep review).**

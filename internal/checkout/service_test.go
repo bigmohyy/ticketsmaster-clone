@@ -117,12 +117,13 @@ INSERT INTO venues (venue_name, city_id) SELECT '%[1]s', city_id FROM cities WHE
 INSERT INTO categories (category_name) VALUES ('%[1]s');
 INSERT INTO subcategories (category_id, subcategory_name)
   SELECT category_id, '%[1]s' FROM categories WHERE category_name = '%[1]s';
-INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, '%[1]s', 'x.png' FROM venues WHERE venue_name = '%[1]s';
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT (SELECT org_id FROM organizations WHERE org_name = '%[1]s'), venue_id, '%[1]s', 'x.png' FROM venues WHERE venue_name = '%[1]s';
 INSERT INTO sections (layout_id, section_name) SELECT layout_id, 'S' FROM layouts WHERE layout_name = '%[1]s';
 INSERT INTO seats (section_id, row_label, seat_number)
   SELECT s.section_id, 'A', n::text FROM sections s JOIN layouts l USING (layout_id), generate_series(1, %[2]d) n
-  WHERE l.layout_name = '%[1]s';
+  WHERE l.layout_name = '%[1]s'
+  ORDER BY n; -- seat IDs follow the numbers, so tickets[i] is seat i+1
 INSERT INTO events (org_id, venue_id, layout_id, subcategory_id, event_name, event_status, ticket_limit, starts_at, ends_at)
   SELECT o.org_id, l.venue_id, l.layout_id, sc.subcategory_id, '%[1]s', 'published', 4,
          now() + interval '30 days', now() + interval '30 days 3 hours'
@@ -248,8 +249,8 @@ func (f fixture) ticketOutsideLayout(t *testing.T, conn db.DBTX) int64 {
 	var id int64
 	err := conn.QueryRow(context.Background(), `
 WITH l AS (
-  INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, layout_name || '-other', 'y.png' FROM layouts WHERE layout_name = $1
+  INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT org_id, venue_id, layout_name || '-other', 'y.png' FROM layouts WHERE layout_name = $1
   RETURNING layout_id),
 sec AS (INSERT INTO sections (layout_id, section_name) SELECT layout_id, 'Elsewhere' FROM l RETURNING section_id),
 st AS (INSERT INTO seats (section_id, row_label, seat_number) SELECT section_id, 'Z', '1' FROM sec RETURNING seat_id)
@@ -268,8 +269,8 @@ func (f fixture) moveToNewLayout(t *testing.T, conn db.DBTX) {
 	t.Helper()
 	exec(t, conn, `
 WITH l AS (
-  INSERT INTO layouts (venue_id, layout_name, image_path)
-  SELECT venue_id, layout_name || '-moved', 'z.png' FROM layouts WHERE layout_name = $1
+  INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+  SELECT org_id, venue_id, layout_name || '-moved', 'z.png' FROM layouts WHERE layout_name = $1
   RETURNING layout_id)
 UPDATE events SET layout_id = (SELECT layout_id FROM l) WHERE event_id = $2`, f.tag, f.eventID)
 }

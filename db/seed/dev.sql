@@ -143,12 +143,16 @@ WHERE sc.subcategory_name = 'NFL'
 -- ---------------------------------------------------------------------
 -- Seating: one venue, two layouts, 20 seats each
 -- ---------------------------------------------------------------------
-INSERT INTO layouts (venue_id, layout_name, image_path)
-SELECT ve.venue_id, v.layout_name, v.image_path
+-- Each layout belongs to the organization whose events use it (V3); the
+-- venue itself has no creating organization (created_by_org NULL: nobody
+-- can edit it through the API).
+INSERT INTO layouts (org_id, venue_id, layout_name, image_path)
+SELECT o.org_id, ve.venue_id, v.layout_name, v.image_path
 FROM (VALUES
-  ('Concert - End Stage', 'layouts/metlife-stadium/concert-end-stage.png'),
-  ('Football',            'layouts/metlife-stadium/football.png')
-) AS v (layout_name, image_path)
+  ('Live Nation',     'Concert - End Stage', 'layouts/metlife-stadium/concert-end-stage.png'),
+  ('New York Giants', 'Football',            'layouts/metlife-stadium/football.png')
+) AS v (org_name, layout_name, image_path)
+JOIN organizations o ON o.org_name = v.org_name
 CROSS JOIN venues ve
 WHERE ve.venue_name = 'MetLife Stadium'
 ORDER BY v.layout_name; -- stable IDs (see Events below)

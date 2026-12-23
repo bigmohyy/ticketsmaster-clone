@@ -460,3 +460,10 @@ func newLayoutResponse(l Layout) layoutResponse {
 	}
 	return resp
 }
+
+// LayoutBody is a layout as GET /layouts/{layout_id} sends it. The
+// organizer side sends its own layouts in the same shape
+// (docs/api-design.md 6.5, decision 5).
+func LayoutBody(l Layout) any {
+	return newLayoutResponse(l)
+}

@@ -221,6 +221,7 @@ func run() error {
 	// seatCache: without Redis, there are no seat statuses to clear.
 	var rushCache checkout.RushCache
 	var seatCache checkout.SeatCache
+	var layoutCache organizer.LayoutCache // nil without Redis
 	if cfg.RedisURL != "" {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -247,6 +248,7 @@ func run() error {
 		sessionCache = redisCache
 		rushCache = redisCache
 		seatCache = catalog.NewSectionTicketsForgetter(redisCache)
+		layoutCache = catalog.NewLayoutForgetter(redisCache)
 	}
 
 	// Holds: their length (rush or not) is also on the event page, below.
@@ -374,6 +376,10 @@ func run() error {
 			// The organizer side (step 6).
 			OrgSessions: auth.NewOrgMiddleware(orgSessions),
 			Members:     organizer.NewMembersHandler(organizer.NewMembers(organizer.NewRepository(pool), orgSessions)),
+			Venues:      organizer.NewVenuesHandler(organizer.NewVenues(organizer.NewRepository(pool))),
+			// Organizers read their own layouts straight from Postgres
+			// (catalogRepo, never the cache); changes clear the cache.
+			Layouts: organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(pool), catalogRepo, layoutCache)),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or

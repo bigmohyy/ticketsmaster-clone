@@ -76,7 +76,7 @@ func newWorld(t *testing.T, tx pgx.Tx, seats int) *world {
 	w.venueID = queryID(t, tx, `INSERT INTO venues (venue_name, city_id) VALUES ($1, $2) RETURNING venue_id`, w.tag+" Arena", city)
 	cat := queryID(t, tx, `INSERT INTO categories (category_name) VALUES ($1) RETURNING category_id`, w.tag)
 	w.subcategoryID = queryID(t, tx, `INSERT INTO subcategories (category_id, subcategory_name) VALUES ($1, $2) RETURNING subcategory_id`, cat, w.tag)
-	w.layoutID = queryID(t, tx, `INSERT INTO layouts (venue_id, layout_name, image_path) VALUES ($1, $2, 'x.png') RETURNING layout_id`, w.venueID, w.tag)
+	w.layoutID = queryID(t, tx, `INSERT INTO layouts (org_id, venue_id, layout_name, image_path) VALUES ($1, $2, $3, 'x.png') RETURNING layout_id`, w.orgID, w.venueID, w.tag)
 	section := queryID(t, tx, `INSERT INTO sections (layout_id, section_name) VALUES ($1, 'S') RETURNING section_id`, w.layoutID)
 	for n := 1; n <= seats; n++ {
 		w.seats = append(w.seats, queryID(t, tx, `INSERT INTO seats (section_id, row_label, seat_number) VALUES ($1, 'A', $2) RETURNING seat_id`,

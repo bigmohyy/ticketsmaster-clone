@@ -116,14 +116,18 @@ func (q *Queries) GetEventSales(ctx context.Context, eventID int64) (GetEventSal
 
 const getLayout = `-- name: GetLayout :one
 SELECT
-  layout_id,
-  venue_id,
-  layout_name,
-  image_path
+  l.layout_id,
+  l.venue_id,
+  l.layout_name,
+  l.image_path,
+  EXISTS (
+    SELECT 1 FROM events e
+    WHERE e.layout_id = l.layout_id AND e.event_status <> 'draft'
+  ) AS public
 FROM
-  layouts
+  layouts l
 WHERE
-  layout_id = $1
+  l.layout_id = $1
 `
 
 type GetLayoutRow struct {
@@ -131,9 +135,13 @@ type GetLayoutRow struct {
 	VenueID    int64
 	LayoutName string
 	ImagePath  string
+	Public     bool
 }
 
-// GetLayout returns one layout (a seating configuration of a venue).
+// GetLayout returns one layout (a seating configuration of a venue). public
+// says whether fans may see it: an event fans can see (not a draft) uses it
+// (docs/api-design.md 6.5, decision 5). Organizers read their own layouts
+// whatever it says.
 func (q *Queries) GetLayout(ctx context.Context, layoutID int64) (GetLayoutRow, error) {
 	row := q.db.QueryRow(ctx, getLayout, layoutID)
 	var i GetLayoutRow
@@ -142,6 +150,7 @@ func (q *Queries) GetLayout(ctx context.Context, layoutID int64) (GetLayoutRow, 
 		&i.VenueID,
 		&i.LayoutName,
 		&i.ImagePath,
+		&i.Public,
 	)
 	return i, err
 }

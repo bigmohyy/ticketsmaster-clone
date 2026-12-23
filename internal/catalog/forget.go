@@ -39,3 +39,29 @@ func (f *SectionTicketsForgetter) ForgetSectionTickets(ctx context.Context, even
 	}
 	return f.cache.Delete(ctx, keys...)
 }
+
+// LayoutForgetter deletes a layout's cached entries once the organizer
+// changed it (docs/api-design.md 6.5): the whole layout, the worker's warm
+// marker and each section's entry. The organizer side calls it after the
+// change commits, through its own interface wired in main, like
+// SectionTicketsForgetter.
+type LayoutForgetter struct {
+	cache KeyDeleter
+}
+
+// NewLayoutForgetter returns a forgetter deleting from c, the cache Redis.
+func NewLayoutForgetter(c KeyDeleter) *LayoutForgetter {
+	return &LayoutForgetter{cache: c}
+}
+
+// ForgetLayout deletes the layout's entry, its warm marker and the entries
+// of sectionIDs (the sections it had before the change), in one round trip.
+func (f *LayoutForgetter) ForgetLayout(ctx context.Context, layoutID int64, sectionIDs []int64) error {
+	ids := slices.Compact(slices.Sorted(slices.Values(sectionIDs)))
+	keys := make([]string, 0, len(ids)+2)
+	keys = append(keys, layoutCacheKey(layoutID), layoutWarmMarkerKey(layoutID))
+	for _, id := range ids {
+		keys = append(keys, layoutSectionCacheKey(layoutID, id))
+	}
+	return f.cache.Delete(ctx, keys...)
+}

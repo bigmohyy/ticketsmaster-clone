@@ -62,7 +62,7 @@ const (
 // both layout versions in its key, so bumping either one also makes the
 // old marker invisible, and the new entries are written at once.
 const (
-	layoutCacheVersion         = "v1"
+	layoutCacheVersion         = "v2" // v2: Layout gained Public
 	layoutSectionCacheVersion  = "v1"
 	eventSalesCacheVersion     = "v2" // v2: EventSales gained TicketLimit
 	sectionTicketsCacheVersion = "v1"
@@ -86,9 +86,12 @@ func NewCachedStore(next Store, c Cache) *CachedStore {
 	return &CachedStore{next: next, cache: c}
 }
 
-// Layout returns a layout, from the cache when it holds one.
+// Layout returns a layout, from the cache when it holds one. A layout fans
+// may not see is never cached, like a draft's sale setup: it must not stick
+// around after its event is published. (Hiding one again, an event going
+// back to draft, deletes its keys: build step 5 of step 6.)
 func (c *CachedStore) Layout(ctx context.Context, layoutID int64) (Layout, error) {
-	return getOrLoad(ctx, c.cache, layoutCacheKey(layoutID), layoutCacheTTL, always[Layout],
+	return getOrLoad(ctx, c.cache, layoutCacheKey(layoutID), layoutCacheTTL, isPublic,
 		func(ctx context.Context) (Layout, error) { return c.next.Layout(ctx, layoutID) })
 }
 
@@ -154,6 +157,9 @@ func (c *CachedStore) RefreshLayout(ctx context.Context, layoutID int64) error {
 	if err != nil {
 		return err
 	}
+	if !layout.Public {
+		return nil // never cached (see Layout); the worker warms published events only anyway
+	}
 	values := make(map[string][]byte, len(layout.Sections)+1)
 	if values[layoutCacheKey(layoutID)], err = encode(layoutCacheKey(layoutID), layout); err != nil {
 		return err
@@ -180,6 +186,9 @@ func (c *CachedStore) EventSales(ctx context.Context, eventID int64) (EventSales
 	return getOrLoad(ctx, c.cache, eventSalesCacheKey(eventID), eventSalesCacheTTL, notDraft,
 		func(ctx context.Context) (EventSales, error) { return c.next.EventSales(ctx, eventID) })
 }
+
+// isPublic says whether a layout may be cached: only one fans may see.
+func isPublic(l Layout) bool { return l.Public }
 
 // notDraft says whether an event's sale setup may be cached.
 func notDraft(s EventSales) bool { return s.Status != "draft" }

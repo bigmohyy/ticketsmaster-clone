@@ -386,6 +386,9 @@ func TestLoadHoldRush(t *testing.T) {
 	if r := cfg.RateLimit.Payments; r.Name != "payments" || r.Limit != 10 || r.Per != time.Minute {
 		t.Errorf("RATE_LIMIT_PAYMENTS default = %+v; want payments 10/1m", r)
 	}
+	if r := cfg.RateLimit.Layouts; r.Name != "layouts" || r.Limit != 10 || r.Per != time.Minute {
+		t.Errorf("RATE_LIMIT_LAYOUTS default = %+v; want layouts 10/1m", r)
+	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "1000/1s"})
 	if cfg, err := Load(); err != nil || cfg.Holds.SpinLimit.Limit != 1000 || cfg.Holds.SpinLimit.Per != time.Second {
 		t.Errorf("HOLD_SPIN_LIMIT=1000/1s, both bounds: %+v, %v; want accepted", cfg.Holds.SpinLimit, err)

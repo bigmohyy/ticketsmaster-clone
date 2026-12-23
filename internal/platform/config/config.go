@@ -287,6 +287,10 @@ type RateLimitConfig struct {
 	// build step 7): each one may call the payment provider, and a repeat
 	// counts too. (RATE_LIMIT_PAYMENTS)
 	Payments ratelimit.Rule
+	// Layouts limits each organizer's creating and replacing of layouts
+	// (docs/api-design.md 6.5, decision 6): up to 100,000 seats each, the
+	// heaviest write in the API. (RATE_LIMIT_LAYOUTS)
+	Layouts ratelimit.Rule
 	// KeySecret is the HMAC key for emails in rate limit keys (the login
 	// lockout), so the limits Redis holds no addresses (decided 2026-11-22,
 	// B5). Required with RedisURL; without it, nil, and main makes a random
@@ -535,6 +539,7 @@ func Load() (Config, error) {
 	cfg.RateLimit.PasswordChange = getRule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
 	cfg.RateLimit.Holds = getRule(&errs, "RATE_LIMIT_HOLDS", "holds", "20/1m")
 	cfg.RateLimit.Payments = getRule(&errs, "RATE_LIMIT_PAYMENTS", "payments", "10/1m")
+	cfg.RateLimit.Layouts = getRule(&errs, "RATE_LIMIT_LAYOUTS", "layouts", "10/1m")
 	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
 		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 

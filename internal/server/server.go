@@ -86,6 +86,10 @@ type Deps struct {
 	OrgSessions *auth.Middleware
 	// Members serves /organizer/members (step 6). Required.
 	Members *organizer.MembersHandler
+	// Venues and Layouts serve the organizer's venues and layouts (step 6,
+	// build step 2). Required.
+	Venues  *organizer.VenuesHandler
+	Layouts *organizer.LayoutsHandler
 }
 
 func New(deps Deps) http.Handler {
@@ -99,8 +103,8 @@ func New(deps Deps) http.Handler {
 	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Orders == nil || deps.Sessions == nil {
 		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks, Deps.Orders and Deps.Sessions are required") // a wiring bug in main
 	}
-	if deps.OrgSessions == nil || deps.Members == nil {
-		panic("server.New: Deps.OrgSessions and Deps.Members are required") // a wiring bug in main
+	if deps.OrgSessions == nil || deps.Members == nil || deps.Venues == nil || deps.Layouts == nil {
+		panic("server.New: Deps.OrgSessions, Deps.Members, Deps.Venues and Deps.Layouts are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()

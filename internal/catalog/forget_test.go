@@ -107,3 +107,26 @@ func TestForgetSectionTicketsOnRedis(t *testing.T) {
 		t.Errorf("%d database reads; want still 3 (the other section kept)", n)
 	}
 }
+
+// A changed layout's entry, warm marker and old sections are deleted in
+// one call, in catalog's own key formats; an error is passed on.
+func TestForgetLayout(t *testing.T) {
+	ctx := context.Background()
+	d := &recordingDeleter{}
+	f := NewLayoutForgetter(d)
+	if err := f.ForgetLayout(ctx, 4, []int64{9, 8, 9}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{layoutCacheKey(4), layoutWarmMarkerKey(4), layoutSectionCacheKey(4, 8), layoutSectionCacheKey(4, 9)}
+	if len(d.calls) != 1 || !slices.Equal(d.calls[0], want) {
+		t.Errorf("calls %q; want one with %q", d.calls, want)
+	}
+	// Without sections: the layout and the marker.
+	if err := f.ForgetLayout(ctx, 4, nil); err != nil || !slices.Equal(d.calls[1], want[:2]) {
+		t.Errorf("no sections: %v, %q", err, d.calls)
+	}
+	d.err = errors.New("redis down")
+	if err := f.ForgetLayout(ctx, 4, nil); !errors.Is(err, d.err) {
+		t.Errorf("error %v; want the cache's", err)
+	}
+}

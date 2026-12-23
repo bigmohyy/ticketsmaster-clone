@@ -174,7 +174,7 @@ func TestListVenues(t *testing.T) {
 	// Every page size walks the same order, with no empty last page.
 	for limit := 1; limit <= 5; limit++ {
 		var got []string
-		var cursor *venueCursor
+		var cursor *nameCursor
 		pages := 0
 		for {
 			page, err := venues.List(ctx, orgB, VenueQuery{CityID: cityID, Limit: limit, Cursor: cursor})
@@ -191,7 +191,7 @@ func TestListVenues(t *testing.T) {
 			if page.NextCursor == "" {
 				break
 			}
-			if cursor, err = decodeVenueCursor(page.NextCursor); err != nil {
+			if cursor, err = decodeNameCursor(page.NextCursor); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -218,16 +218,16 @@ func TestListVenues(t *testing.T) {
 	}
 }
 
-func TestVenueCursor(t *testing.T) {
-	c := venueCursor{Key: "grand hall", ID: 7}
-	got, err := decodeVenueCursor(c.encode())
+func TestNameCursor(t *testing.T) {
+	c := nameCursor{Key: "grand hall", ID: 7}
+	got, err := decodeNameCursor(c.encode())
 	if err != nil || *got != c {
 		t.Fatalf("round trip: %+v, %v", got, err)
 	}
-	for _, bad := range []string{"", "!!!", venueCursor{Key: "x", ID: 0}.encode(), strings.Repeat("A", maxVenueCursorLen+1),
-		venueCursor{Key: "a\x00b", ID: 1}.encode(), venueCursor{Key: "a\u0085b", ID: 1}.encode(), // a NUL, a C1 control
+	for _, bad := range []string{"", "!!!", nameCursor{Key: "x", ID: 0}.encode(), strings.Repeat("A", maxNameCursorLen+1),
+		nameCursor{Key: "a\x00b", ID: 1}.encode(), nameCursor{Key: "a\u0085b", ID: 1}.encode(), // a NUL, a C1 control
 		"eyJrIjoieCIsImkiOjEsInoiOjF9"} { // {"k":"x","i":1,"z":1}
-		if _, err := decodeVenueCursor(bad); err == nil {
+		if _, err := decodeNameCursor(bad); err == nil {
 			t.Errorf("cursor %q accepted", bad)
 		}
 	}

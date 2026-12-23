@@ -130,3 +130,21 @@ func TestForgetLayout(t *testing.T) {
 		t.Errorf("error %v; want the cache's", err)
 	}
 }
+
+// A changed event's sale setup is deleted under catalog's own key; an
+// error is passed on.
+func TestForgetEventSales(t *testing.T) {
+	ctx := context.Background()
+	d := &recordingDeleter{}
+	f := NewEventSalesForgetter(d)
+	if err := f.ForgetEventSales(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"catalog:event-sales:v2:7"}; len(d.calls) != 1 || !slices.Equal(d.calls[0], want) {
+		t.Errorf("calls %q; want one with %q", d.calls, want)
+	}
+	d.err = errors.New("redis down")
+	if err := f.ForgetEventSales(ctx, 7); !errors.Is(err, d.err) {
+		t.Errorf("error %v; want the cache's", err)
+	}
+}

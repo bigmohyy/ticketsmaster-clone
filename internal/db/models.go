@@ -56,6 +56,7 @@ type Event struct {
 	UpdatedAt     time.Time
 	CreatedBy     *int64
 	UpdatedBy     *int64
+	HighDemand    bool
 }
 
 type EventArtist struct {

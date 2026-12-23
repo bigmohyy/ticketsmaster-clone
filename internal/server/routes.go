@@ -61,6 +61,13 @@ func registerRoutes(r chi.Router, deps Deps) {
 				r.Get("/venues/{venue_id}", deps.Venues.Get)
 				r.Get("/venues/{venue_id}/layouts", deps.Layouts.ListForVenue)
 				r.Get("/layouts/{layout_id}", deps.Layouts.Get)
+				// Events (the organization's own) and the pickers for the
+				// IDs they name (6.6).
+				r.Get("/events", deps.Events.List)
+				r.Get("/events/{event_id}", deps.Events.Get)
+				r.Get("/subcategories", deps.Lookups.Subcategories)
+				r.Get("/artists", deps.Lookups.Artists)
+				r.Get("/cities", deps.Lookups.Cities)
 				// Managers and owners change them (M2). Creating and
 				// replacing a layout, up to 100,000 seats each, share one
 				// per-user bucket (RATE_LIMIT_LAYOUTS, 6.5 decision 6).
@@ -73,6 +80,9 @@ func registerRoutes(r chi.Router, deps Deps) {
 					r.Patch("/layouts/{layout_id}", deps.Layouts.Update)
 					r.With(layoutWrites).Put("/layouts/{layout_id}/sections", deps.Layouts.ReplaceSections)
 					r.Delete("/layouts/{layout_id}", deps.Layouts.Delete)
+					r.Post("/events", deps.Events.Create)
+					r.Patch("/events/{event_id}", deps.Events.Update)
+					r.Delete("/events/{event_id}", deps.Events.Delete)
 				})
 				// Members are managed by owners only (M2).
 				r.Group(func(r chi.Router) {

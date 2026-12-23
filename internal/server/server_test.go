@@ -64,6 +64,8 @@ func testDeps(db Pinger) Deps {
 	deps.Members = organizer.NewMembersHandler(organizer.NewMembers(organizer.NewRepository(nil), noMarker{}))
 	deps.Venues = organizer.NewVenuesHandler(organizer.NewVenues(organizer.NewRepository(nil)))
 	deps.Layouts = organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(nil), noLayouts{}, nil))
+	deps.Events = organizer.NewEventsHandler(organizer.NewEvents(organizer.NewRepository(nil), nil, time.Now))
+	deps.Lookups = organizer.NewLookupsHandler(organizer.NewLookups(organizer.NewRepository(nil)))
 	// No database: no request in these tests reaches a holds handler
 	// except behind a failed session lookup (RequireUser answers first).
 	holds, err := checkout.NewService(checkout.NewRepository(nil), nil, nil, ratelimit.NewMemoryCeiling(10),

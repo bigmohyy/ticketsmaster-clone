@@ -65,3 +65,22 @@ func (f *LayoutForgetter) ForgetLayout(ctx context.Context, layoutID int64, sect
 	}
 	return f.cache.Delete(ctx, keys...)
 }
+
+// EventSalesForgetter deletes an event's cached sale setup (status, ticket
+// limit, prices and windows) once the organizer changed the event
+// (docs/api-design.md 6.6), after the change commits, through the
+// organizer side's own interface wired in main, like LayoutForgetter.
+type EventSalesForgetter struct {
+	cache KeyDeleter
+}
+
+// NewEventSalesForgetter returns a forgetter deleting from c, the cache
+// Redis.
+func NewEventSalesForgetter(c KeyDeleter) *EventSalesForgetter {
+	return &EventSalesForgetter{cache: c}
+}
+
+// ForgetEventSales deletes the event's sale setup entry.
+func (f *EventSalesForgetter) ForgetEventSales(ctx context.Context, eventID int64) error {
+	return f.cache.Delete(ctx, eventSalesCacheKey(eventID))
+}

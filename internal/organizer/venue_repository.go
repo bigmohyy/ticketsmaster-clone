@@ -15,27 +15,28 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 )
 
-// venueCursor is where a page of venues ends: the last venue's sort key
-// (its name, lowered and trimmed, as Postgres computed it) and ID. It is
-// sent to the client as opaque base64 JSON.
-type venueCursor struct {
+// nameCursor is where a page sorted by name ends (venues, artists,
+// cities): the last row's sort key (its name, lowered and trimmed, as
+// Postgres computed it) and ID. It is sent to the client as opaque base64
+// JSON.
+type nameCursor struct {
 	Key string `json:"k"`
 	ID  int64  `json:"i"`
 }
 
-// maxVenueCursorLen bounds a cursor before decoding it: a name of 200
+// maxNameCursorLen bounds a cursor before decoding it: a name of 200
 // characters (up to 800 bytes) in base64 JSON fits comfortably.
-const maxVenueCursorLen = 1500
+const maxNameCursorLen = 1500
 
-func (c venueCursor) encode() string {
+func (c nameCursor) encode() string {
 	b, _ := json.Marshal(c) // two plain fields: can't fail
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// decodeVenueCursor reads a cursor this API wrote; anything else is an
+// decodeNameCursor reads a cursor this API wrote; anything else is an
 // error.
-func decodeVenueCursor(s string) (*venueCursor, error) {
-	if len(s) > maxVenueCursorLen {
+func decodeNameCursor(s string) (*nameCursor, error) {
+	if len(s) > maxNameCursorLen {
 		return nil, errors.New("cursor too long")
 	}
 	b, err := base64.RawURLEncoding.DecodeString(s)
@@ -44,7 +45,7 @@ func decodeVenueCursor(s string) (*venueCursor, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
-	var c venueCursor
+	var c nameCursor
 	if err := dec.Decode(&c); err != nil {
 		return nil, err
 	}
@@ -64,7 +65,7 @@ func escapeLike(s string) string {
 // listVenues returns up to q.Limit venues after q.Cursor, and the cursor of
 // the next page (nil on the last). It reads one row more than the page to
 // know whether another page follows.
-func (r *Repository) listVenues(ctx context.Context, orgID int64, q VenueQuery) ([]Venue, *venueCursor, error) {
+func (r *Repository) listVenues(ctx context.Context, orgID int64, q VenueQuery) ([]Venue, *nameCursor, error) {
 	p := db.ListVenuesParams{RowLimit: int32(q.Limit + 1)}
 	if q.Q != "" {
 		like := escapeLike(q.Q)
@@ -80,11 +81,11 @@ func (r *Repository) listVenues(ctx context.Context, orgID int64, q VenueQuery) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("list venues: %w", err)
 	}
-	var next *venueCursor
+	var next *nameCursor
 	if len(rows) > q.Limit {
 		rows = rows[:q.Limit]
 		last := rows[len(rows)-1]
-		next = &venueCursor{Key: last.SortKey, ID: last.VenueID}
+		next = &nameCursor{Key: last.SortKey, ID: last.VenueID}
 	}
 	out := make([]Venue, len(rows))
 	for i, row := range rows {

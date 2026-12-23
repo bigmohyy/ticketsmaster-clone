@@ -2,13 +2,9 @@ package organizer
 
 import (
 	"encoding/json"
-	"maps"
 	"net/http"
-	"net/url"
-	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -23,8 +19,6 @@ const (
 	DefaultVenuePageSize = 20
 	// MaxVenuePageSize is the largest limit accepted.
 	MaxVenuePageSize = 100
-	// maxVenueQueryLen bounds q, a part of a venue's name.
-	maxVenueQueryLen = 100
 )
 
 var (
@@ -82,52 +76,14 @@ func (h *VenuesHandler) List(w http.ResponseWriter, r *http.Request) {
 // venueQuery reads the list's parameters, or writes the error: unknown or
 // repeated parameters, a bad limit, city_id or q, a bad cursor.
 func venueQuery(w http.ResponseWriter, r *http.Request) (VenueQuery, bool) {
-	problems := map[string]string{}
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		problems["query"] = "is not a valid query string"
-	}
-	for _, name := range slices.Sorted(maps.Keys(values)) {
-		switch {
-		case !slices.Contains(venueListParams, name):
-			if len(problems) < maxReportedProblems {
-				problems[name] = "is not a recognised parameter"
-			}
-		case len(values[name]) > 1:
-			problems[name] = "must be given only once"
-		}
-	}
-	q := VenueQuery{Limit: DefaultVenuePageSize, Q: strings.TrimSpace(values.Get("q"))}
-	switch {
-	case !values.Has("q"):
-	case q.Q == "" || len([]rune(q.Q)) > maxVenueQueryLen:
-		problems["q"] = "must be from 1 to 100 characters"
-	case !utf8.ValidString(q.Q) || hasControl(q.Q):
-		// It goes to Postgres: a NUL or invalid UTF-8 would be a 500.
-		problems["q"] = "must be valid UTF-8 without control characters"
-	}
-	if values.Has("city_id") {
-		n, err := strconv.ParseInt(values.Get("city_id"), 10, 64)
-		if err != nil || n <= 0 {
-			problems["city_id"] = "must be a positive integer"
-		}
-		q.CityID = n
-	}
-	if values.Has("limit") {
-		n, err := strconv.Atoi(values.Get("limit"))
-		if err != nil || n < 1 || n > MaxVenuePageSize {
-			problems["limit"] = "must be a whole number from 1 to " + strconv.Itoa(MaxVenuePageSize)
-		}
-		q.Limit = n
-	}
-	if len(problems) > 0 {
-		e := apperr.Invalid("invalid_query", "One or more query parameters are invalid.")
-		e.Fields = problems
-		httpx.WriteError(w, r, e)
+	qr := readQuery(r, venueListParams, nil)
+	q := VenueQuery{Q: qr.text("q"), CityID: qr.positiveID("city_id"), Limit: qr.limit(DefaultVenuePageSize, MaxVenuePageSize)}
+	if err := qr.err(); err != nil {
+		httpx.WriteError(w, r, err)
 		return VenueQuery{}, false
 	}
-	if values.Has("cursor") {
-		c, err := decodeVenueCursor(values.Get("cursor"))
+	if qr.has("cursor") {
+		c, err := decodeNameCursor(r.URL.Query().Get("cursor"))
 		if err != nil {
 			httpx.WriteError(w, r, errInvalidCursor)
 			return VenueQuery{}, false
@@ -308,6 +264,8 @@ func (o *optional[T]) UnmarshalJSON(b []byte) error {
 }
 
 func (o optional[T]) isNull() bool { return o.Null }
+
+func (o optional[T]) isSet() bool { return o.Set }
 
 // ptr is the value, or nil when absent or null.
 func (o optional[T]) ptr() *T {

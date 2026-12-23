@@ -223,10 +223,14 @@ Every organizer request checks that the resource belongs to the signed-in organi
 
 | Method | Path | Purpose | Phase |
 |---|---|---|---|
-| GET | `/api/v1/organizer/events` | My events, including drafts | 1 |
-| POST | `/api/v1/organizer/events` | Create an event: venue, `layout_id`, subcategory, times, `ticket_limit` | 1 |
-| GET | `/api/v1/organizer/events/{event_id}` | One event, including drafts | 1 |
-| PATCH | `/api/v1/organizer/events/{event_id}` | Edit; some fields locked once tickets are sold | 1 |
+| GET | `/api/v1/organizer/events` | My events, including drafts; `status` (repeatable), `q`, `when=upcoming|past|all`, `sort`, cursor paging (built ✓, 6.6) | 1 |
+| POST | `/api/v1/organizer/events` | Create a draft: `layout_id` (the venue is the layout's), subcategory, times, `ticket_limit`, `high_demand`, `artist_ids` (built ✓) | 1 |
+| GET | `/api/v1/organizer/events/{event_id}` | One event, including drafts (built ✓) | 1 |
+| PATCH | `/api/v1/organizer/events/{event_id}` | Edit within what the status allows: draft everything, published/postponed name, times, limit, `high_demand`, artists; cancelled nothing (built ✓) | 1 |
+| DELETE | `/api/v1/organizer/events/{event_id}` | A draft with no tickets and no history (built ✓) | 1 |
+| GET | `/api/v1/organizer/subcategories` | Every subcategory, grouped by category (built ✓) | 1 |
+| GET | `/api/v1/organizer/artists` | Artists by name, `q`, cursor paging (built ✓) | 1 |
+| GET | `/api/v1/organizer/cities` | Cities by name, `q`, cursor paging (built ✓) | 1 |
 | POST | `/api/v1/organizer/events/{event_id}/publish` | Make it visible. Requires at least one release with a window. | 1 |
 | POST | `/api/v1/organizer/events/{event_id}/cancel` | Cancel and refund all orders | 3 |
 | GET | `/api/v1/organizer/events/{event_id}/sales` | Sales report | 3 |
@@ -1134,11 +1138,63 @@ Unit tests with the in-memory provider; database tests for every query; the race
 
 **Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres (all migrations, the seed) with both Redis servers, after the review fixes: all 23 packages pass. Mutations of the fixes (throwaway Postgres, `-timeout 120s`): 13 of 14 caught; the survivor (an all-zeros seat number keyed "" instead of "0") was equivalent, and the special case was removed. **Before the review:** 22 of 23 packages on the first run, `checkout` failing once on the `TestCreateHold` fixture flake, then passing after the fix. The migration was also run against the old seed's data: owners filled from events (Concert - End Stage → Live Nation, Football → New York Giants); a layout with no events, and a layout used by two organizations' events, each stop it with their message and leave the schema at the previous version. **The 100,000-seat test:** with 300,000 tickets in the table, creating a 100,000-seat layout took 1.26 s and replacing it 1.51 s (`REQUEST_TIMEOUT` 10 s; the test allows half). Race tests: two organizations creating one venue (the second waits on the first's insert, then gets its ID); a ticket committed between a replacement's check and its delete (409, layout unchanged); an event's insert committing while a delete waits on the layout's lock (409) and the other order (the delete succeeds, the event's insert fails on its foreign key). **Mutations** (throwaway Postgres, `-timeout 120s`): 12 of 14 caught; the 2 survivors remove the ticket check and the use check, whose answers the foreign keys then give anyway (the call above).
 
+## 6.6 Build step 3: events (agreed 2026-12-23)
+
+**Decisions (A for all ten, with the owner's changes):**
+
+| # | Decision |
+|---|---|
+| E1 (A) | The body takes `layout_id` only; the venue is the layout's (the layout must be your organization's, else `404 layout_not_found`). The response shows the venue. |
+| E2 (A) | `starts_at` in the future when creating and whenever the times change, at most 2 years ahead; `ends_at > starts_at`; at most 30 days long. An event that has started can still change its name, limit, `high_demand` and artists, not its times. The times must still contain the event's matches (D9) → `409 matches_outside_event`. |
+| E3 (A) | `artist_ids` may change on a published (or postponed) event too (D9 widened: lineups change, and artists don't touch seats, prices or sales). |
+| E4 (A) | `artist_ids` is the full list in POST and PATCH (PATCH replaces it): at most 20, no repeats, `[]` allowed; an unknown artist → `404 artist_not_found`. **Concurrent edits:** the event's lock makes two PATCHes run one after the other, but the second still replaces the first's list with its own (a lost update for whoever wrote first). Accepted: an organization's few managers rarely edit one lineup at the same moment. |
+| E5 (A) | `ticket_limit` 1 to 100; the name 1 to 200 characters, no control characters, not unique. Lowering `ticket_limit` keeps existing holds; in build step 5, lowering it below a release's `per_fan_limit` is refused. |
+| E6 (A) | `GET /organizer/events`: `status` (repeatable) and `q` (name) filters, **`when=upcoming|past|all`, default `upcoming`** (upcoming until `ends_at` passes, the same rule as `GET /tickets`); `sort=starts_at` or `-starts_at`, by default soonest first for `upcoming` and `all`, latest first for `past`; cursor paging on (`starts_at`, `event_id`); drafts included. |
+| E7 (A) | Its own organizer shape: ID, name, status, times, `ticket_limit`, `high_demand`, venue `{venue_id, name}`, layout `{layout_id, name}`, subcategory `{subcategory_id, name, category}`, artists `[{artist_id, name}]`, `has_tickets`, `created_at`, `updated_at`. |
+| E8 (A) | `DELETE /organizer/events/{event_id}` for a draft with no tickets: its artists, releases and windows go in the same transaction. A draft that was published before can still have holds (and payments) pointing to it → **`409 event_has_history`**, never a 500 (checked under the event's lock; the foreign key refusal maps to the same 409). Not a draft → `409 event_not_draft`; tickets → `409 event_has_tickets`. |
+| E9 (A) | Pickers: `GET /organizer/subcategories` (all, grouped by category), `GET /organizer/artists?q=` and `GET /organizer/cities?q=` (cursor-paged by name). Teams come with matches (build step 6). |
+| E10 (A) | No rate limit of its own: the per-client limit applies. |
+
+**PATCH by status (the owner's addition):**
+- **draft:** every field; `layout_id` refused once the event has a ticket (`409 event_has_tickets`).
+- **published and postponed:** name, `starts_at`, `ends_at`, `ticket_limit`, `high_demand`, `artist_ids`; any other field with a new value → `409 event_field_locked` (`details.fields`).
+- **cancelled:** every field → `409 event_cancelled`. **The order of the answers:** an invalid field value (a blank or too long name, a limit out of range, a repeated or non-positive artist ID) answers `400` before the event is read, so a cancelled event sent an invalid value answers 400, not 409. Only a valid change reaches the lock and the cancelled check.
+- **Times on an event that has started:** sending only a new `ends_at` (the start unchanged and already past) answers 400 on `ends_at`, "can't change: the event has already started", not "starts_at must be in the future". Times are truncated to microseconds (what Postgres stores) before they are compared and stored, so a time sent back with more digits is no change.
+
+**Locking:** every event write locks the event's row `FOR UPDATE` first. A ticket's insert takes `FOR KEY SHARE` on its event (the foreign key), which conflicts, so build step 4's ticket creation can't slip between "no tickets" and a layout change; two PATCHes run one after the other. **The layout:** create and a draft's layout change read the layout with `OrgLayoutVenue` `FOR KEY SHARE` (the lock the event's foreign key takes anyway, taken at the read, in the same transaction as the write). A layout deletion holding `FOR UPDATE` first makes it wait and then find no layout (`404 layout_not_found`); a deletion coming after waits for the event's transaction and then sees the event (`409 layout_in_use`). Never a foreign key error answered 500 (review fix, 2026-12-23). **The answer** of create and PATCH is read inside the transaction, so a failed read rolls the change back instead of answering 500 for a saved event.
+
+**`high_demand` (D10):** `EventInRushPeriod` also answers true when the event has `high_demand`, so new holds are rush holds from the first minute; a hold's length stays what it was when it was made.
+
+**The cache:** a change to an event that isn't a draft deletes `catalog:event-sales:v2:{event_id}` after the commit (`catalog.EventSalesForgetter`); the event page's micro-cache lasts 1 s. Drafts are never cached.
+
+**For build step 5's design (owner, 2026-12-23):** decide what happens to sale windows when a published event's times change, e.g. a window that now ends after the event starts.
+
+**What's built (2026-12-23):**
+- **Migration `20261223150000_events_high_demand`:** `events.high_demand boolean NOT NULL DEFAULT false`. `EventInRushPeriod` (checkout) is one `EXISTS` on the event: `high_demand`, or a window opened within the period; the event page's rush fields follow, since they use the same rule.
+- **Events** (`internal/organizer/events.go`, `event_repository.go`, `events_handler.go`, queries `db/queries/organizer_events.sql`): create (the venue from the layout; subcategory and artists checked; `created_by`), get, list (IDs by the keyset query, `ListOrgEventsAsc`/`Desc`, then the page in one query and its artists in another), PATCH by status under `LockOrgEvent` (`FOR UPDATE`), delete (artists, releases and, by cascade, windows, then the event). `catalog.EventSalesForgetter` clears `catalog:event-sales:v2:{id}` after a change to an event that isn't a draft.
+- **Pickers** (`lookups.go`, `lookup_repository.go`, `lookups_handler.go`): subcategories grouped by category; artists and cities sorted by lowered, trimmed name with the shared `nameCursor` (the venues cursor, renamed).
+- **Strict list parameters** in one place (`query.go`, `queryReader`): unknown or repeated parameters, `q` (1 to 100 characters, valid UTF-8, no control characters), `limit`, enumerations; the venues list uses it too.
+- **Routes:** every member reads events and the pickers; managers and owners create, change and delete events.
+
+**My calls, for review:**
+- **A field sent with its current value is no change:** a published event's PATCH carrying its own `layout_id` and `subcategory_id` passes, and so does a draft with tickets re-sending its layout. Only a new value is refused, and `event_field_locked` lists only those fields. A client may send the whole event back.
+- **The times are checked against the API server's clock** (`now` given to `NewEvents`), not Postgres's: it's a form check, not a race with holds, and servers keep their clocks synced (NTP).
+- **`sort` is kept next to `when`:** by default soonest first (`upcoming`, `all`), latest first (`past`); `sort` overrides either.
+- **`when` is evaluated on each page** (`now()` per query): an event ending while someone pages can move from upcoming to past between two pages. Harmless for an organizer's list.
+- **Delete checks in the order not a draft → tickets → history,** under the event's lock. The history check is kept although the foreign key also refuses (the mutation that removes it survives): the explicit check answers before anything is deleted, like build step 2's checks.
+- **`postponed` has no endpoint yet** that sets it; the tests set it directly. It follows the published rules.
+- **`GET /organizer/subcategories` refuses any query parameter** (strict, like every list).
+- **Changing a published event's times leaves its windows as they are** until build step 5 decides (above).
+
+**Review fixes (2026-12-23, owner's call (a)):** `OrgLayoutVenue` `FOR KEY SHARE` (above), with race tests for create and PATCH against a layout delete in both orders; the answer built in the transaction; the started-event message on `ends_at`; times truncated to microseconds; `ListEventsArtists` filters by the organization too. New tests: a PATCH refusal table (`TestUpdateEventRefusals`: name with a NUL, ticket limit, a repeated artist, `artist_not_found`, `subcategory_not_found`, nothing written; a draft moved to a layout at another venue takes that venue, checked in the answer and the row), the ID tie-breaker in both event orders and in the artists' name keyset, an event that has started but not ended still upcoming, a full last page with no cursor and an empty page after it, the exact two-year bound (allowed; a microsecond more refused), `when=past` latest first at the route level. Item 8 confirmed: the public `GET /layouts/{id}` reads the layout row, returns before `ListLayoutSeats` when it isn't public (`catalog.Repository.layout`), and the service answers 404 (`TestLayoutPublicFollowsItsEvents`, through `recordingConn`). Mutations of the fixes (throwaway Postgres, `-timeout 120s`): 13 caught of 13 (`FOR KEY SHARE` removed, the org filter, both answers read outside, no truncation, the started message, the bound `>=`, both tie-breakers, the artists' tie-breaker, `ends_at` → `starts_at` in `when`, a full page given a cursor, `when=past`'s default order).
+
+**Evidence:** `go vet ./...` clean; the full suite under `-race` on a throwaway Postgres (all migrations, the seed) with both Redis servers: all 23 packages pass. Race tests: two PATCHes at once (a rename and a new limit: the second waits on the event's lock, both kept); a ticket's insert (uncommitted) while a draft's layout changes (the change waits on the lock, then answers `409 event_has_tickets`). DB tests for every refusal (400 fields, `layout_not_found`, `subcategory_not_found`, `artist_not_found`, `event_field_locked` with its fields, `event_has_tickets`, `event_cancelled`, `matches_outside_event`, `event_not_draft`, `event_has_history` from the check and from the foreign key), the list's `when`/status/`q` filters and both orders at limits 1, 2 and 10, `high_demand` in `TestEventInRushPeriod`, and the routes (roles, null and empty PATCH bodies, strict parameters, the pickers). **Mutations** (throwaway Postgres, `-timeout 120s`): 21 caught of 22 (four rerun after their first versions broke the build); the survivor removes the history check, which the foreign key backs up (above). One mutation (a cursor repeating a page) first hung `TestLookups` until the timeout; its paging loops are now bounded, and it fails at once.
+
 ## 6.3 Build order (paused after each for review)
 
 1. **Members and organizer login:** migration (`organization_members`, `org_sessions`, the old login columns dropped, `created_by`/`updated_by`), `cmd/orgadmin`, login, logout, `GET /organizer/me`, `GET`/`POST`/`PATCH`/`DELETE /organizer/members`, the role checks. *(Built 2026-12-22: 6.4.)*
 2. **Venues (shared) and layouts (per organization, editable until tickets exist).** *(Built 2026-12-23: 6.5.)*
-3. **Events:** artists, `high_demand`, field locks, body IDs checked.
+3. **Events:** artists, `high_demand`, field locks, body IDs checked. *(Built 2026-12-23: 6.6.)*
 4. **Releases and seats:** the locked assignment and delete.
 5. **Windows, publish, back to draft (C′), cache invalidation; the per-fan release limit (deep review).**
 6. **Matches.**

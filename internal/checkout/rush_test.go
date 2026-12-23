@@ -207,6 +207,19 @@ func TestEventInRushPeriod(t *testing.T) {
 		{"a window just opened on another event", func(t *testing.T, tx Conn, _ fixture) {
 			newFixture(t, tx, 1).openWindowAgo(t, tx, time.Second, time.Hour, "")
 		}, false},
+		// D10 (docs/api-design.md 6.6): a high demand event is in its rush
+		// period all the time, its windows whatever they are.
+		{"a high demand event", func(t *testing.T, tx Conn, f fixture) {
+			if _, err := tx.Exec(context.Background(), `UPDATE events SET high_demand = true WHERE event_id = $1`, f.eventID); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"another event in high demand", func(t *testing.T, tx Conn, _ fixture) {
+			other := newFixture(t, tx, 1)
+			if _, err := tx.Exec(context.Background(), `UPDATE events SET high_demand = true WHERE event_id = $1`, other.eventID); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -97,7 +97,7 @@ type VenueQuery struct {
 	Q      string // a part of the name; "" = any
 	CityID int64  // 0 = any city
 	Limit  int
-	Cursor *venueCursor
+	Cursor *nameCursor
 }
 
 // VenuePage is one page of venues.

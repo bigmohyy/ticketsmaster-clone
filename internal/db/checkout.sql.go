@@ -496,12 +496,23 @@ SELECT
     SELECT
       1
     FROM
-      releases r
-      JOIN release_windows w ON w.release_id = r.release_id
+      events e
     WHERE
-      r.event_id = $1
-      AND w.starts_at <= now()
-      AND w.starts_at > now() - $2::bigint * interval '1 millisecond'
+      e.event_id = $1
+      AND (
+        e.high_demand
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            releases r
+            JOIN release_windows w ON w.release_id = r.release_id
+          WHERE
+            r.event_id = e.event_id
+            AND w.starts_at <= now()
+            AND w.starts_at > now() - $2::bigint * interval '1 millisecond'
+        )
+      )
   )::boolean AS in_period
 `
 
@@ -516,7 +527,9 @@ type EventInRushPeriodParams struct {
 // every hold time. The same rule for a new hold and for the event page
 // (decided 2026-12-05): the event's windows, not only the held tickets'.
 // A window that has already closed still counts during its period: the
-// rush it started is not over because a short presale ended.
+// rush it started is not over because a short presale ended. An event the
+// organizer marked high_demand is in its rush period all the time (D10,
+// docs/api-design.md 6.6): rush holds from the first minute.
 func (q *Queries) EventInRushPeriod(ctx context.Context, arg EventInRushPeriodParams) (bool, error) {
 	row := q.db.QueryRow(ctx, eventInRushPeriod, arg.EventID, arg.PeriodMs)
 	var in_period bool

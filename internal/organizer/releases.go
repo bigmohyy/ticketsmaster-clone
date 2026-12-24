@@ -156,6 +156,13 @@ type releaseHooks struct {
 	// transaction once the tickets are locked, before any is inserted,
 	// moved, deleted or checked.
 	afterTicketLock func()
+	// afterWindowEventLock runs inside AddWindow's and DeleteWindow's
+	// transaction once the event is locked, before the release is.
+	afterWindowEventLock func()
+	// afterWindowLock runs inside AddWindow's and DeleteWindow's
+	// transaction once the release is locked, before the count and the
+	// insert (the delete).
+	afterWindowLock func()
 	// afterInsert runs inside Assign's transaction once the missing
 	// tickets are inserted, before the commit.
 	afterInsert func()

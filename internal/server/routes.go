@@ -90,6 +90,8 @@ func registerRoutes(r chi.Router, deps Deps) {
 					r.Post("/events/{event_id}/releases", deps.Releases.Create)
 					r.Patch("/releases/{release_id}", deps.Releases.Update)
 					r.Delete("/releases/{release_id}", deps.Releases.Delete)
+					r.Post("/releases/{release_id}/windows", deps.Releases.AddWindow)
+					r.Delete("/windows/{window_id}", deps.Releases.DeleteWindow)
 					// Up to 20,000 seats a request (R3): the layouts'
 					// bucket, the other bulk seat write.
 					r.With(layoutWrites).Post("/releases/{release_id}/tickets", deps.Releases.Assign)

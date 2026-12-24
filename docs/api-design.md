@@ -246,10 +246,10 @@ Every organizer request checks that the resource belongs to the signed-in organi
 | PATCH | `/api/v1/organizer/releases/{release_id}` | Change name, type or price. Type locked while any ticket is held or sold (`409 release_type_locked`); a PATCH changing nothing writes nothing (built ✓) | 1 |
 | DELETE | `/api/v1/organizer/releases/{release_id}` | Only if none of its tickets are held or sold (`409 tickets_held_or_sold`); its available tickets and windows go with it (built ✓) | 1 |
 | POST | `/api/v1/organizer/releases/{release_id}/tickets` | Assign seats (`seat_ids`, `section_ids`, at most 20,000 seats): creates their tickets, or moves available ones; answers counts (built ✓) | 1 |
-| POST | `/api/v1/organizer/releases/{release_id}/windows` | Add a window: `starts_at`, `ends_at`, optional `presale_code` | 1 |
-| DELETE | `/api/v1/organizer/windows/{window_id}` | Remove a window | 1 |
+| POST | `/api/v1/organizer/releases/{release_id}/windows` | Add a window: optional `starts_at` (left out: now), `ends_at` (in the future, at or before the event's end), optional `presale_code` (trimmed, upper-cased); at most 20 per release; 201 `{"window": …}` (built ✓, 6.8) | 1 |
+| DELETE | `/api/v1/organizer/windows/{window_id}` | Remove a window, the last one of a published event too; 204 (built ✓, 6.8) | 1 |
 
-**Setup order:** create event → create releases → assign seats (this creates the tickets) → add windows → publish. Seats never assigned get no ticket. A release with no windows never goes on sale, which covers seats held back for guests. **A presale code belongs to one release of its event** (decided 2026-12-10; the database refuses another release of the event with the same code, 23P01 on `release_windows_presale_code_one_release`): adding a window answers it with a clear 409, and stores the code trimmed. A presale over several releases gets one code per release.
+**Setup order:** create event → create releases → assign seats (this creates the tickets) → add windows → publish. Seats never assigned get no ticket. A release with no windows never goes on sale, which covers seats held back for guests. **A presale code belongs to one release of its event** (decided 2026-12-10; the database refuses another release of the event with the same code, 23P01 on `release_windows_presale_code_one_release`): adding a window answers it with a clear 409, and stores the code trimmed and upper-cased (6.8 W2). A presale over several releases gets one code per release.
 
 ## Matches
 
@@ -1040,7 +1040,7 @@ Unit tests with the in-memory provider; database tests for every query; the race
 | D12 (B) | Delete a release only when none of its tickets is held or sold; its available tickets are deleted (those seats go back to no ticket). Price changes at any time (holds keep their copied price, sales theirs). Type locked while any ticket of the release is held or sold (revised 2026-12-24, the review of build step 4, call 1; corrected in its third round: under the release's `FOR UPDATE`, **every ticket of the release is locked in ticket ID order** (`LockReleaseTickets`, as the delete does), then checked, so a claim in progress (available → held) and a sale in progress (held → sold) are both waited for and seen; a claim that comes later waits and holds under the new type). |
 | D13 | Windows: add and delete only. A code used by another release → `409 presale_code_taken`; malformed → `400` with the field. Deleting an open window keeps existing holds. Overlapping windows allowed. |
 | D14 (B) | Publishing needs a release with a window **and** a ticket in such a release. |
-| D15 (C′) | Back to draft while the event has **no sales**: its active holds are released in the same transaction (seat cache cleared); `409` while any payment is in progress. Once sold, only cancel (Phase 3). |
+| D15 (revised 2026-12-24, 6.8 P3/P4; replaces C′) | **Unpublish** (`POST /organizer/events/{id}/unpublish`) is allowed even after sales: nothing sold → `draft` (hidden, fully editable); anything sold → `postponed` (shown to fans as postponed, no new holds, sold tickets stay valid, times editable under the published rules, publish again). Both lock the event `FOR UPDATE`, release the active holds in hold ID order (unstarted payments failed; an open payment page → `409 payment_in_progress`), free their tickets in ticket ID order and clear the caches after the commit. Refunds stay with cancel (Phase 3). |
 | D16 (A) | Cancelling (with refunds of orders) stays in Phase 3. |
 | D17 | **A per-fan limit per release, `releases.per_fan_limit`** (built at the end of build step 5): see 6.2. |
 | D18 (A) | The SQL seed stays; the Postman Organizer folder builds an event from nothing. |
@@ -1264,13 +1264,58 @@ Decisions R1-R9 (owner: A for all nine, with the additions below).
 - **`afterChange`** writes one warning per change, `failed=event_sales,section_tickets` naming whichever clears failed (`TestAfterChangeLogsOneWarning`).
 - **Evidence:** the full suite under `-race`, 22 of 23 packages (`TestHoldsWithTheCacheBreakerOpen` again, open-items); the new race tests 3 of 3 under `-race`; mutations 5 of 5 caught (the held/sold check disabled, the ticket read dropped, `LockReleaseTickets` without `FOR UPDATE`, the start-passed message, a failed clear left out of the warning). Removing the release's own `FOR UPDATE` from the type change survived the claim test: the ticket locks alone decide this race; the release lock still serializes two PATCHes of one release.
 
+## 6.8 Build step 5: windows, publish, unpublish, the per-fan release limit (agreed 2026-12-24)
+
+Owner's decisions: W1 A, W2 A, W3 A, W4 A, W5 agreed, P1 B (sharpened below), P2 A (publishing twice → 200, no change), P3/P4 replaced (below, D15 revised), F1 A, F2 A, F3 A, F4 A; Claude's calls in 5a and 5c accepted. Three parts, each paused for review: **5a** windows (`/code-review` on the diff), **5b** publish and unpublish (deep review), **5c** the per-fan release limit (deep review).
+
+**5a: windows**
+
+| # | Decision |
+|---|---|
+| W1 (A, revised in 5a's review) | `starts_at` is optional: left out → now (Postgres's clock), the recommended way to open sales at once; up to 15 minutes in the past → stored as now; further back → 400 "must not be in the past". `ends_at` required, in the future, after `starts_at` (compared only when both are given), ≤ the event's `ends_at`. Each field's problem is reported on its own. The answer shows the stored times (microseconds). |
+| W2 (A) | The presale code is trimmed and upper-cased, then must match `^[A-Z0-9-]{1,100}$` (400 on `presale_code`); blank after trimming → 400 (leave it out for a public window). The answer shows the stored code. |
+| W3 (A) | An event `PATCH` that would leave a window ending after the event's new `ends_at` → `409 windows_outside_event` with the window IDs (`details.window_ids`), like `matches_outside_event`. Checked for every status, under the event's `FOR UPDATE` (a window add holds the event `FOR SHARE`, so the two wait for each other). Closes the open item "Sale windows when a published event's times change". |
+| W4 (A) | Deleting the last window of a published event is allowed (sales pause; the event page follows its rules). |
+| W5 | At most 20 windows per release (`409 too_many_windows`); a cancelled event refuses window changes (`409 event_cancelled`). |
+
+Claude's calls (accepted): lock order event `FOR SHARE` → release, then insert or delete (the release `FOR NO KEY UPDATE` on an add, so two adds run one after the other and the cap of 20 is exact); the exclusion constraint (23P01) → `409 presale_code_taken`; after the commit, for an event that isn't a draft, the event-sales entry and the release's sections' ticket lists are cleared; codes shown per R9 (the service decides from the role). Endpoints: `POST /organizer/releases/{release_id}/windows` (201, the window), `DELETE /organizer/windows/{window_id}` (204), managers and owners.
+
+**5a as built (2026-12-24):**
+- `windows.go` (`Releases.AddWindow`, `DeleteWindow`, `checkWindow`), `window_repository.go`, `windows_handler.go`, `db/queries/organizer_windows.sql`; routes behind the manager role. No migration (the table, the code format check and the exclusion constraint exist).
+- **Add:** the checks that need no database first (W1 without the event's end, W2: the code must be ASCII letters, digits and dashes *before* it is upper-cased, so "ſ" or "ı" never turn into ASCII letters); then the event `FOR SHARE` (`LockOrgEventForWindow`, which reads its status and end), the end compared with the event's, the release `FOR NO KEY UPDATE`, the count (W5), the insert (23P01 → `409 presale_code_taken`); for a non-draft the release's sections are read in the transaction and cleared with the event-sales entry after the commit.
+- **Delete:** the event `FOR SHARE`, cancelled → 409, the delete by window and release (0 rows: deleted meanwhile, or with its release → `404 window_not_found`).
+- **W3** in event `PATCH`: whenever `ends_at` changes, under the event's `FOR UPDATE`, windows ending after the new end → `409 windows_outside_event` with the first 100 IDs and `details.count`.
+- **Review fixes (2026-12-24, no extra review):** W1 revised (`starts_at` optional, 15 minutes of slack, stored as now: `InsertWindow` writes `COALESCE(starts_at, now())`; the `ends_at > starts_at` CHECK (23514), reachable only when Postgres's clock passes an end the service checked against its own, → 400); `addWindowRequest.Validate` requires `ends_at` only (the owner's item 3 asked for both "is required", item 1 makes `starts_at` optional: item 1 wins); `DeleteWindow` locks the release `FOR NO KEY UPDATE` like an add (`LockReleaseForWindows`) before deleting and reading the sections; W3's `details.count`. Tests: `TestWindowStart` (left out, 10 minutes and 2 days in the past, both fields wrong at once), the published add's section clear, `TestWindowReleaseDeletedMeanwhile` (add → 404 `release_not_found`, delete → 404 `window_not_found`), `TestWindowDeletedTwiceAtOnce` (one 204, one 404), W3 with two windows and with 102. Mutations 7 of 7 after one more test (the count needed more than 100 windows); a start-after-end check removed in Go is still refused by the database's CHECK with the same 400.
+- **Claude's calls (for review):** `presale_code: null` is a public window like an absent one (only a blank string is refused); the answer is the window alone, not the whole release; W3 is checked for every status, not only published (W1's rule holds for drafts too); a window add and a seat assignment to the same release wait for each other (`FOR NO KEY UPDATE` against the assignment's `FOR SHARE`, at most about 0.7 s for 20,000 seats).
+- **Evidence:** `TestAddAndDeleteWindow`, `TestWindowRefusals`, `TestWindowCap`, `TestPresaleCodeTaken`, `TestEventEndBeforeWindows`; races on committed data: `TestWindowCapRace` (two adds at 19 → one `too_many_windows`), `TestWindowAddRacingEventEnd` (both orders: the window first → the PATCH `409 windows_outside_event`; the PATCH first → the window's 400), `TestPresaleCodeRace` (the other release's insert commits → `409`, rolls back → 201); the routes in `TestOrganizerReleaseRoutes`. The full suite under `-race` on a throwaway Postgres: 23 of 23 packages. Mutations 14 of 15 caught; the survivor, `[[:alnum:]-]` for `[A-Za-z0-9-]`, is equivalent (RE2's `[:alnum:]` is ASCII only).
+
+**5b: publish and unpublish (deep review)**
+
+- **P1 (B, sharpened by the owner):** `POST` and `PATCH /holds` read the event's status **in the same statement that takes `FOR KEY SHARE`** on the event, in the claim transaction, never from an earlier unlocked read. Publish and unpublish take the event `FOR UPDATE`, so a claim waiting on them reads the new status. A draft → 404; **a postponed event refuses new holds**; cancelled → 409 as today. Test: unpublish racing a claim, both orders → never a hold on a draft or postponed event.
+- **P2 (A):** publish accepts a **draft or a postponed** event: its `starts_at` in the future; at least one release with a window that hasn't ended **and** a ticket. Locks: event `FOR UPDATE`, then the layout `FOR SHARE` (closes the open item "Publishing locks the layout's row"). Publishing a published event → 200, no change.
+- **P3/P4 (replace D15's C′, owner 2026-12-24):** `POST /organizer/events/{id}/unpublish`, allowed even after sales.
+  - Nothing sold (no sold ticket, no `ticket_orders` row) → `draft`: hidden, fully editable as today.
+  - Anything sold → `postponed`: shown to fans as postponed, no new holds, sold tickets stay valid; the organizer can change times (postponed follows the published edit rules) and publish again. Refunds stay with cancel (Phase 3).
+  - Both: lock the event `FOR UPDATE`; release the active holds in hold ID order (each hold locked; unstarted payments failed; an open payment page → `409 payment_in_progress`, nothing changed); free their tickets in ticket ID order; after the commit clear the freed sections' seat lists, the event-sales entry and the layout's cache (closes the open item "Hiding a layout again clears its cache").
+  - Tests for both paths.
+- **P5:** `postponed` is now set by unpublish after sales (above).
+- **A change to an earlier decision, to build in 5b:** until now **a postponed event stayed on sale** (the catalog's buyable rule `event_status IN ('published', 'postponed')`, cache warming, `POST /holds`' "postponed still sells" test). Under P3/P4 it doesn't: the catalog stops treating postponed as on sale (the event page shows it as postponed, its seats unavailable, not warmed), and holds refuse it. Those tests change with it.
+
+**5c: the per-fan release limit (deep review), 6.2 plus**
+
+- **F1 (A):** `per_fan_limit: null` in a release `PATCH` clears it (the only field where null means something): then only `ticket_limit` applies.
+- **F2 (A):** an event `PATCH` lowering `ticket_limit` below any release's `per_fan_limit` → `409` with the release IDs.
+- **F3 (A):** `ticket_limit_exceeded` is checked first, then `release_limit_reached`.
+- **F4 (A):** not on the event page now (open item); fans see the limit in `release_limit_reached`'s `details`.
+- Claude's calls (accepted): `releases.per_fan_limit INT NULL CHECK (per_fan_limit > 0)`; the count is the fan's tickets in the release, held plus sold, two counts as `CountTicketsTowardLimit` does, under the hold's lock; lowering it keeps existing holds; the tests of 6.2 plus race tests.
+
 ## 6.3 Build order (paused after each for review)
 
 1. **Members and organizer login:** migration (`organization_members`, `org_sessions`, the old login columns dropped, `created_by`/`updated_by`), `cmd/orgadmin`, login, logout, `GET /organizer/me`, `GET`/`POST`/`PATCH`/`DELETE /organizer/members`, the role checks. *(Built 2026-12-22: 6.4.)*
 2. **Venues (shared) and layouts (per organization, editable until tickets exist).** *(Built 2026-12-23: 6.5.)*
 3. **Events:** artists, `high_demand`, field locks, body IDs checked. *(Built 2026-12-23: 6.6.)*
 4. **Releases and seats:** the locked assignment and delete. *(Built 2026-12-24: 6.7.)*
-5. **Windows, publish, back to draft (C′), cache invalidation; the per-fan release limit (deep review).**
+5. **Windows, publish, unpublish (D15 revised), cache invalidation; the per-fan release limit.** In three parts (6.8): 5a windows (`/code-review` on the diff), 5b publish and unpublish (deep review), 5c the per-fan release limit (deep review).
 6. **Matches.**
 7. **Postman Organizer folder, docs, full run.**
 

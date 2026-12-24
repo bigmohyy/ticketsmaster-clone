@@ -178,6 +178,46 @@ func TestOrganizerReleaseRoutes(t *testing.T) {
 		t.Errorf("one byte over the body limit: %d %.200s", rec.Code, rec.Body)
 	}
 
+	// Windows (6.8, 5a): managers add and delete; viewers can't, and see
+	// the code hidden.
+	winBody := `{"starts_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `","ends_at":"` +
+		time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339) + `","presale_code":" fans-1 "}`
+	if rec := send(http.MethodPost, "/api/v1/organizer/releases/"+rel+"/windows", viewerToken, winBody); rec.Code != http.StatusForbidden {
+		t.Errorf("viewer adds a window: %d, want 403", rec.Code)
+	}
+	rec = send(http.MethodPost, "/api/v1/organizer/releases/"+rel+"/windows", managerToken, winBody)
+	var win struct {
+		Window struct {
+			ID          int64   `json:"window_id"`
+			PresaleCode *string `json:"presale_code"`
+		}
+	}
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &win) != nil || win.Window.PresaleCode == nil || *win.Window.PresaleCode != "FANS-1" {
+		t.Fatalf("manager adds a window: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodGet, "/api/v1/organizer/releases/"+rel, viewerToken, ""); rec.Code != http.StatusOK ||
+		strings.Contains(rec.Body.String(), "FANS-1") || !strings.Contains(rec.Body.String(), `"presale":true`) {
+		t.Errorf("viewer reads the window: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodPost, "/api/v1/organizer/releases/"+rel+"/windows", managerToken, `{"starts_at":"2030-01-01T00:00:00Z"}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), `"ends_at"`) {
+		t.Errorf("a window without ends_at: %d %s", rec.Code, rec.Body)
+	}
+	winID := strconv.FormatInt(win.Window.ID, 10)
+	if rec := send(http.MethodDelete, "/api/v1/organizer/windows/"+winID, viewerToken, ""); rec.Code != http.StatusForbidden {
+		t.Errorf("viewer deletes a window: %d, want 403", rec.Code)
+	}
+	if rec := send(http.MethodDelete, "/api/v1/organizer/windows/"+winID, managerToken, ""); rec.Code != http.StatusNoContent {
+		t.Errorf("delete a window: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodDelete, "/api/v1/organizer/windows/"+winID, managerToken, ""); rec.Code != http.StatusNotFound ||
+		!strings.Contains(rec.Body.String(), "window_not_found") {
+		t.Errorf("delete it again: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodDelete, "/api/v1/organizer/windows/x", managerToken, ""); rec.Code != http.StatusBadRequest {
+		t.Errorf("a bad window ID: %d, want 400", rec.Code)
+	}
+
 	// DELETE: 204 (its available ticket goes with it), then 404.
 	if rec := send(http.MethodDelete, "/api/v1/organizer/releases/"+rel, viewerToken, ""); rec.Code != http.StatusForbidden {
 		t.Errorf("viewer deletes: %d, want 403", rec.Code)

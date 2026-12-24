@@ -389,6 +389,17 @@ func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p Eve
 				return errMatchesOutsideEvent
 			}
 		}
+		if !next.endsAt.Equal(cur.endsAt) {
+			// W3: no window may end after the event's new end. A window
+			// add holds the event FOR SHARE, so it waits for this lock.
+			ids, total, err := tx.windowsEndingAfter(ctx, eventID, next.endsAt)
+			if err != nil {
+				return err
+			}
+			if len(ids) > 0 {
+				return errWindowsOutsideEvent(ids, total)
+			}
+		}
 		if p.ArtistIDs != nil {
 			if err := tx.checkArtists(ctx, *p.ArtistIDs); err != nil {
 				return err

@@ -299,7 +299,8 @@ func TestUpdateEventTimes(t *testing.T) {
 	if _, err := w.events.Update(ctx, w.orgID, w.userID, e.ID, EventPatch{StartsAt: new(time.Now().Add(-time.Hour))}); fieldsOf(t, err)["starts_at"] == "" {
 		t.Errorf("starting in the past accepted")
 	}
-	// An event that has started changes its name, not its times.
+	// A published event that has started changes its name, not its times.
+	setStatus(t, tx, e.ID, "published")
 	if _, err := tx.Exec(ctx, `UPDATE events SET starts_at = now() - interval '1 hour', ends_at = now() + interval '5 hours' WHERE event_id = $1`, e.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +315,53 @@ func TestUpdateEventTimes(t *testing.T) {
 	_, err = w.events.Update(ctx, w.orgID, w.userID, e.ID, EventPatch{EndsAt: new(time.Now().Add(6 * time.Hour))})
 	if f := fieldsOf(t, err); !strings.Contains(f["ends_at"], "already started") || f["starts_at"] != "" {
 		t.Errorf("changing a started event's end: fields = %v", f)
+	}
+	// Moved to valid future times, a started event is still refused (E2),
+	// and so is an event that has ended.
+	future := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	_, err = w.events.Update(ctx, w.orgID, w.userID, e.ID, EventPatch{StartsAt: new(future), EndsAt: new(future.Add(time.Hour))})
+	if f := fieldsOf(t, err); !strings.Contains(f["starts_at"], "already started") || !strings.Contains(f["ends_at"], "already started") {
+		t.Errorf("a started event moved to the future: fields = %v", f)
+	}
+	ended, err := w.events.Create(ctx, w.orgID, w.userID, w.input("Ended"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setStatus(t, tx, ended.ID, "published")
+	if _, err := tx.Exec(ctx, `UPDATE events SET starts_at = now() - interval '2 days', ends_at = now() - interval '1 day' WHERE event_id = $1`, ended.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.events.Update(ctx, w.orgID, w.userID, ended.ID, EventPatch{StartsAt: new(future)})
+	if f := fieldsOf(t, err); !strings.Contains(f["starts_at"], "already started") {
+		t.Errorf("an ended event moved to the future: fields = %v", f)
+	}
+	// The lock is the published status's only: a draft or a postponed
+	// event whose date passed moves to new times that pass
+	// checkEventTimes, and still not into the past.
+	for _, status := range []string{"draft", "postponed"} {
+		passed, err := w.events.Create(ctx, w.orgID, w.userID, w.input("Passed "+status))
+		if err != nil {
+			t.Fatal(err)
+		}
+		setStatus(t, tx, passed.ID, status)
+		if _, err := tx.Exec(ctx, `UPDATE events SET starts_at = now() - interval '2 days', ends_at = now() - interval '1 day' WHERE event_id = $1`, passed.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.events.Update(ctx, w.orgID, w.userID, passed.ID, EventPatch{StartsAt: new(time.Now().Add(-time.Hour)), EndsAt: new(future)})
+		if f := fieldsOf(t, err); !strings.Contains(f["starts_at"], "future") {
+			t.Errorf("a %s event moved into the past: fields = %v", status, f)
+		}
+		// Only ends_at sent: the answer asks for a new starts_at.
+		_, err = w.events.Update(ctx, w.orgID, w.userID, passed.ID, EventPatch{EndsAt: new(future)})
+		if f := fieldsOf(t, err); f["starts_at"] != "the event's start has passed: send a new starts_at with ends_at" || len(f) != 1 {
+			t.Errorf("a %s event, only ends_at sent: fields = %v", status, f)
+		}
+		got, err := w.events.Update(ctx, w.orgID, w.userID, passed.ID, EventPatch{StartsAt: new(future), EndsAt: new(future.Add(time.Hour))})
+		if err != nil {
+			t.Errorf("a %s event whose date passed moved to the future: %v", status, err)
+		} else if !got.StartsAt.Equal(future) {
+			t.Errorf("a %s event: starts_at = %v, want %v", status, got.StartsAt, future)
+		}
 	}
 	// Times are truncated to microseconds: the stored start sent back with
 	// nanoseconds added is no change, so the started event accepts it.

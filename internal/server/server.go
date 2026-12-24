@@ -94,6 +94,8 @@ type Deps struct {
 	// (subcategories, artists, cities) (step 6, build step 3). Required.
 	Events  *organizer.EventsHandler
 	Lookups *organizer.LookupsHandler
+	// Releases serves the organizer's releases and seat assignment (6.7).
+	Releases *organizer.ReleasesHandler
 }
 
 func New(deps Deps) http.Handler {
@@ -107,8 +109,8 @@ func New(deps Deps) http.Handler {
 	if deps.Catalog == nil || deps.Auth == nil || deps.Holds == nil || deps.Payments == nil || deps.Webhooks == nil || deps.Orders == nil || deps.Sessions == nil {
 		panic("server.New: Deps.Catalog, Deps.Auth, Deps.Holds, Deps.Payments, Deps.Webhooks, Deps.Orders and Deps.Sessions are required") // a wiring bug in main
 	}
-	if deps.OrgSessions == nil || deps.Members == nil || deps.Venues == nil || deps.Layouts == nil || deps.Events == nil || deps.Lookups == nil {
-		panic("server.New: Deps.OrgSessions, Deps.Members, Deps.Venues, Deps.Layouts, Deps.Events and Deps.Lookups are required") // a wiring bug in main
+	if deps.OrgSessions == nil || deps.Members == nil || deps.Venues == nil || deps.Layouts == nil || deps.Events == nil || deps.Lookups == nil || deps.Releases == nil {
+		panic("server.New: Deps.OrgSessions, Deps.Members, Deps.Venues, Deps.Layouts, Deps.Events, Deps.Lookups and Deps.Releases are required") // a wiring bug in main
 	}
 	rl := deps.RateLimit
 	r := chi.NewRouter()

@@ -12,20 +12,21 @@ import (
 
 // The events endpoints' limits (docs/api-design.md 6.6, E2, E4, E5).
 const (
-	maxEventNameLen   = 200
-	maxTicketLimit    = 100
-	maxEventArtists   = 20
-	maxEventAhead     = 2 * 365 * 24 * time.Hour
-	maxEventLength    = 30 * 24 * time.Hour
-	eventStatusDraft  = "draft"
-	eventStatusCancel = "cancelled"
-	eventWhenUpcoming = "upcoming"
-	eventWhenPast     = "past"
-	eventWhenAll      = "all"
-	eventSortSoonest  = "starts_at"
-	eventSortLatest   = "-starts_at"
-	eventLockedLayout = "layout_id"
-	eventLockedSubcat = "subcategory_id"
+	maxEventNameLen      = 200
+	maxTicketLimit       = 100
+	maxEventArtists      = 20
+	maxEventAhead        = 2 * 365 * 24 * time.Hour
+	maxEventLength       = 30 * 24 * time.Hour
+	eventStatusDraft     = "draft"
+	eventStatusPublished = "published"
+	eventStatusCancel    = "cancelled"
+	eventWhenUpcoming    = "upcoming"
+	eventWhenPast        = "past"
+	eventWhenAll         = "all"
+	eventSortSoonest     = "starts_at"
+	eventSortLatest      = "-starts_at"
+	eventLockedLayout    = "layout_id"
+	eventLockedSubcat    = "subcategory_id"
 )
 
 // eventStatuses are the statuses an event can have (the events table's
@@ -335,11 +336,23 @@ func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p Eve
 		if timesChanged {
 			now := e.now()
 			bad := problems{}
-			if next.startsAt.Equal(cur.startsAt) && !cur.startsAt.After(now) {
-				// Only ends_at changes, on an event that has started:
-				// "starts_at must be in the future" would name the field
-				// the organizer didn't send.
-				bad.add("ends_at", "can't change: the event has already started")
+			if cur.status == eventStatusPublished && !cur.startsAt.After(now) {
+				// E2: a published event that has started (or ended)
+				// keeps its times, even when the new ones would be
+				// valid; the answer names the fields that changed. A
+				// draft or a postponed event whose date passed may move
+				// to new times that pass checkEventTimes.
+				if !next.startsAt.Equal(cur.startsAt) {
+					bad.add("starts_at", "can't change: the event has already started")
+				}
+				if !next.endsAt.Equal(cur.endsAt) {
+					bad.add("ends_at", "can't change: the event has already started")
+				}
+			} else if next.startsAt.Equal(cur.startsAt) && !cur.startsAt.After(now) {
+				// A draft or postponed event whose start passed, with
+				// only ends_at sent: the start it keeps is the problem,
+				// so the answer asks for a new one.
+				bad.add("starts_at", "the event's start has passed: send a new starts_at with ends_at")
 			} else {
 				checkEventTimes(bad, next.startsAt, next.endsAt, now)
 			}

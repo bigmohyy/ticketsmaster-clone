@@ -68,6 +68,10 @@ func registerRoutes(r chi.Router, deps Deps) {
 				r.Get("/subcategories", deps.Lookups.Subcategories)
 				r.Get("/artists", deps.Lookups.Artists)
 				r.Get("/cities", deps.Lookups.Cities)
+				// Releases and their windows (6.7); presale codes only
+				// for owners and managers (R9).
+				r.Get("/events/{event_id}/releases", deps.Releases.List)
+				r.Get("/releases/{release_id}", deps.Releases.Get)
 				// Managers and owners change them (M2). Creating and
 				// replacing a layout, up to 100,000 seats each, share one
 				// per-user bucket (RATE_LIMIT_LAYOUTS, 6.5 decision 6).
@@ -83,6 +87,12 @@ func registerRoutes(r chi.Router, deps Deps) {
 					r.Post("/events", deps.Events.Create)
 					r.Patch("/events/{event_id}", deps.Events.Update)
 					r.Delete("/events/{event_id}", deps.Events.Delete)
+					r.Post("/events/{event_id}/releases", deps.Releases.Create)
+					r.Patch("/releases/{release_id}", deps.Releases.Update)
+					r.Delete("/releases/{release_id}", deps.Releases.Delete)
+					// Up to 20,000 seats a request (R3): the layouts'
+					// bucket, the other bulk seat write.
+					r.With(layoutWrites).Post("/releases/{release_id}/tickets", deps.Releases.Assign)
 				})
 				// Members are managed by owners only (M2).
 				r.Group(func(r chi.Router) {

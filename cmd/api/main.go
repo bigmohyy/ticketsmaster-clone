@@ -223,6 +223,7 @@ func run() error {
 	var seatCache checkout.SeatCache
 	var layoutCache organizer.LayoutCache         // nil without Redis
 	var eventSalesCache organizer.EventSalesCache // nil without Redis
+	var sectionTicketsCache organizer.SectionTicketsCache
 	if cfg.RedisURL != "" {
 		redisCache, err := cache.NewRedis(cfg.RedisURL)
 		if err != nil {
@@ -248,7 +249,11 @@ func run() error {
 		cachePinger = redisCache
 		sessionCache = redisCache
 		rushCache = redisCache
-		seatCache = catalog.NewSectionTicketsForgetter(redisCache)
+		// One forgetter for every change to seat statuses: holds and the
+		// organizer's releases alike.
+		sectionTickets := catalog.NewSectionTicketsForgetter(redisCache)
+		seatCache = sectionTickets
+		sectionTicketsCache = sectionTickets
 		layoutCache = catalog.NewLayoutForgetter(redisCache)
 		eventSalesCache = catalog.NewEventSalesForgetter(redisCache)
 	}
@@ -381,9 +386,10 @@ func run() error {
 			Venues:      organizer.NewVenuesHandler(organizer.NewVenues(organizer.NewRepository(pool))),
 			// Organizers read their own layouts straight from Postgres
 			// (catalogRepo, never the cache); changes clear the cache.
-			Layouts: organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(pool), catalogRepo, layoutCache)),
-			Events:  organizer.NewEventsHandler(organizer.NewEvents(organizer.NewRepository(pool), eventSalesCache, time.Now)),
-			Lookups: organizer.NewLookupsHandler(organizer.NewLookups(organizer.NewRepository(pool))),
+			Layouts:  organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(pool), catalogRepo, layoutCache)),
+			Events:   organizer.NewEventsHandler(organizer.NewEvents(organizer.NewRepository(pool), eventSalesCache, time.Now)),
+			Lookups:  organizer.NewLookupsHandler(organizer.NewLookups(organizer.NewRepository(pool))),
+			Releases: organizer.NewReleasesHandler(organizer.NewReleases(organizer.NewRepository(pool), eventSalesCache, sectionTicketsCache)),
 		}),
 
 		// Go's server has no timeouts by default. Without them, slow or

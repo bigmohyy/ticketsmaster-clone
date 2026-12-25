@@ -37,7 +37,7 @@ func TestSeatStatus(t *testing.T) {
 		{"sold", "published", true, "sold", open, SeatUnavailable},
 		{"no ticket for this seat", "published", false, "", windowState{}, SeatUnavailable},
 		{"event cancelled", "cancelled", true, "available", open, SeatUnavailable},
-		{"event postponed: still on sale", "postponed", true, "available", open, SeatAvailable},
+		{"event postponed: sells nothing (6.8)", "postponed", true, "available", open, SeatUnavailable},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

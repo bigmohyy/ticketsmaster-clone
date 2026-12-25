@@ -503,9 +503,9 @@ func TestEventsOpeningSoon(t *testing.T) {
 		})
 	}
 
-	// A postponed event stays on sale, so it is warmed; a draft or a
-	// cancelled event is not on sale to anyone, so it is not.
-	for status, want := range map[string]int{"postponed": 1, "draft": 0, "cancelled": 0} {
+	// Only a published event is on sale, so only it is warmed; a draft, a
+	// cancelled or (since 6.8) a postponed event sells to no one.
+	for status, want := range map[string]int{"published": 1, "postponed": 0, "draft": 0, "cancelled": 0} {
 		if _, err := tx.Exec(ctx, `UPDATE events SET event_status = $1 WHERE event_name = 'Repo Test Event'`, status); err != nil {
 			t.Fatal(err)
 		}

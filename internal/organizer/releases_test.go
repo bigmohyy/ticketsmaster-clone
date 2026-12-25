@@ -131,12 +131,15 @@ func holdTicket(t *testing.T, conn Conn, holdID, ticketID int64) {
 	}
 }
 
-func sellTicket(t *testing.T, conn Conn, ticketID int64) {
+// sellTicket sells a ticket to a new buyer and returns the buyer: on
+// committed data, the caller must delete it (a committed world's fans).
+func sellTicket(t *testing.T, conn Conn, ticketID int64) int64 {
 	t.Helper()
 	fan, _ := user(t, conn, "buyer")
 	if _, err := conn.Exec(ctx, `UPDATE tickets SET ticket_status = 'sold', owner_id = $1, barcode = $2 WHERE ticket_id = $3`, fan, "B"+tag(), ticketID); err != nil {
 		t.Fatal(err)
 	}
+	return fan
 }
 
 func TestCreateAndReadRelease(t *testing.T) {

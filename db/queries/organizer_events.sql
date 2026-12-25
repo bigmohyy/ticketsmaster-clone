@@ -300,3 +300,88 @@ ORDER BY
   city_id
 LIMIT
   sqlc.arg (row_limit);
+
+-- name: EventHasSales :one
+-- EventHasSales says whether any ticket of the event was ever sold: one is
+-- sold now, or a sale row exists (a refunded order keeps its tickets valid
+-- until Phase 4, 5.5e). An unpublish then makes the event postponed, not a
+-- draft (6.8 P3/P4).
+SELECT
+  (
+    EXISTS (
+      SELECT
+        1
+      FROM
+        tickets t
+      WHERE
+        t.event_id = sqlc.arg (event_id)
+        AND t.ticket_status = 'sold'
+    )
+    OR EXISTS (
+      SELECT
+        1
+      FROM
+        ticket_orders o
+        JOIN tickets t ON t.ticket_id = o.ticket_id
+      WHERE
+        t.event_id = sqlc.arg (event_id)
+    )
+  )::boolean;
+
+-- name: EventPublishable :one
+-- EventPublishable says, by Postgres's clock like the windows (5b review,
+-- item 3), whether the event's start is still ahead (starts_ahead) and
+-- whether it has a release with a window that hasn't ended and at least
+-- one ticket (sellable; 6.8 P2, D14).
+SELECT
+  e.starts_at > now() AS starts_ahead,
+  EXISTS (
+    SELECT
+      1
+    FROM
+      releases r
+    WHERE
+      r.event_id = sqlc.arg (event_id)
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          release_windows w
+        WHERE
+          w.release_id = r.release_id
+          AND w.ends_at > now()
+      )
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          tickets t
+        WHERE
+          t.release_id = r.release_id
+      )
+  )::boolean AS sellable
+FROM
+  events e
+WHERE
+  e.event_id = sqlc.arg (event_id);
+
+-- name: SetEventStatus :exec
+UPDATE events
+SET
+  event_status = sqlc.arg (event_status),
+  updated_by = sqlc.arg (user_id),
+  updated_at = now()
+WHERE
+  event_id = sqlc.arg (event_id);
+
+-- name: LayoutSectionIDs :many
+-- LayoutSectionIDs returns a layout's sections, whose cached entries go
+-- with the layout's when its visibility may change (publish, unpublish).
+SELECT
+  section_id
+FROM
+  sections
+WHERE
+  layout_id = sqlc.arg (layout_id)
+ORDER BY
+  section_id;

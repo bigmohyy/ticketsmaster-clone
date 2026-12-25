@@ -123,9 +123,13 @@ type testHooks struct {
 	// afterHoldRead runs inside PATCH's snapshot, between the hold's read
 	// and its tickets' (proves the reads are one snapshot).
 	afterHoldRead func()
-	// beforeLock runs inside PATCH's transaction, before the hold's lock
-	// (proves the checks under the lock).
+	// beforeLock runs inside PATCH's transaction, before its first lock
+	// (the event's; proves the checks under the locks).
 	beforeLock func()
+	// betweenPatchLocks runs inside PATCH's transaction, after its first
+	// lock and before its second (event, then hold: proves the order an
+	// unpublish shares).
+	betweenPatchLocks func()
 	// beforeCreate runs inside POST's transaction, before its re-checks
 	// (proves them).
 	beforeCreate func()
@@ -321,14 +325,14 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 
 // checkEventForNewHold checks the event of a new hold for n tickets: it
 // exists and isn't a draft (404: a draft is private to its organizer and
-// looks missing, as in the catalog), isn't cancelled (409 not_on_sale; a
-// postponed event still sells, the catalog shows its seats), and allows n
-// tickets at all (409 ticket_limit_exceeded).
+// looks missing, as in the catalog), isn't cancelled or postponed (409
+// not_on_sale; a postponed event takes no new holds since 6.8 P3/P4), and
+// allows n tickets at all (409 ticket_limit_exceeded).
 func checkEventForNewHold(event eventForHold, ok bool, n int) error {
 	switch {
-	case !ok || event.Status == "draft":
+	case !ok || event.Status == eventDraft:
 		return errEventNotFound
-	case event.Status == "cancelled":
+	case event.Status == eventCancelled || event.Status == eventPostponed:
 		return errNotOnSale
 	case n > event.TicketLimit:
 		return errTicketLimitExceeded
@@ -713,7 +717,10 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 	err = s.inTx(ctx, func(tx *Repository) error {
 		changed = nil // a retry starts over
 		s.hooks.run(s.hooks.beforeCreate)
-		event, ok, err := tx.eventForHold(ctx, eventID)
+		// The status a claim decides on, read under FOR KEY SHARE (6.8
+		// P1): an unpublish committing first is seen; one starting later
+		// waits for this transaction.
+		event, ok, err := tx.lockEventForHold(ctx, eventID)
 		if err != nil {
 			return err
 		}
@@ -781,10 +788,11 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 
 // GetHold returns one of the fan's holds (GET /holds/{hold_id}): 404 when
 // it doesn't exist or is another fan's, 410 once it has ended or is past
-// its expiry by Postgres's clock (before the worker caught it). A hold of
-// an event that went back to draft is still answered 200, deliberately
-// (decided 2026-12-03): it is the fan's own; whether such holds are
-// released is decided with step 6. POST and PATCH answer 404 for a draft.
+// its expiry by Postgres's clock (before the worker caught it). An
+// unpublish ends every active hold of its event (6.8 P3/P4), so a hold of a
+// draft or postponed event has ended: 410 like any other. A hold that ended
+// is the fan's own and is still shown that way, whatever its event's
+// status (decided 2026-12-03); POST and PATCH answer 404 for a draft.
 func (s *Service) GetHold(ctx context.Context, userID, holdID int64) (Hold, error) {
 	var hold Hold
 	err := s.repo.inSnapshot(ctx, func(tx *Repository) error {

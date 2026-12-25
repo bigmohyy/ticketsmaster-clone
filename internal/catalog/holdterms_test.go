@@ -39,7 +39,7 @@ func TestWithHoldTerms(t *testing.T) {
 		t.Errorf("published: %+v, %v; want the event with rush, 5m", data, err)
 	}
 
-	for status, want := range map[string]*HoldTerms{"draft": nil, "cancelled": {}} {
+	for status, want := range map[string]*HoldTerms{"draft": nil, "cancelled": {}, "postponed": {}} {
 		events := fakeEvents{data: EventData{Event: Event{ID: 2, Status: status}}}
 		calls = 0
 		data, err := WithHoldTerms(events, fakeTerms{rush: true, calls: &calls}).EventData(ctx, 2)

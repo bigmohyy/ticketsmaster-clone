@@ -386,8 +386,9 @@ func run() error {
 			Venues:      organizer.NewVenuesHandler(organizer.NewVenues(organizer.NewRepository(pool))),
 			// Organizers read their own layouts straight from Postgres
 			// (catalogRepo, never the cache); changes clear the cache.
-			Layouts:  organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(pool), catalogRepo, layoutCache)),
-			Events:   organizer.NewEventsHandler(organizer.NewEvents(organizer.NewRepository(pool), eventSalesCache, time.Now)),
+			Layouts: organizer.NewLayoutsHandler(organizer.NewLayouts(organizer.NewRepository(pool), catalogRepo, layoutCache)),
+			Events: organizer.NewEventsHandler(organizer.NewEvents(organizer.NewRepository(pool), eventSalesCache, time.Now).
+				WithPublishing(layoutCache, sectionTicketsCache, cfg.Payments.ExpiryGrace)),
 			Lookups:  organizer.NewLookupsHandler(organizer.NewLookups(organizer.NewRepository(pool))),
 			Releases: organizer.NewReleasesHandler(organizer.NewReleases(organizer.NewRepository(pool), eventSalesCache, sectionTicketsCache)),
 		}),

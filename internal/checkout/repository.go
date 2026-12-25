@@ -75,7 +75,22 @@ type eventForHold struct {
 	TicketLimit int
 }
 
-// eventForHold returns the event, ok false when it doesn't exist.
+// lockEventForHold reads the event in the same statement that takes FOR
+// KEY SHARE on it (6.8 P1): the read a claim decides on. ok false when it
+// doesn't exist.
+func (r *Repository) lockEventForHold(ctx context.Context, eventID int64) (eventForHold, bool, error) {
+	row, err := r.q.LockEventForHold(ctx, eventID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return eventForHold{}, false, nil
+	}
+	if err != nil {
+		return eventForHold{}, false, fmt.Errorf("lock event for hold: %w", err)
+	}
+	return eventForHold{Status: row.EventStatus, TicketLimit: int(row.TicketLimit)}, true, nil
+}
+
+// eventForHold returns the event, ok false when it doesn't exist; unlocked,
+// for the checks before a claim (the claim reads it again, locked).
 func (r *Repository) eventForHold(ctx context.Context, eventID int64) (eventForHold, bool, error) {
 	row, err := r.q.GetEventForHold(ctx, eventID)
 	if errors.Is(err, pgx.ErrNoRows) {

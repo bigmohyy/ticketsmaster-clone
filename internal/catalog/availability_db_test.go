@@ -468,9 +468,17 @@ func TestSectionPageIsTheSameFromTheCache(t *testing.T) {
 	}
 }
 
+// A cancelled event, and (6.8 P3/P4) a postponed one, sell nothing: both
+// SQL copies of the "buyable now" rule agree.
 func TestCancelledEventHasNothingForSale(t *testing.T) {
+	for _, status := range []string{"cancelled", "postponed"} {
+		t.Run(status, func(t *testing.T) { nothingForSale(t, status) })
+	}
+}
+
+func nothingForSale(t *testing.T, status string) {
 	tx, svc, eventID, _ := availSetup(t)
-	if _, err := tx.Exec(context.Background(), `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, eventID); err != nil {
+	if _, err := tx.Exec(context.Background(), `UPDATE events SET event_status = $2 WHERE event_id = $1`, eventID, status); err != nil {
 		t.Fatal(err)
 	}
 

@@ -274,8 +274,9 @@ func seatViews(page *SectionPage, section LayoutSection, sales EventSales, ticke
 // seatStatus decides what a fan sees for one seat. The first rule that
 // applies wins:
 //
-//  1. the event is cancelled, the seat has no ticket, or its ticket is
-//     held or sold: unavailable;
+//  1. the event is cancelled or postponed (6.8: a postponed event sells
+//     nothing), the seat has no ticket, or its ticket is held or sold:
+//     unavailable;
 //  2. a public window of its release is open: available;
 //  3. only a presale window is open: presale;
 //  4. a window opens later: not_yet_on_sale;
@@ -283,7 +284,7 @@ func seatViews(page *SectionPage, section LayoutSection, sales EventSales, ticke
 //     closed): unavailable.
 func seatStatus(eventStatus string, hasTicket bool, ticketStatus string, st windowState) SeatStatus {
 	switch {
-	case eventStatus == "cancelled" || !hasTicket || ticketStatus != "available":
+	case eventStatus == eventCancelled || eventStatus == eventPostponed || !hasTicket || ticketStatus != "available":
 		return SeatUnavailable
 	case st.publicOpen:
 		return SeatAvailable
@@ -345,7 +346,7 @@ func (s *Service) EventPage(ctx context.Context, eventID int64) (EventPage, erro
 //     (their price stays null);
 //     a window already open never gives a "next" start (Claude's call: a
 //     release with no tickets yet in an open window has no date to show);
-//   - sold_out, sales_ended, cancelled: both null.
+//   - sold_out, sales_ended, cancelled, postponed: both null.
 //
 // The earliest start wins where several windows qualify.
 func saleDates(status SaleStatus, releases []ReleaseStock, windows []SaleWindow, now time.Time) (onSaleAt, presaleAt *time.Time) {
@@ -464,7 +465,7 @@ func windowsByRelease(windows []SaleWindow, now time.Time) map[int64]windowState
 //     opening later, public or presale: the releases its dates come from
 //     (decided 2026-12-10, the third review of build step 7, replacing
 //     public first); releases with no tickets yet have no price;
-//   - sold_out, sales_ended, cancelled: none.
+//   - sold_out, sales_ended, cancelled, postponed: none.
 //
 // Both are nil if there are none (a not_yet_on_sale event whose releases
 // have no tickets yet, or no windows at all).
@@ -523,7 +524,8 @@ func widen(lowest, highest *int64, price int64) (*int64, *int64) {
 // saleStatus decides the event's sale status at time now (decided
 // 2026-12-10, the third review; Step 4 design 4.6). The first rule that
 // holds wins, in the order of the SaleStatus constants:
-//  1. the event is cancelled → cancelled;
+//  1. the event is cancelled → cancelled; postponed → postponed (6.8:
+//     unpublished after sales, it sells nothing until published again);
 //  2. a public window open now has available tickets → on_sale;
 //  3. only presale windows open now have available tickets → presale;
 //  4. a window open now has held tickets → all_held (a hold ending unpaid
@@ -544,11 +546,15 @@ func widen(lowest, highest *int64, price int64) (*int64, *int64) {
 //
 // Tickets in releases whose windows have all closed never decide the
 // status, and neither do releases with no windows at all (seats held back,
-// like a production hold). Refusing to publish an event whose releases have
-// no windows is planned for the organizer side (open-items, Phase 1 step 6).
+// like a production hold). Publishing needs a release with a window that
+// hasn't ended and a ticket (6.8 P2), but rule 7 stays: a published event
+// can lose its windows later (W4: deleting the last one pauses sales).
 func saleStatus(eventStatus string, releases []ReleaseStock, windows []SaleWindow, now time.Time) SaleStatus {
-	if eventStatus == "cancelled" {
+	switch eventStatus {
+	case eventCancelled:
 		return SaleCancelled
+	case eventPostponed:
+		return SalePostponed
 	}
 
 	states := windowsByRelease(windows, now)

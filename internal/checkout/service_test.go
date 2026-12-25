@@ -398,10 +398,10 @@ func TestCreateHoldChecks(t *testing.T) {
 			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
 			return CreateHoldInput{TicketIDs: f.tickets[:1]}
 		}, "not_on_sale"},
-		{"postponed still sells", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) CreateHoldInput {
+		{"postponed takes no new holds (6.8)", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) CreateHoldInput {
 			exec(t, tx, `UPDATE events SET event_status = 'postponed' WHERE event_id = $1`, f.eventID)
 			return CreateHoldInput{TicketIDs: f.tickets[:1]}
-		}, ""},
+		}, "not_on_sale"},
 		{"more than ticket_limit", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) CreateHoldInput {
 			return CreateHoldInput{TicketIDs: f.tickets[:5]}
 		}, "ticket_limit_exceeded"},

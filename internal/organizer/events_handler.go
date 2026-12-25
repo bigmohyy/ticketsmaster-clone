@@ -250,3 +250,34 @@ func (h *EventsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// Publish handles POST /api/v1/organizer/events/{event_id}/publish: 200
+// and the event (6.8 P2; already published: no change).
+func (h *EventsHandler) Publish(w http.ResponseWriter, r *http.Request) {
+	o, id, ok := organizerAndID(w, r, "event_id", errInvalidEventID)
+	if !ok {
+		return
+	}
+	e, err := h.events.Publish(r.Context(), o.OrgID, o.UserID, id)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, eventResponse{Event: e})
+}
+
+// Unpublish handles POST /api/v1/organizer/events/{event_id}/unpublish:
+// 200 and the event, now a draft or postponed (6.8 P3/P4; a draft or
+// postponed event: no change).
+func (h *EventsHandler) Unpublish(w http.ResponseWriter, r *http.Request) {
+	o, id, ok := organizerAndID(w, r, "event_id", errInvalidEventID)
+	if !ok {
+		return
+	}
+	e, err := h.events.Unpublish(r.Context(), o.OrgID, o.UserID, id)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, eventResponse{Event: e})
+}

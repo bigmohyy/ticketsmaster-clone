@@ -93,9 +93,10 @@ type Error struct {
 	// none. Its values must encode as JSON.
 	Details map[string]any
 
-	// RetryAfter is set on KindTooManyRequests and KindUnavailable errors:
-	// how long the caller should wait. The HTTP layer sends it as the
-	// Retry-After header.
+	// RetryAfter is set on KindTooManyRequests and KindUnavailable errors,
+	// and on a conflict that ends on its own (the organizer's
+	// sales_in_progress): how long the caller should wait. The HTTP layer
+	// sends it as the Retry-After header, whatever the kind.
 	RetryAfter time.Duration
 
 	Cause error

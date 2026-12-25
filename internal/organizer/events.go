@@ -157,11 +157,14 @@ type EventSalesCache interface {
 // drafts, changed field by field within what their status allows (D9),
 // deleted while a draft with no tickets and no history (E8).
 type Events struct {
-	repo     *Repository
-	cache    EventSalesCache
-	now      func() time.Time
-	failures *logging.Throttled
-	hooks    eventHooks // unset in production
+	repo         *Repository
+	cache        EventSalesCache
+	layouts      LayoutCache         // WithPublishing; nil without Redis
+	seats        SectionTicketsCache // WithPublishing; nil without Redis
+	paymentGrace time.Duration       // WithPublishing: PAYMENT_EXPIRY_GRACE
+	now          func() time.Time
+	failures     *logging.Throttled
+	hooks        eventHooks // unset in production
 }
 
 // eventHooks are points where a test makes another session act at an
@@ -173,6 +176,10 @@ type eventHooks struct {
 	// afterLayoutRead runs inside Create's and Update's transaction once
 	// the layout is read (and held FOR KEY SHARE), before the write.
 	afterLayoutRead func()
+	// afterPublishLock runs inside Publish's and Unpublish's transaction
+	// once the event is locked FOR UPDATE (and is to change), before
+	// anything else is read or locked.
+	afterPublishLock func()
 }
 
 // NewEvents returns the events service. cache may be nil (no Redis); now

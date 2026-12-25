@@ -77,6 +77,41 @@ func (q *Queries) EventHasHolds(ctx context.Context, eventID int64) (bool, error
 	return exists, err
 }
 
+const eventHasSales = `-- name: EventHasSales :one
+SELECT
+  (
+    EXISTS (
+      SELECT
+        1
+      FROM
+        tickets t
+      WHERE
+        t.event_id = $1
+        AND t.ticket_status = 'sold'
+    )
+    OR EXISTS (
+      SELECT
+        1
+      FROM
+        ticket_orders o
+        JOIN tickets t ON t.ticket_id = o.ticket_id
+      WHERE
+        t.event_id = $1
+    )
+  )::boolean
+`
+
+// EventHasSales says whether any ticket of the event was ever sold: one is
+// sold now, or a sale row exists (a refunded order keeps its tickets valid
+// until Phase 4, 5.5e). An unpublish then makes the event postponed, not a
+// draft (6.8 P3/P4).
+func (q *Queries) EventHasSales(ctx context.Context, eventID int64) (bool, error) {
+	row := q.db.QueryRow(ctx, eventHasSales, eventID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const eventHasTickets = `-- name: EventHasTickets :one
 SELECT EXISTS (SELECT 1 FROM tickets WHERE event_id = $1)
 `
@@ -111,6 +146,56 @@ func (q *Queries) EventMatchesOutside(ctx context.Context, arg EventMatchesOutsi
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const eventPublishable = `-- name: EventPublishable :one
+SELECT
+  e.starts_at > now() AS starts_ahead,
+  EXISTS (
+    SELECT
+      1
+    FROM
+      releases r
+    WHERE
+      r.event_id = $1
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          release_windows w
+        WHERE
+          w.release_id = r.release_id
+          AND w.ends_at > now()
+      )
+      AND EXISTS (
+        SELECT
+          1
+        FROM
+          tickets t
+        WHERE
+          t.release_id = r.release_id
+      )
+  )::boolean AS sellable
+FROM
+  events e
+WHERE
+  e.event_id = $1
+`
+
+type EventPublishableRow struct {
+	StartsAhead bool
+	Sellable    bool
+}
+
+// EventPublishable says, by Postgres's clock like the windows (5b review,
+// item 3), whether the event's start is still ahead (starts_ahead) and
+// whether it has a release with a window that hasn't ended and at least
+// one ticket (sellable; 6.8 P2, D14).
+func (q *Queries) EventPublishable(ctx context.Context, eventID int64) (EventPublishableRow, error) {
+	row := q.db.QueryRow(ctx, eventPublishable, eventID)
+	var i EventPublishableRow
+	err := row.Scan(&i.StartsAhead, &i.Sellable)
+	return i, err
 }
 
 const getOrgEvents = `-- name: GetOrgEvents :many
@@ -285,6 +370,39 @@ type InsertEventArtistsParams struct {
 func (q *Queries) InsertEventArtists(ctx context.Context, arg InsertEventArtistsParams) error {
 	_, err := q.db.Exec(ctx, insertEventArtists, arg.EventID, arg.ArtistIds)
 	return err
+}
+
+const layoutSectionIDs = `-- name: LayoutSectionIDs :many
+SELECT
+  section_id
+FROM
+  sections
+WHERE
+  layout_id = $1
+ORDER BY
+  section_id
+`
+
+// LayoutSectionIDs returns a layout's sections, whose cached entries go
+// with the layout's when its visibility may change (publish, unpublish).
+func (q *Queries) LayoutSectionIDs(ctx context.Context, layoutID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, layoutSectionIDs, layoutID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var section_id int64
+		if err := rows.Scan(&section_id); err != nil {
+			return nil, err
+		}
+		items = append(items, section_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listArtists = `-- name: ListArtists :many
@@ -742,6 +860,27 @@ func (q *Queries) OrgLayoutVenue(ctx context.Context, arg OrgLayoutVenueParams) 
 	var venue_id int64
 	err := row.Scan(&venue_id)
 	return venue_id, err
+}
+
+const setEventStatus = `-- name: SetEventStatus :exec
+UPDATE events
+SET
+  event_status = $1,
+  updated_by = $2,
+  updated_at = now()
+WHERE
+  event_id = $3
+`
+
+type SetEventStatusParams struct {
+	EventStatus string
+	UserID      *int64
+	EventID     int64
+}
+
+func (q *Queries) SetEventStatus(ctx context.Context, arg SetEventStatusParams) error {
+	_, err := q.db.Exec(ctx, setEventStatus, arg.EventStatus, arg.UserID, arg.EventID)
+	return err
 }
 
 const subcategoryExists = `-- name: SubcategoryExists :one

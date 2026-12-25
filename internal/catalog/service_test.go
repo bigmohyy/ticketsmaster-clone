@@ -240,6 +240,13 @@ func TestSaleStatus(t *testing.T) {
 			want:     SaleEnded,
 		},
 		{
+			name:        "postponed beats everything but cancelled (6.8)",
+			eventStatus: "postponed",
+			releases:    []ReleaseStock{stock(1, 1000, 5)},
+			windows:     []SaleWindow{public(1, days(-1), days(5))},
+			want:        SalePostponed,
+		},
+		{
 			name:        "cancelled beats all_held",
 			eventStatus: "cancelled",
 			releases:    []ReleaseStock{heldStock(1, 1)},
@@ -418,8 +425,13 @@ func TestPriceRangeFollowsTheStatus(t *testing.T) {
 
 	// A cancelled event has no price range, whatever is on sale.
 	releases, windows := []ReleaseStock{stock(1, 1000, 3)}, []SaleWindow{public(1, days(-1), days(5))}
-	if lowest, highest := priceRange(SaleCancelled, releases, windows, now); lowest != nil || highest != nil {
-		t.Errorf("cancelled: range = %v to %v, want nil to nil", deref(lowest), deref(highest))
+	for _, status := range []SaleStatus{SaleCancelled, SalePostponed} {
+		if lowest, highest := priceRange(status, releases, windows, now); lowest != nil || highest != nil {
+			t.Errorf("%s: range = %v to %v, want nil to nil", status, deref(lowest), deref(highest))
+		}
+		if onSale, presale := saleDates(status, releases, windows, now); onSale != nil || presale != nil {
+			t.Errorf("%s: dates = %v, %v, want nil", status, onSale, presale)
+		}
 	}
 }
 

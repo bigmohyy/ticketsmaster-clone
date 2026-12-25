@@ -37,8 +37,9 @@ type holdTermsReader struct {
 // terms are computed in its load: at most a second old, about one Redis
 // read and one query a second per event, and never kept longer.
 //
-// A draft's or a cancelled event's data gets no lookup: the page refuses a
-// draft, and a cancelled event takes no holds, so its terms are zero (rush
+// A draft's, a cancelled or a postponed event's data gets no lookup: the
+// page refuses a draft, and a cancelled or postponed event takes no holds
+// (6.8), so its terms are zero (rush
 // false, hold_duration_seconds 0). When the lookup fails, the page is
 // still served, its terms unknown (null), and the failure is logged at
 // most once per 10 s (decided 2026-12-08): the terms are a hint for the
@@ -58,7 +59,7 @@ func (r holdTermsReader) EventData(ctx context.Context, eventID int64) (EventDat
 	if err != nil || data.Event.Status == "draft" {
 		return data, err
 	}
-	if data.Event.Status == "cancelled" {
+	if data.Event.Status == eventCancelled || data.Event.Status == eventPostponed {
 		data.HoldTerms = &HoldTerms{}
 		return data, nil
 	}

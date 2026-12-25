@@ -193,7 +193,7 @@ const (
 	SeatAvailable    SeatStatus = "available"       // a public window is open: anyone can hold it
 	SeatPresale      SeatStatus = "presale"         // only a presale window is open: holding needs the code
 	SeatNotYetOnSale SeatStatus = "not_yet_on_sale" // its sale opens later (see OnSaleAt)
-	SeatUnavailable  SeatStatus = "unavailable"     // sold, held, held back, no ticket, sale ended, or event cancelled
+	SeatUnavailable  SeatStatus = "unavailable"     // sold, held, held back, no ticket, sale ended, or event cancelled or postponed
 )
 
 // SectionPage is one section of an event, seat by seat, in map order.
@@ -314,11 +314,21 @@ type TicketList struct {
 // SaleStatus says whether a fan can buy tickets for an event right now.
 type SaleStatus string
 
+// The event statuses the catalog decides on (events.event_status): a
+// cancelled or postponed event's page is shown, but it sells nothing (its
+// sale status says which; its seats are unavailable; postponed since 6.8
+// P3/P4, an unpublish after sales). Drafts never reach the catalog's rules.
+const (
+	eventCancelled = "cancelled"
+	eventPostponed = "postponed"
+)
+
 // The sale statuses, in order of precedence: the first that applies wins
 // (saleStatus; decided 2026-12-10, the third review). not_yet_on_sale is
 // also the status of an event with no windows at all (rule 7).
 const (
 	SaleCancelled    SaleStatus = "cancelled"       // the event is cancelled
+	SalePostponed    SaleStatus = "postponed"       // the event is postponed (unpublished after sales, 6.8): no sales until it is published again
 	SaleOnSale       SaleStatus = "on_sale"         // a public window open now has available tickets
 	SalePresale      SaleStatus = "presale"         // only presale (code) windows open now have available tickets
 	SaleAllHeld      SaleStatus = "all_held"        // a window open now has held tickets, none available: they come back if a hold ends unpaid

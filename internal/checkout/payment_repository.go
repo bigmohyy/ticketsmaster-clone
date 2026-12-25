@@ -11,8 +11,15 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
 )
 
-// eventCancelled is a cancelled event's events.event_status.
-const eventCancelled = "cancelled"
+// The event statuses checkout decides on (events.event_status): a draft
+// takes no holds and looks missing (404); a cancelled or postponed event
+// takes no new holds (409 not_on_sale; postponed since 6.8 P3/P4), and a
+// cancelled one's payments can't become orders.
+const (
+	eventDraft     = "draft"
+	eventCancelled = "cancelled"
+	eventPostponed = "postponed"
+)
 
 // Payment statuses (the payments.payment_status column; Step 5 design D4).
 const (

@@ -69,7 +69,8 @@ ORDER BY
 -- it has in all (0: none created yet). The event page's sale status and
 -- price range come from these counts and the windows, in Go
 -- (catalog.saleStatus, Step 4 design 4.6); the first rule that holds wins:
--- 1. cancelled; 2. a public window open now has available tickets →
+-- 1. cancelled, or postponed (6.8 P3/P4: it sells nothing); 2. a public
+-- window open now has available tickets →
 -- on_sale; 3. only presale windows open now have available tickets →
 -- presale; 4. a window open now has held tickets → all_held; 5. a window
 -- opening later has available or held tickets, or a window open now or
@@ -283,7 +284,8 @@ WITH
       -- of it could be out of date.
       AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
-      AND e.event_status <> 'cancelled'
+      -- Cancelled and postponed events sell nothing (6.8).
+      AND e.event_status NOT IN ('cancelled', 'postponed')
       AND (
         sqlc.narg (min_price)::bigint IS NULL
         OR (r.price * 100)::bigint >= sqlc.narg (min_price)::bigint
@@ -339,7 +341,8 @@ ORDER BY
 
 -- name: ListBuyableTickets :many
 -- ListBuyableTickets returns one page of the tickets buyable now (the same
--- rule and filters as ListSectionAvailability, copied: see there), sorted by
+-- rule and filters as ListSectionAvailability, copied: see there; a
+-- cancelled or postponed event has none, 6.8), sorted by
 -- sort ('price', '-price' or 'best') with ticket_id as the tie-breaker, so
 -- the order is total and paging never skips or repeats a ticket.
 --
@@ -401,7 +404,8 @@ WITH
       -- of it could be out of date.
       AND sec.layout_id = e.layout_id
       AND t.ticket_status = 'available'
-      AND e.event_status <> 'cancelled'
+      -- Cancelled and postponed events sell nothing (6.8).
+      AND e.event_status NOT IN ('cancelled', 'postponed')
       AND (
         sqlc.narg (min_price)::bigint IS NULL
         OR (r.price * 100)::bigint >= sqlc.narg (min_price)::bigint
@@ -474,8 +478,8 @@ LIMIT
   sqlc.arg (row_limit)::int;
 
 -- name: ListEventsOpeningSoon :many
--- ListEventsOpeningSoon returns the events on sale (published or
--- postponed: a postponed event stays on sale) with a sale window (public or
+-- ListEventsOpeningSoon returns the events on sale (published: a
+-- postponed event sells nothing since 6.8) with a sale window (public or
 -- presale) starting between from_time and to_time, with their layout. Used
 -- by the worker to warm the cache before a sale opens.
 SELECT DISTINCT
@@ -486,7 +490,7 @@ FROM
   JOIN releases r ON r.event_id = e.event_id
   JOIN release_windows w ON w.release_id = r.release_id
 WHERE
-  e.event_status IN ('published', 'postponed')
+  e.event_status = 'published'
   AND w.starts_at >= sqlc.arg (from_time)
   AND w.starts_at <= sqlc.arg (to_time)
 ORDER BY

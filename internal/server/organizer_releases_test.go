@@ -218,6 +218,28 @@ func TestOrganizerReleaseRoutes(t *testing.T) {
 		t.Errorf("a bad window ID: %d, want 400", rec.Code)
 	}
 
+	// Publish and unpublish (6.8, 5b): managers only; the release's ticket
+	// and an open window make the event publishable; nothing sold, so the
+	// unpublish makes it a draft again.
+	if _, err := tx.Exec(context.Background(), `INSERT INTO release_windows (release_id, event_id, starts_at, ends_at) VALUES ($1, $2, now(), now() + interval '1 day')`,
+		created.Release.ID, eventID); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"publish", "unpublish"} {
+		if rec := send(http.MethodPost, "/api/v1/organizer/events/"+ev+"/"+action, viewerToken, ""); rec.Code != http.StatusForbidden {
+			t.Errorf("viewer %ss: %d, want 403", action, rec.Code)
+		}
+	}
+	for _, step := range []struct{ action, status string }{{"publish", "published"}, {"publish", "published"}, {"unpublish", "draft"}, {"unpublish", "draft"}} {
+		rec := send(http.MethodPost, "/api/v1/organizer/events/"+ev+"/"+step.action, managerToken, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"`+step.status+`"`) {
+			t.Errorf("manager %ss: %d %s, want 200 %s", step.action, rec.Code, rec.Body, step.status)
+		}
+	}
+	if rec := send(http.MethodPost, "/api/v1/organizer/events/x/publish", managerToken, ""); rec.Code != http.StatusBadRequest {
+		t.Errorf("publish a bad event ID: %d, want 400", rec.Code)
+	}
+
 	// DELETE: 204 (its available ticket goes with it), then 404.
 	if rec := send(http.MethodDelete, "/api/v1/organizer/releases/"+rel, viewerToken, ""); rec.Code != http.StatusForbidden {
 		t.Errorf("viewer deletes: %d, want 403", rec.Code)

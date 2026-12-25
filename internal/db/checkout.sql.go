@@ -815,9 +815,11 @@ type GetEventForHoldRow struct {
 	TicketLimit int32
 }
 
-// GetEventForHold returns what POST /holds checks about an event: its
-// status (a draft is hidden like a missing event, a cancelled one is not on
-// sale) and its ticket_limit.
+// GetEventForHold returns what POST /holds checks about an event, without
+// a lock, for the refusals made before the claim: its status (a draft is
+// hidden like a missing event, a cancelled or postponed one is not on sale)
+// and its ticket_limit. The claim checks them again under the lock
+// (LockEventForHold).
 func (q *Queries) GetEventForHold(ctx context.Context, eventID int64) (GetEventForHoldRow, error) {
 	row := q.db.QueryRow(ctx, getEventForHold, eventID)
 	var i GetEventForHoldRow
@@ -1288,6 +1290,49 @@ func (q *Queries) ListHoldTickets(ctx context.Context, holdID int64) ([]ListHold
 	return items, nil
 }
 
+const lockActiveEventHolds = `-- name: LockActiveEventHolds :many
+SELECT
+  hold_id,
+  (expires_at <= now())::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  event_id = $1
+  AND hold_status = 'active'
+ORDER BY
+  hold_id
+FOR UPDATE
+`
+
+type LockActiveEventHoldsRow struct {
+	HoldID     int64
+	PastExpiry bool
+}
+
+// LockActiveEventHolds locks every active hold of an event, by hold ID, for
+// an unpublish (6.8 P3/P4), which holds the event FOR UPDATE: no new hold
+// or change can start meanwhile. past_expiry by Postgres's clock: such a
+// hold ends as expired.
+func (q *Queries) LockActiveEventHolds(ctx context.Context, eventID int64) ([]LockActiveEventHoldsRow, error) {
+	rows, err := q.db.Query(ctx, lockActiveEventHolds, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockActiveEventHoldsRow
+	for rows.Next() {
+		var i LockActiveEventHoldsRow
+		if err := rows.Scan(&i.HoldID, &i.PastExpiry); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockActiveHold = `-- name: LockActiveHold :one
 SELECT
   hold_id,
@@ -1324,6 +1369,39 @@ func (q *Queries) LockActiveHold(ctx context.Context, arg LockActiveHoldParams) 
 	row := q.db.QueryRow(ctx, lockActiveHold, arg.UserID, arg.EventID)
 	var i LockActiveHoldRow
 	err := row.Scan(&i.HoldID, &i.ExpiresAt, &i.PastExpiry)
+	return i, err
+}
+
+const lockEventForHold = `-- name: LockEventForHold :one
+SELECT
+  event_status,
+  ticket_limit
+FROM
+  events
+WHERE
+  event_id = $1
+FOR KEY SHARE
+`
+
+type LockEventForHoldRow struct {
+	EventStatus string
+	TicketLimit int32
+}
+
+// LockEventForHold reads what a hold's claim checks about its event (its
+// status, its ticket_limit) in the same statement that takes FOR KEY SHARE
+// on it (6.8 P1). What takes the event FOR UPDATE makes a claim wait, then
+// read what it committed: publish, unpublish, and an event's PATCH and
+// DELETE. Release and window work doesn't (a release's create takes the
+// event FOR NO KEY UPDATE, windows and seat assignment FOR SHARE: neither
+// conflicts with FOR KEY SHARE). A
+// POST's hold insert takes the same lock through its foreign key; a PATCH
+// takes it here, before the hold's lock (event → hold → payment →
+// tickets).
+func (q *Queries) LockEventForHold(ctx context.Context, eventID int64) (LockEventForHoldRow, error) {
+	row := q.db.QueryRow(ctx, lockEventForHold, eventID)
+	var i LockEventForHoldRow
+	err := row.Scan(&i.EventStatus, &i.TicketLimit)
 	return i, err
 }
 

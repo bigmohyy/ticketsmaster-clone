@@ -194,6 +194,18 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 	err = s.inTx(ctx, func(tx *Repository) error {
 		changed, failed = nil, stoppedPayment{} // a retry starts over
 		s.hooks.run(s.hooks.beforeLock)
+		// The event first, FOR KEY SHARE, its status read in that statement
+		// (6.8 P1), then the hold: the lock order event → hold → payment →
+		// tickets that an unpublish (event FOR UPDATE, then each hold)
+		// shares, so the two can't deadlock. A hold's event never changes.
+		event, ok, err := tx.lockEventForHold(ctx, h.EventID) // the outer h: the snapshot read
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errEventNotFound
+		}
+		s.hooks.run(s.hooks.betweenPatchLocks)
 		h, ok, err := tx.lockHold(ctx, in.HoldID, in.UserID)
 		if err != nil {
 			return err
@@ -209,13 +221,6 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		}
 		if h.PastExpiry { // rolled back: expirePastHold fails the payment and logs it
 			return errPastExpiry
-		}
-		event, ok, err := tx.eventForHold(ctx, h.EventID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errEventNotFound
 		}
 		if err := checkEventForChange(event, len(add) > 0); err != nil {
 			return err
@@ -293,13 +298,13 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 }
 
 // checkEventForChange checks the event of a hold being changed: a draft
-// looks missing (404), as in POST; a cancelled event sells nothing, so
-// adding is 409 not_on_sale (removing is still allowed).
+// looks missing (404), as in POST; a cancelled or postponed event sells
+// nothing, so adding is 409 not_on_sale (removing is still allowed).
 func checkEventForChange(event eventForHold, adding bool) error {
-	if event.Status == "draft" {
+	if event.Status == eventDraft {
 		return errEventNotFound
 	}
-	if adding && event.Status == "cancelled" {
+	if adding && (event.Status == eventCancelled || event.Status == eventPostponed) {
 		return errNotOnSale
 	}
 	return nil

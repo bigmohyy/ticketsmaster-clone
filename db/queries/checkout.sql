@@ -517,9 +517,11 @@ SELECT
   )::boolean AS in_period;
 
 -- name: GetEventForHold :one
--- GetEventForHold returns what POST /holds checks about an event: its
--- status (a draft is hidden like a missing event, a cancelled one is not on
--- sale) and its ticket_limit.
+-- GetEventForHold returns what POST /holds checks about an event, without
+-- a lock, for the refusals made before the claim: its status (a draft is
+-- hidden like a missing event, a cancelled or postponed one is not on sale)
+-- and its ticket_limit. The claim checks them again under the lock
+-- (LockEventForHold).
 SELECT
   event_status,
   ticket_limit
@@ -527,6 +529,43 @@ FROM
   events
 WHERE
   event_id = sqlc.arg (event_id);
+
+-- name: LockEventForHold :one
+-- LockEventForHold reads what a hold's claim checks about its event (its
+-- status, its ticket_limit) in the same statement that takes FOR KEY SHARE
+-- on it (6.8 P1). What takes the event FOR UPDATE makes a claim wait, then
+-- read what it committed: publish, unpublish, and an event's PATCH and
+-- DELETE. Release and window work doesn't (a release's create takes the
+-- event FOR NO KEY UPDATE, windows and seat assignment FOR SHARE: neither
+-- conflicts with FOR KEY SHARE). A
+-- POST's hold insert takes the same lock through its foreign key; a PATCH
+-- takes it here, before the hold's lock (event → hold → payment →
+-- tickets).
+SELECT
+  event_status,
+  ticket_limit
+FROM
+  events
+WHERE
+  event_id = sqlc.arg (event_id)
+FOR KEY SHARE;
+
+-- name: LockActiveEventHolds :many
+-- LockActiveEventHolds locks every active hold of an event, by hold ID, for
+-- an unpublish (6.8 P3/P4), which holds the event FOR UPDATE: no new hold
+-- or change can start meanwhile. past_expiry by Postgres's clock: such a
+-- hold ends as expired.
+SELECT
+  hold_id,
+  (expires_at <= now())::boolean AS past_expiry
+FROM
+  holds
+WHERE
+  event_id = sqlc.arg (event_id)
+  AND hold_status = 'active'
+ORDER BY
+  hold_id
+FOR UPDATE;
 
 -- name: GetHold :one
 -- GetHold reads one of the fan's holds by ID, without a lock (GET

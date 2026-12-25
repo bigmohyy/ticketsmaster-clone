@@ -82,7 +82,7 @@ func insertID(t *testing.T, conn Conn, sql string, args ...any) int64 {
 // ID and email.
 func user(t *testing.T, conn Conn, name string) (int64, string) {
 	t.Helper()
-	email := name + "-" + tag() + "@test.invalid"
+	email := name + "-" + tag() + leakDomain
 	id := insertID(t, conn, `INSERT INTO users (email, password_hash, first_name, last_name)
 		VALUES ($1, 'x', 'Test', 'Member') RETURNING user_id`, email)
 	return id, email

@@ -87,6 +87,8 @@ func registerRoutes(r chi.Router, deps Deps) {
 					r.Post("/events", deps.Events.Create)
 					r.Patch("/events/{event_id}", deps.Events.Update)
 					r.Delete("/events/{event_id}", deps.Events.Delete)
+					r.Post("/events/{event_id}/publish", deps.Events.Publish)
+					r.Post("/events/{event_id}/unpublish", deps.Events.Unpublish)
 					r.Post("/events/{event_id}/releases", deps.Releases.Create)
 					r.Patch("/releases/{release_id}", deps.Releases.Update)
 					r.Delete("/releases/{release_id}", deps.Releases.Delete)

@@ -127,6 +127,10 @@ func TestUpdateHoldChecks(t *testing.T) {
 			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
 			return UpdateHoldInput{Add: append(slices.Clone(f.tickets[2:6]), newFixture(t, tx, 1).tickets[0])} // 5 > ticket_limit 4
 		}, "not_on_sale"},
+		{"adding to a postponed event refused (6.8)", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) UpdateHoldInput {
+			exec(t, tx, `UPDATE events SET event_status = 'postponed' WHERE event_id = $1`, f.eventID)
+			return UpdateHoldInput{Add: f.tickets[2:3]}
+		}, "not_on_sale"},
 		{"removing from a cancelled event is allowed, emptying still isn't", func(t *testing.T, tx pgx.Tx, f fixture, fan int64) UpdateHoldInput {
 			exec(t, tx, `UPDATE events SET event_status = 'cancelled' WHERE event_id = $1`, f.eventID)
 			return UpdateHoldInput{Remove: f.tickets[:2]}

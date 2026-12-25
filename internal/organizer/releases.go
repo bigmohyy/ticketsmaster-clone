@@ -66,18 +66,30 @@ func errTicketsHeldOrSold(ids []int64) error {
 		WithDetails(map[string]any{"ticket_ids": shown, "count": len(ids)})
 }
 
+// errReleaseLimitsAboveTicketLimit refuses an event PATCH lowering
+// ticket_limit below some releases' per_fan_limit (6.8 F2), listing them
+// (an event has at most maxEventReleases).
+func errReleaseLimitsAboveTicketLimit(ids []int64) error {
+	return apperr.Conflict("release_limits_above_ticket_limit",
+		"Some releases allow a fan more tickets than this: lower their per_fan_limit first.").
+		WithDetails(map[string]any{"release_ids": ids})
+}
+
 // Release is a release in the organizer's shape (R9).
 type Release struct {
-	ID         int64           `json:"release_id"`
-	EventID    int64           `json:"event_id"`
-	Name       string          `json:"name"`
-	Type       string          `json:"type"`
-	PriceCents int64           `json:"price_cents"`
-	Currency   string          `json:"currency"`
-	Tickets    ReleaseTickets  `json:"tickets"`
-	Windows    []ReleaseWindow `json:"windows"`
-	CreatedAt  time.Time       `json:"created_at"`
-	UpdatedAt  time.Time       `json:"updated_at"`
+	ID         int64  `json:"release_id"`
+	EventID    int64  `json:"event_id"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	PriceCents int64  `json:"price_cents"`
+	Currency   string `json:"currency"`
+	// PerFanLimit is the release's own per-fan limit (6.2): null when it
+	// has none (only the event's ticket_limit applies).
+	PerFanLimit *int            `json:"per_fan_limit"`
+	Tickets     ReleaseTickets  `json:"tickets"`
+	Windows     []ReleaseWindow `json:"windows"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
 // ReleaseTickets counts a release's tickets by status.
@@ -99,16 +111,25 @@ type ReleaseWindow struct {
 
 // ReleaseInput is a new release.
 type ReleaseInput struct {
-	Name       string
-	Type       *string // nil is standard; "" is refused
-	PriceCents int64
+	Name        string
+	Type        *string // nil is standard; "" is refused
+	PriceCents  int64
+	PerFanLimit *int // nil: none (6.2)
 }
 
 // ReleasePatch is a change to a release; nil stays as it is.
 type ReleasePatch struct {
-	Name       *string
-	Type       *string
-	PriceCents *int64
+	Name        *string
+	Type        *string
+	PriceCents  *int64
+	PerFanLimit *PerFanLimitChange
+}
+
+// PerFanLimitChange is a PATCH naming per_fan_limit (F1): To sets it, nil
+// To clears it. A PATCH that doesn't name it has no PerFanLimitChange, so
+// "changed" and the new value are one thing and can't disagree.
+type PerFanLimitChange struct {
+	To *int
 }
 
 // Assignment is the seats to put in a release (D11): seat IDs and/or
@@ -213,8 +234,15 @@ func (s *Releases) Create(ctx context.Context, orgID, userID, eventID int64, in 
 	checkReleaseName(bad, in.Name)
 	checkReleaseType(bad, releaseType)
 	checkPrice(bad, in.PriceCents)
+	if in.PerFanLimit != nil {
+		checkPerFanLimit(bad, *in.PerFanLimit)
+	}
 	if len(bad) > 0 {
 		return Release{}, apperr.InvalidFields(bad)
+	}
+	fields := releaseFields{name: in.Name, releaseType: releaseType, priceCents: in.PriceCents}
+	if in.PerFanLimit != nil {
+		fields.perFanLimit = *in.PerFanLimit
 	}
 	var created Release
 	var status string
@@ -237,7 +265,12 @@ func (s *Releases) Create(ctx context.Context, orgID, userID, eventID int64, in 
 		if n >= maxEventReleases {
 			return errTooManyReleases
 		}
-		id, err := tx.insertRelease(ctx, eventID, userID, releaseFields{name: in.Name, releaseType: releaseType, priceCents: in.PriceCents})
+		// L2, under the event's lock: an event PATCH lowering ticket_limit
+		// (FOR UPDATE) waits, then sees this release (F2).
+		if err := checkLimitFitsEvent(fields.perFanLimit, ev.ticketLimit); err != nil {
+			return err
+		}
+		id, err := tx.insertRelease(ctx, eventID, userID, fields)
 		if err != nil {
 			return err
 		}
@@ -251,10 +284,13 @@ func (s *Releases) Create(ctx context.Context, orgID, userID, eventID int64, in 
 	return created, nil
 }
 
-// Update changes a release's name, type or price (D12): the price at any
-// time (holds and sales keep the price they copied), the type only while
-// no ticket of it is held or sold. A value equal to the current one is no
-// change; a PATCH that changes nothing writes nothing and clears no cache.
+// Update changes a release's name, type, price or per-fan limit (D12,
+// 6.2): the price at any time (holds and sales keep the price they
+// copied), the type only while no ticket of it is held or sold, the
+// per-fan limit at any time up to the event's ticket_limit, read under the
+// event's lock (L2), or cleared with null (F1; lowering it keeps the holds
+// already over it). A value equal to the current one is no change; a PATCH
+// that changes nothing writes nothing and clears no cache.
 func (s *Releases) Update(ctx context.Context, orgID, userID, releaseID int64, p ReleasePatch, role string) (Release, error) {
 	bad := problems{}
 	if p.Name != nil {
@@ -265,6 +301,9 @@ func (s *Releases) Update(ctx context.Context, orgID, userID, releaseID int64, p
 	}
 	if p.PriceCents != nil {
 		checkPrice(bad, *p.PriceCents)
+	}
+	if p.PerFanLimit != nil && p.PerFanLimit.To != nil {
+		checkPerFanLimit(bad, *p.PerFanLimit.To)
 	}
 	if len(bad) > 0 {
 		return Release{}, apperr.InvalidFields(bad)
@@ -299,6 +338,20 @@ func (s *Releases) Update(ctx context.Context, orgID, userID, releaseID int64, p
 		}
 		if p.PriceCents != nil {
 			next.priceCents = *p.PriceCents
+		}
+		if p.PerFanLimit != nil {
+			next.perFanLimit = 0 // null clears it (F1)
+			if p.PerFanLimit.To != nil {
+				next.perFanLimit = *p.PerFanLimit.To
+			}
+		}
+		// L2 under the event's FOR SHARE (an event PATCH, FOR UPDATE, waits
+		// for this one, then sees the new limit). Lowering a limit keeps
+		// the holds already over it.
+		if next.perFanLimit != cur.perFanLimit {
+			if err := checkLimitFitsEvent(next.perFanLimit, ev.ticketLimit); err != nil {
+				return err
+			}
 		}
 		if next.releaseType != cur.releaseType {
 			// D12: the type is locked while any ticket is held or sold.
@@ -591,6 +644,25 @@ func checkReleaseType(bad problems, t string) {
 	if !slices.Contains(releaseTypes, t) {
 		bad.add("type", "must be standard or vip")
 	}
+}
+
+// checkPerFanLimit checks a release's per-fan limit on its own: 1 to
+// maxTicketLimit (the event's ticket_limit, which bounds it, is at most
+// that; checkLimitFitsEvent compares with the event's).
+func checkPerFanLimit(bad problems, n int) {
+	if n < 1 || n > maxTicketLimit {
+		bad.add("per_fan_limit", fmt.Sprintf("must be from 1 to %d, or null for none", maxTicketLimit))
+	}
+}
+
+// checkLimitFitsEvent refuses a per-fan limit above the event's
+// ticket_limit (6.8 L2: 400 on the field); 0 (none) always fits.
+func checkLimitFitsEvent(perFanLimit, ticketLimit int) error {
+	if perFanLimit > ticketLimit {
+		return apperr.InvalidFields(map[string]string{
+			"per_fan_limit": fmt.Sprintf("must be at most the event's ticket limit (%d)", ticketLimit)})
+	}
+	return nil
 }
 
 func checkPrice(bad problems, cents int64) {

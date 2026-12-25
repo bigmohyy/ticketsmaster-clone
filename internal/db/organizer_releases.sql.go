@@ -131,7 +131,7 @@ func (q *Queries) DeleteRelease(ctx context.Context, releaseID int64) error {
 
 const insertRelease = `-- name: InsertRelease :one
 INSERT INTO
-  releases (event_id, release_name, release_type, price, created_by, updated_by)
+  releases (event_id, release_name, release_type, price, per_fan_limit, created_by, updated_by)
 VALUES
   (
     $1,
@@ -139,7 +139,8 @@ VALUES
     $3,
     $4::bigint / 100.0,
     $5,
-    $5
+    $6,
+    $6
   )
 RETURNING
   release_id
@@ -150,6 +151,7 @@ type InsertReleaseParams struct {
 	ReleaseName string
 	ReleaseType string
 	PriceCents  int64
+	PerFanLimit *int32
 	UserID      *int64
 }
 
@@ -159,6 +161,7 @@ func (q *Queries) InsertRelease(ctx context.Context, arg InsertReleaseParams) (i
 		arg.ReleaseName,
 		arg.ReleaseType,
 		arg.PriceCents,
+		arg.PerFanLimit,
 		arg.UserID,
 	)
 	var release_id int64
@@ -270,6 +273,7 @@ SELECT
   r.release_name,
   r.release_type,
   (r.price * 100)::bigint AS price_cents,
+  r.per_fan_limit,
   r.created_at,
   r.updated_at,
   coalesce(c.available, 0)::bigint AS available,
@@ -309,6 +313,7 @@ type ListOrgReleasesRow struct {
 	ReleaseName string
 	ReleaseType string
 	PriceCents  int64
+	PerFanLimit *int32
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	Available   int64
@@ -334,6 +339,7 @@ func (q *Queries) ListOrgReleases(ctx context.Context, arg ListOrgReleasesParams
 			&i.ReleaseName,
 			&i.ReleaseType,
 			&i.PriceCents,
+			&i.PerFanLimit,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.Available,
@@ -427,7 +433,8 @@ const lockOrgEventForReleaseCreate = `-- name: LockOrgEventForReleaseCreate :one
 SELECT
   event_id,
   event_status,
-  layout_id
+  layout_id,
+  ticket_limit
 FROM
   events
 WHERE
@@ -445,6 +452,7 @@ type LockOrgEventForReleaseCreateRow struct {
 	EventID     int64
 	EventStatus string
 	LayoutID    int64
+	TicketLimit int32
 }
 
 // LockOrgEventForReleaseCreate locks one of the organization's events FOR
@@ -455,7 +463,12 @@ type LockOrgEventForReleaseCreateRow struct {
 func (q *Queries) LockOrgEventForReleaseCreate(ctx context.Context, arg LockOrgEventForReleaseCreateParams) (LockOrgEventForReleaseCreateRow, error) {
 	row := q.db.QueryRow(ctx, lockOrgEventForReleaseCreate, arg.EventID, arg.OrgID)
 	var i LockOrgEventForReleaseCreateRow
-	err := row.Scan(&i.EventID, &i.EventStatus, &i.LayoutID)
+	err := row.Scan(
+		&i.EventID,
+		&i.EventStatus,
+		&i.LayoutID,
+		&i.TicketLimit,
+	)
 	return i, err
 }
 
@@ -464,7 +477,8 @@ const lockOrgEventShare = `-- name: LockOrgEventShare :one
 SELECT
   event_id,
   event_status,
-  layout_id
+  layout_id,
+  ticket_limit
 FROM
   events
 WHERE
@@ -482,6 +496,7 @@ type LockOrgEventShareRow struct {
 	EventID     int64
 	EventStatus string
 	LayoutID    int64
+	TicketLimit int32
 }
 
 // Releases and seat assignment on the organizer side (step 6, build step
@@ -497,7 +512,12 @@ type LockOrgEventShareRow struct {
 func (q *Queries) LockOrgEventShare(ctx context.Context, arg LockOrgEventShareParams) (LockOrgEventShareRow, error) {
 	row := q.db.QueryRow(ctx, lockOrgEventShare, arg.EventID, arg.OrgID)
 	var i LockOrgEventShareRow
-	err := row.Scan(&i.EventID, &i.EventStatus, &i.LayoutID)
+	err := row.Scan(
+		&i.EventID,
+		&i.EventStatus,
+		&i.LayoutID,
+		&i.TicketLimit,
+	)
 	return i, err
 }
 
@@ -572,7 +592,8 @@ SELECT
   release_id,
   release_name,
   release_type,
-  (price * 100)::bigint AS price_cents
+  (price * 100)::bigint AS price_cents,
+  per_fan_limit
 FROM
   releases
 WHERE
@@ -591,6 +612,7 @@ type LockReleaseUpdateRow struct {
 	ReleaseName string
 	ReleaseType string
 	PriceCents  int64
+	PerFanLimit *int32
 }
 
 // LockReleaseUpdate locks a release of the event FOR UPDATE (its PATCH and
@@ -603,6 +625,7 @@ func (q *Queries) LockReleaseUpdate(ctx context.Context, arg LockReleaseUpdatePa
 		&i.ReleaseName,
 		&i.ReleaseType,
 		&i.PriceCents,
+		&i.PerFanLimit,
 	)
 	return i, err
 }
@@ -729,22 +752,65 @@ func (q *Queries) OrgReleaseEvent(ctx context.Context, arg OrgReleaseEventParams
 	return event_id, err
 }
 
+const releasesAboveTicketLimit = `-- name: ReleasesAboveTicketLimit :many
+SELECT
+  release_id
+FROM
+  releases
+WHERE
+  event_id = $1
+  AND per_fan_limit > $2::int
+ORDER BY
+  release_id
+`
+
+type ReleasesAboveTicketLimitParams struct {
+	EventID     int64
+	TicketLimit int32
+}
+
+// ReleasesAboveTicketLimit lists the event's releases whose per_fan_limit
+// is above ticket_limit (an event PATCH lowering its ticket_limit, 6.8 F2),
+// by ID. Release creates and PATCHes lock the event (FOR NO KEY UPDATE,
+// FOR SHARE), so under the PATCH's FOR UPDATE none can change meanwhile.
+func (q *Queries) ReleasesAboveTicketLimit(ctx context.Context, arg ReleasesAboveTicketLimitParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, releasesAboveTicketLimit, arg.EventID, arg.TicketLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var release_id int64
+		if err := rows.Scan(&release_id); err != nil {
+			return nil, err
+		}
+		items = append(items, release_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateRelease = `-- name: UpdateRelease :exec
 UPDATE releases
 SET
   release_name = $1,
   release_type = $2,
   price = $3::bigint / 100.0,
-  updated_by = $4,
+  per_fan_limit = $4,
+  updated_by = $5,
   updated_at = now()
 WHERE
-  release_id = $5
+  release_id = $6
 `
 
 type UpdateReleaseParams struct {
 	ReleaseName string
 	ReleaseType string
 	PriceCents  int64
+	PerFanLimit *int32
 	UserID      *int64
 	ReleaseID   int64
 }
@@ -754,6 +820,7 @@ func (q *Queries) UpdateRelease(ctx context.Context, arg UpdateReleaseParams) er
 		arg.ReleaseName,
 		arg.ReleaseType,
 		arg.PriceCents,
+		arg.PerFanLimit,
 		arg.UserID,
 		arg.ReleaseID,
 	)

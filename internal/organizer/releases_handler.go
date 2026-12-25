@@ -76,9 +76,10 @@ func (h *ReleasesHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 // createReleaseRequest is POST /organizer/events/{event_id}/releases' body.
 type createReleaseRequest struct {
-	Name       string           `json:"name"`
-	Type       optional[string] `json:"type"` // absent is standard; "" and null are refused
-	PriceCents *int64           `json:"price_cents"`
+	Name        string           `json:"name"`
+	Type        optional[string] `json:"type"` // absent is standard; "" and null are refused
+	PriceCents  *int64           `json:"price_cents"`
+	PerFanLimit *int             `json:"per_fan_limit"` // absent or null: none
 }
 
 // Validate trims the name, requires a price and refuses a null type; the
@@ -111,7 +112,7 @@ func (h *ReleasesHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel, err := h.releases.Create(r.Context(), o.OrgID, o.UserID, eventID,
-		ReleaseInput{Name: req.Name, Type: req.Type.ptr(), PriceCents: *req.PriceCents}, o.Role)
+		ReleaseInput{Name: req.Name, Type: req.Type.ptr(), PriceCents: *req.PriceCents, PerFanLimit: req.PerFanLimit}, o.Role)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -120,17 +121,29 @@ func (h *ReleasesHandler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateReleaseRequest is PATCH /organizer/releases/{release_id}'s body:
-// absent fields stay as they are; null is refused.
+// absent fields stay as they are; null is refused, except per_fan_limit's,
+// which clears it (F1).
 type updateReleaseRequest struct {
-	Name       optional[string] `json:"name"`
-	Type       optional[string] `json:"type"`
-	PriceCents optional[int64]  `json:"price_cents"`
+	Name        optional[string] `json:"name"`
+	Type        optional[string] `json:"type"`
+	PriceCents  optional[int64]  `json:"price_cents"`
+	PerFanLimit optional[int]    `json:"per_fan_limit"`
 }
 
-// Validate refuses null and an empty change, and trims the name.
+// perFanLimitChange is the body's per_fan_limit as the service takes it:
+// nil when absent, a change to the value or to none (null) otherwise.
+func (r *updateReleaseRequest) perFanLimitChange() *PerFanLimitChange {
+	if !r.PerFanLimit.isSet() {
+		return nil
+	}
+	return &PerFanLimitChange{To: r.PerFanLimit.ptr()}
+}
+
+// Validate refuses null (but per_fan_limit's) and an empty change, and
+// trims the name.
 func (r *updateReleaseRequest) Validate() error {
 	bad := map[string]string{}
-	set := false
+	set := r.PerFanLimit.isSet()
 	for name, f := range map[string]interface {
 		isSet() bool
 		isNull() bool
@@ -164,7 +177,8 @@ func (h *ReleasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel, err := h.releases.Update(r.Context(), o.OrgID, o.UserID, id,
-		ReleasePatch{Name: req.Name.ptr(), Type: req.Type.ptr(), PriceCents: req.PriceCents.ptr()}, o.Role)
+		ReleasePatch{Name: req.Name.ptr(), Type: req.Type.ptr(), PriceCents: req.PriceCents.ptr(),
+			PerFanLimit: req.perFanLimitChange()}, o.Role)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

@@ -232,8 +232,9 @@ type CreateHoldInput struct {
 // design 4.5). The checks run in this order, so the cheap ones come first
 // and a fan always learns the reason that matters:
 //
-//  1. the event exists and isn't a draft (404), and isn't cancelled (409
-//     not_on_sale); no more tickets than ticket_limit at all (409);
+//  1. the event exists and isn't a draft (404), and isn't cancelled or
+//     postponed (409 not_on_sale); no more tickets than ticket_limit at all
+//     (409);
 //  2. every ticket exists, belongs to the event and has a seat in its
 //     layout (400 tickets_not_in_event, listed);
 //  3. the fan's stale hold for the event (active but past its expiry) is
@@ -245,12 +246,15 @@ type CreateHoldInput struct {
 //  5. every ticket's release has a window open now (409 not_on_sale); where
 //     only presale windows are open, the code must match one, under the
 //     presale lockout (429 presale_code_locked, else 403; checkPresaleCode);
-//  6. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded);
-//  7. one transaction re-reads the event (1), creates the hold right
+//  6. owned + requested ≤ ticket_limit (409 ticket_limit_exceeded); then,
+//     for each release with a per_fan_limit, the fan's tickets in it
+//     (owned + held) + requested ≤ it (409 release_limit_reached, every
+//     release over listed; checkReleaseLimits, 6.2);
+//  7. one transaction re-reads the event (1, under FOR KEY SHARE), creates the hold right
 //     after (a double submit of the same fan waits on the unique index
 //     while the first POST finishes, at most REQUEST_TIMEOUT, then gets
 //     409 hold_exists naming it), re-reads the open windows and compares
-//     the code again, never counting it (5), and recounts (6), so the
+//     the code again, never counting it (5), and recounts both limits (6), so the
 //     checks before it may only refuse (a change another session committed
 //     before these reads is seen; only time passing is judged at the
 //     transaction's start, Postgres's now(), like every hold time); then it
@@ -308,6 +312,9 @@ func (s *Service) CreateHold(ctx context.Context, in CreateHoldInput) (Hold, err
 	}
 	if counted+len(ids) > event.TicketLimit {
 		return Hold{}, errTicketLimitExceeded
+	}
+	if err := checkReleaseLimits(ctx, s.repo, in.UserID, in.EventID, releaseGrowth(tickets, nil)); err != nil {
+		return Hold{}, err
 	}
 
 	rush, err := s.inRush(ctx, in.EventID)
@@ -747,6 +754,11 @@ func (s *Service) claim(ctx context.Context, in CreateHoldInput, ids []int64, ti
 		}
 		if counted+len(ids) > event.TicketLimit {
 			return errTicketLimitExceeded
+		}
+		// Under the hold's lock (the fan's one active hold for the event,
+		// just created): no other request of theirs adds meanwhile.
+		if err := checkReleaseLimits(ctx, tx, userID, eventID, releaseGrowth(tickets, nil)); err != nil {
+			return err
 		}
 		claimed, err := tx.claimTickets(ctx, eventID, holdID, tickets)
 		if err != nil {

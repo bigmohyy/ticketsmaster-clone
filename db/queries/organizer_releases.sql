@@ -13,7 +13,8 @@
 SELECT
   event_id,
   event_status,
-  layout_id
+  layout_id,
+  ticket_limit
 FROM
   events
 WHERE
@@ -30,7 +31,8 @@ FOR SHARE;
 SELECT
   event_id,
   event_status,
-  layout_id
+  layout_id,
+  ticket_limit
 FROM
   events
 WHERE
@@ -82,7 +84,8 @@ SELECT
   release_id,
   release_name,
   release_type,
-  (price * 100)::bigint AS price_cents
+  (price * 100)::bigint AS price_cents,
+  per_fan_limit
 FROM
   releases
 WHERE
@@ -95,13 +98,14 @@ SELECT count(*) FROM releases WHERE event_id = $1;
 
 -- name: InsertRelease :one
 INSERT INTO
-  releases (event_id, release_name, release_type, price, created_by, updated_by)
+  releases (event_id, release_name, release_type, price, per_fan_limit, created_by, updated_by)
 VALUES
   (
     sqlc.arg (event_id),
     sqlc.arg (release_name),
     sqlc.arg (release_type),
     sqlc.arg (price_cents)::bigint / 100.0,
+    sqlc.narg (per_fan_limit),
     sqlc.arg (user_id),
     sqlc.arg (user_id)
   )
@@ -114,6 +118,7 @@ SET
   release_name = sqlc.arg (release_name),
   release_type = sqlc.arg (release_type),
   price = sqlc.arg (price_cents)::bigint / 100.0,
+  per_fan_limit = sqlc.narg (per_fan_limit),
   updated_by = sqlc.arg (user_id),
   updated_at = now()
 WHERE
@@ -129,6 +134,7 @@ SELECT
   r.release_name,
   r.release_type,
   (r.price * 100)::bigint AS price_cents,
+  r.per_fan_limit,
   r.created_at,
   r.updated_at,
   coalesce(c.available, 0)::bigint AS available,
@@ -305,3 +311,18 @@ WHERE
 
 -- name: OrgEventExists :one
 SELECT EXISTS (SELECT 1 FROM events WHERE event_id = sqlc.arg (event_id) AND org_id = sqlc.arg (org_id));
+
+-- name: ReleasesAboveTicketLimit :many
+-- ReleasesAboveTicketLimit lists the event's releases whose per_fan_limit
+-- is above ticket_limit (an event PATCH lowering its ticket_limit, 6.8 F2),
+-- by ID. Release creates and PATCHes lock the event (FOR NO KEY UPDATE,
+-- FOR SHARE), so under the PATCH's FOR UPDATE none can change meanwhile.
+SELECT
+  release_id
+FROM
+  releases
+WHERE
+  event_id = sqlc.arg (event_id)
+  AND per_fan_limit > sqlc.arg (ticket_limit)::int
+ORDER BY
+  release_id;

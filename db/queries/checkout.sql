@@ -309,6 +309,50 @@ WHERE
   AND w.starts_at <= now()
   AND w.ends_at > now();
 
+-- name: ReleaseLimitCounts :many
+-- ReleaseLimitCounts returns, for those of release_ids (the event's) that
+-- have a per_fan_limit, the limit and what the fan already has in each:
+-- the tickets they own plus those in their active hold (6.2), counted as
+-- CountTicketsTowardLimit counts the event's, each on its index. By
+-- release ID. The releases aren't locked (6.8 L4): a lowering committing
+-- just after this read is like one made after the hold.
+SELECT
+  r.release_id,
+  r.per_fan_limit::int AS per_fan_limit,
+  (
+    (
+      SELECT
+        count(*)
+      FROM
+        tickets t
+      WHERE
+        t.owner_id = sqlc.arg (user_id)::bigint
+        AND t.event_id = sqlc.arg (event_id)
+        AND t.ticket_status = 'sold'
+        AND t.release_id = r.release_id
+    ) + (
+      SELECT
+        count(*)
+      FROM
+        holds h
+        JOIN tickets t ON t.hold_id = h.hold_id
+      WHERE
+        h.user_id = sqlc.arg (user_id)
+        AND h.event_id = sqlc.arg (event_id)
+        AND h.hold_status = 'active'
+        AND t.ticket_status = 'held'
+        AND t.release_id = r.release_id
+    )
+  )::bigint AS counted
+FROM
+  releases r
+WHERE
+  r.release_id = ANY (sqlc.arg (release_ids)::bigint[])
+  AND r.event_id = sqlc.arg (event_id)
+  AND r.per_fan_limit IS NOT NULL
+ORDER BY
+  r.release_id;
+
 -- name: CountTicketsTowardLimit :one
 -- CountTicketsTowardLimit counts what a fan's ticket_limit for an event
 -- covers (decided 2026-12-03, 2A): the tickets they own for it plus those in

@@ -2207,6 +2207,83 @@ func (q *Queries) RefundStillOwed(ctx context.Context, paymentID int64) (bool, e
 	return exists, err
 }
 
+const releaseLimitCounts = `-- name: ReleaseLimitCounts :many
+SELECT
+  r.release_id,
+  r.per_fan_limit::int AS per_fan_limit,
+  (
+    (
+      SELECT
+        count(*)
+      FROM
+        tickets t
+      WHERE
+        t.owner_id = $1::bigint
+        AND t.event_id = $2
+        AND t.ticket_status = 'sold'
+        AND t.release_id = r.release_id
+    ) + (
+      SELECT
+        count(*)
+      FROM
+        holds h
+        JOIN tickets t ON t.hold_id = h.hold_id
+      WHERE
+        h.user_id = $1
+        AND h.event_id = $2
+        AND h.hold_status = 'active'
+        AND t.ticket_status = 'held'
+        AND t.release_id = r.release_id
+    )
+  )::bigint AS counted
+FROM
+  releases r
+WHERE
+  r.release_id = ANY ($3::bigint[])
+  AND r.event_id = $2
+  AND r.per_fan_limit IS NOT NULL
+ORDER BY
+  r.release_id
+`
+
+type ReleaseLimitCountsParams struct {
+	UserID     int64
+	EventID    int64
+	ReleaseIds []int64
+}
+
+type ReleaseLimitCountsRow struct {
+	ReleaseID   int64
+	PerFanLimit int32
+	Counted     int64
+}
+
+// ReleaseLimitCounts returns, for those of release_ids (the event's) that
+// have a per_fan_limit, the limit and what the fan already has in each:
+// the tickets they own plus those in their active hold (6.2), counted as
+// CountTicketsTowardLimit counts the event's, each on its index. By
+// release ID. The releases aren't locked (6.8 L4): a lowering committing
+// just after this read is like one made after the hold.
+func (q *Queries) ReleaseLimitCounts(ctx context.Context, arg ReleaseLimitCountsParams) ([]ReleaseLimitCountsRow, error) {
+	rows, err := q.db.Query(ctx, releaseLimitCounts, arg.UserID, arg.EventID, arg.ReleaseIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReleaseLimitCountsRow
+	for rows.Next() {
+		var i ReleaseLimitCountsRow
+		if err := rows.Scan(&i.ReleaseID, &i.PerFanLimit, &i.Counted); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const sellHoldTickets = `-- name: SellHoldTickets :execrows
 UPDATE tickets t
 SET

@@ -165,10 +165,13 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 		return Hold{}, errTicketLimitExceeded
 	}
 
-	var added []requestedTicket
+	var added, removed []requestedTicket
 	for _, t := range tickets {
-		if slices.Contains(add, t.ID) {
+		switch {
+		case slices.Contains(add, t.ID):
 			added = append(added, t)
+		case slices.Contains(remove, t.ID):
+			removed = append(removed, t)
 		}
 	}
 	if bad := ticketsNotIn(add, added, h.EventID); len(bad) > 0 {
@@ -255,6 +258,13 @@ func (s *Service) updateHold(ctx context.Context, in UpdateHoldInput) (Hold, err
 			if counted+len(add)-len(remove) > event.TicketLimit {
 				return errTicketLimitExceeded
 			}
+		}
+		// Every release whose count grows, whatever the hold's size does
+		// (6.8 L1): a swap into a limited release is checked too. The
+		// removed tickets' releases are the snapshot's: a held ticket
+		// never changes release (D11).
+		if err := checkReleaseLimits(ctx, tx, in.UserID, h.EventID, releaseGrowth(added, removed)); err != nil {
+			return err
 		}
 
 		var claimed []ticketInSection

@@ -109,6 +109,30 @@ func TestOrganizerReleaseRoutes(t *testing.T) {
 		t.Errorf("no price: %d %s", rec.Code, rec.Body)
 	}
 
+	// per_fan_limit (6.2, F1): a value, then null clears it (a PATCH with
+	// only that null is a change, not "changes nothing").
+	for _, step := range []struct{ body, want string }{ // in order: set, then clear
+		{`{"per_fan_limit":2}`, `"per_fan_limit":2`},
+		{`{"per_fan_limit":null}`, `"per_fan_limit":null`},
+	} {
+		if rec := send(http.MethodPatch, "/api/v1/organizer/releases/"+rel, managerToken, step.body); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), step.want) {
+			t.Errorf("PATCH %s: %d %s", step.body, rec.Code, rec.Body)
+		}
+	}
+	// On create: a value is shown; 0 and a fraction are 400s.
+	rec = send(http.MethodPost, "/api/v1/organizer/events/"+ev+"/releases", managerToken, `{"name":"Limited","price_cents":5000,"per_fan_limit":2}`)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"per_fan_limit":2`) {
+		t.Errorf("create with per_fan_limit 2: %d %s", rec.Code, rec.Body)
+	}
+	for _, body := range []string{`{"name":"Zero","price_cents":5000,"per_fan_limit":0}`, `{"name":"Half","price_cents":5000,"per_fan_limit":2.5}`} {
+		if rec := send(http.MethodPost, "/api/v1/organizer/events/"+ev+"/releases", managerToken, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("create with %s: %d %s, want 400", body, rec.Code, rec.Body)
+		}
+	}
+	if rec := send(http.MethodPatch, "/api/v1/organizer/releases/"+rel, managerToken, `{"per_fan_limit":5}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ticket limit (4)") {
+		t.Errorf("PATCH above ticket_limit: %d %s", rec.Code, rec.Body)
+	}
+
 	// A presale window: the manager sees its code, the viewer doesn't.
 	if _, err := tx.Exec(context.Background(), `INSERT INTO release_windows (release_id, event_id, starts_at, ends_at, presale_code)
 		VALUES ($1, $2, now(), now() + interval '1 day', 'SECRET')`, created.Release.ID, eventID); err != nil {

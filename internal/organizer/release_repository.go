@@ -16,8 +16,9 @@ const pgDeadlock = "40P01"
 
 // releaseEvent is an event read under its FOR SHARE lock.
 type releaseEvent struct {
-	status   string
-	layoutID int64
+	status      string
+	layoutID    int64
+	ticketLimit int // a release's per_fan_limit is at most this (6.8 L2)
 }
 
 // lockOrgEventShare locks one of the organization's events FOR SHARE and
@@ -30,7 +31,7 @@ func (r *Repository) lockOrgEventShare(ctx context.Context, orgID, eventID int64
 	if err != nil {
 		return releaseEvent{}, fmt.Errorf("lock event: %w", err)
 	}
-	return releaseEvent{status: row.EventStatus, layoutID: row.LayoutID}, nil
+	return releaseEvent{status: row.EventStatus, layoutID: row.LayoutID, ticketLimit: int(row.TicketLimit)}, nil
 }
 
 // lockOrgEventForReleaseCreate locks one of the organization's events FOR
@@ -44,7 +45,7 @@ func (r *Repository) lockOrgEventForReleaseCreate(ctx context.Context, orgID, ev
 	if err != nil {
 		return releaseEvent{}, fmt.Errorf("lock event: %w", err)
 	}
-	return releaseEvent{status: row.EventStatus, layoutID: row.LayoutID}, nil
+	return releaseEvent{status: row.EventStatus, layoutID: row.LayoutID, ticketLimit: int(row.TicketLimit)}, nil
 }
 
 func (r *Repository) orgEventExists(ctx context.Context, orgID, eventID int64) (bool, error) {
@@ -95,6 +96,23 @@ func (r *Repository) lockReleaseShare(ctx context.Context, eventID, releaseID in
 type releaseFields struct {
 	name, releaseType string
 	priceCents        int64
+	perFanLimit       int // 0: none (NULL)
+}
+
+// limitParam is perFanLimit as the column takes it: 0 → NULL.
+func (f releaseFields) limitParam() *int32 {
+	if f.perFanLimit == 0 {
+		return nil
+	}
+	return new(int32(f.perFanLimit))
+}
+
+// limitValue is a per_fan_limit column's value as releaseFields keeps it.
+func limitValue(v *int32) int {
+	if v == nil {
+		return 0
+	}
+	return int(*v)
 }
 
 // lockReleaseUpdate locks a release of the event FOR UPDATE and reads it;
@@ -107,7 +125,8 @@ func (r *Repository) lockReleaseUpdate(ctx context.Context, eventID, releaseID i
 	if err != nil {
 		return releaseFields{}, fmt.Errorf("lock release: %w", err)
 	}
-	return releaseFields{name: row.ReleaseName, releaseType: row.ReleaseType, priceCents: row.PriceCents}, nil
+	return releaseFields{name: row.ReleaseName, releaseType: row.ReleaseType, priceCents: row.PriceCents,
+		perFanLimit: limitValue(row.PerFanLimit)}, nil
 }
 
 func (r *Repository) countEventReleases(ctx context.Context, eventID int64) (int, error) {
@@ -122,7 +141,7 @@ func (r *Repository) countEventReleases(ctx context.Context, eventID int64) (int
 // lower-cased and trimmed) → errReleaseNameTaken.
 func (r *Repository) insertRelease(ctx context.Context, eventID, userID int64, f releaseFields) (int64, error) {
 	id, err := r.q.InsertRelease(ctx, db.InsertReleaseParams{EventID: eventID, ReleaseName: f.name,
-		ReleaseType: f.releaseType, PriceCents: f.priceCents, UserID: &userID})
+		ReleaseType: f.releaseType, PriceCents: f.priceCents, PerFanLimit: f.limitParam(), UserID: &userID})
 	if pgCode(err) == pgUniqueViolation {
 		return 0, errReleaseNameTaken
 	}
@@ -135,7 +154,7 @@ func (r *Repository) insertRelease(ctx context.Context, eventID, userID int64, f
 // updateRelease writes a release's fields; a name taken → errReleaseNameTaken.
 func (r *Repository) updateRelease(ctx context.Context, userID, releaseID int64, f releaseFields) error {
 	err := r.q.UpdateRelease(ctx, db.UpdateReleaseParams{ReleaseName: f.name, ReleaseType: f.releaseType,
-		PriceCents: f.priceCents, UserID: &userID, ReleaseID: releaseID})
+		PriceCents: f.priceCents, PerFanLimit: f.limitParam(), UserID: &userID, ReleaseID: releaseID})
 	if pgCode(err) == pgUniqueViolation {
 		return errReleaseNameTaken
 	}
@@ -180,7 +199,7 @@ func (r *Repository) orgReleases(ctx context.Context, orgID int64, eventID, rele
 		}
 		releases = append(releases, Release{
 			ID: row.ReleaseID, EventID: row.EventID, Name: row.ReleaseName, Type: row.ReleaseType,
-			PriceCents: row.PriceCents, Currency: releaseCurrency,
+			PriceCents: row.PriceCents, Currency: releaseCurrency, PerFanLimit: intPtr(row.PerFanLimit),
 			Tickets: ReleaseTickets{Available: row.Available, Held: row.Held, Sold: row.Sold},
 			Windows: list, CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(),
 		})
@@ -325,4 +344,22 @@ func nonNil(ids []int64) []int64 {
 		return []int64{}
 	}
 	return ids
+}
+
+// intPtr is a nullable int column as an *int (nil stays nil).
+func intPtr(v *int32) *int {
+	if v == nil {
+		return nil
+	}
+	return new(int(*v))
+}
+
+// releasesAboveTicketLimit lists the event's releases whose per_fan_limit
+// is above ticketLimit, by ID (6.8 F2).
+func (r *Repository) releasesAboveTicketLimit(ctx context.Context, eventID int64, ticketLimit int) ([]int64, error) {
+	ids, err := r.q.ReleasesAboveTicketLimit(ctx, db.ReleasesAboveTicketLimitParams{EventID: eventID, TicketLimit: int32(ticketLimit)})
+	if err != nil {
+		return nil, fmt.Errorf("list releases above the ticket limit: %w", err)
+	}
+	return ids, nil
 }

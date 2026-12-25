@@ -183,6 +183,7 @@ type Release struct {
 	UpdatedAt   time.Time
 	CreatedBy   *int64
 	UpdatedBy   *int64
+	PerFanLimit *int32
 }
 
 type ReleaseWindow struct {

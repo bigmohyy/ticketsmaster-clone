@@ -10,6 +10,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 )
 
 // The lock order of 6.7 (event → layout → release → tickets by ID) under
@@ -655,6 +656,67 @@ func TestRacingAFanClaimingSeveral(t *testing.T) {
 			}
 			if fan := <-claimed; fan.err != nil || fan.n != 0 {
 				t.Errorf("the fan's claim afterwards: %d claimed, %v; want 0 (all or nothing)", fan.n, fan.err)
+			}
+		})
+	}
+}
+
+// RACE (F2 and L2 together): a release PATCH raising its per_fan_limit to 3
+// against an event PATCH lowering ticket_limit from 4 to 2. Release PATCH
+// holds the event FOR SHARE, event PATCH takes it FOR UPDATE: whichever
+// locks first wins, and the other sees what it committed. Never a release
+// limit above the event's.
+func TestReleaseLimitRacingTicketLimit(t *testing.T) {
+	for _, releaseFirst := range []bool{true, false} {
+		name := map[bool]string{true: "release first", false: "event first"}[releaseFirst]
+		t.Run(name, func(t *testing.T) {
+			w, pool := committedReleaseWorld(t)
+			ev := w.draft(t, "Race "+tag())
+			rel := w.release(t, ev, "Floor")
+			second := NewEvents(NewRepository(pool), nil, time.Now)
+			secondReleases := NewReleases(NewRepository(pool), nil, nil)
+			other := make(chan error, 1)
+			var err error
+			if releaseFirst {
+				w.releases.setHooks(releaseHooks{afterReleaseLock: func() {
+					go func() {
+						_, err := second.Update(ctx, w.orgID, w.userID, ev, EventPatch{TicketLimit: new(2)})
+						other <- err
+					}()
+					waitForLockWait(t, pool, "%FROM%events%FOR UPDATE%", other)
+				}})
+				_, err = w.releases.Update(ctx, w.orgID, w.userID, rel, ReleasePatch{PerFanLimit: &PerFanLimitChange{To: new(3)}}, auth.RoleManager)
+				w.releases.setHooks(releaseHooks{})
+				if err != nil {
+					t.Fatalf("release PATCH: %v", err)
+				}
+				if e, _ := apperr.As(<-other); e == nil || e.Code != "release_limits_above_ticket_limit" {
+					t.Errorf("event PATCH after it: %v, want release_limits_above_ticket_limit", e)
+				}
+			} else {
+				w.events.hooks = eventHooks{afterEventLock: func() {
+					go func() {
+						_, err := secondReleases.Update(ctx, w.orgID, w.userID, rel, ReleasePatch{PerFanLimit: &PerFanLimitChange{To: new(3)}}, auth.RoleManager)
+						other <- err
+					}()
+					waitForLockWait(t, pool, "%name: LockOrgEventShare %", other)
+				}}
+				_, err = w.events.Update(ctx, w.orgID, w.userID, ev, EventPatch{TicketLimit: new(2)})
+				w.events.hooks = eventHooks{}
+				if err != nil {
+					t.Fatalf("event PATCH: %v", err)
+				}
+				if e, _ := apperr.As(<-other); e == nil || e.Kind != apperr.KindInvalid || e.Fields["per_fan_limit"] != "must be at most the event's ticket limit (2)" {
+					t.Errorf("release PATCH after it: %+v, want 400 at most 2", e)
+				}
+			}
+			var limit *int
+			var ticketLimit int
+			if err := pool.QueryRow(ctx, `SELECT r.per_fan_limit, e.ticket_limit FROM releases r JOIN events e USING (event_id) WHERE r.release_id = $1`, rel).Scan(&limit, &ticketLimit); err != nil {
+				t.Fatal(err)
+			}
+			if limit != nil && *limit > ticketLimit {
+				t.Errorf("per_fan_limit %d above ticket_limit %d", *limit, ticketLimit)
 			}
 		})
 	}

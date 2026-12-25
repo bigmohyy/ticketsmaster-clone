@@ -396,6 +396,18 @@ func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p Eve
 				return errMatchesOutsideEvent
 			}
 		}
+		if next.ticketLimit < cur.ticketLimit {
+			// F2: no release may allow a fan more than the event does.
+			// Release creates and PATCHes lock the event (FOR NO KEY
+			// UPDATE, FOR SHARE), so none changes a limit meanwhile.
+			ids, err := tx.releasesAboveTicketLimit(ctx, eventID, next.ticketLimit)
+			if err != nil {
+				return err
+			}
+			if len(ids) > 0 {
+				return errReleaseLimitsAboveTicketLimit(ids)
+			}
+		}
 		if !next.endsAt.Equal(cur.endsAt) {
 			// W3: no window may end after the event's new end. A window
 			// add holds the event FOR SHARE, so it waits for this lock.

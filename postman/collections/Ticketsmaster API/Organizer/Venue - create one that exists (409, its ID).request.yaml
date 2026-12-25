@@ -1,0 +1,28 @@
+$kind: http-request
+description: "Organizations add a venue only if nobody added it before (D5): the answer points to the existing one. No venue is created here (O3: venues can't be deleted)."
+url: "{{base_url}}/api/v1/organizer/venues"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "metlife stadium",
+      "city_id": {{org_city}},
+      "address": "1 MetLife Stadium Dr"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 venue_exists', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('venue_exists');
+      });
+      pm.test('details.venue_id is MetLife', () => {
+          pm.expect(pm.response.json().error.details.venue_id).to.eql(pm.collectionVariables.get('org_venue'));
+      });
+    language: text/javascript
+order: 9000

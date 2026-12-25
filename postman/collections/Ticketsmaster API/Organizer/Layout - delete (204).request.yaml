@@ -1,0 +1,15 @@
+$kind: http-request
+description: "No event uses it any more."
+url: "{{base_url}}/api/v1/organizer/layouts/{{org_layout}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204, deleted', () => {
+          pm.response.to.have.status(204);
+      });
+    language: text/javascript
+order: 46000

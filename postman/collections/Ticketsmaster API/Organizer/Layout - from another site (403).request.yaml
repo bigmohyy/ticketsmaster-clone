@@ -1,0 +1,27 @@
+$kind: http-request
+description: "Every write needs an allowed Origin (CheckOrigin)."
+url: "{{base_url}}/api/v1/organizer/venues/{{org_venue}}/layouts"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Stage {{org_run}}",
+      "image_path": "layouts/metlife-stadium/postman-stage.png",
+      "sections": [
+        {"name": "Floor", "rows": [{"row": "A", "from": 1, "to": 4}]},
+        {"name": "Balcony", "seats": [{"row": "1", "number": "1", "rating": 5}, {"row": "1", "number": "2"}]}
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 origin_not_allowed', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('origin_not_allowed');
+      });
+    language: text/javascript
+order: 11000

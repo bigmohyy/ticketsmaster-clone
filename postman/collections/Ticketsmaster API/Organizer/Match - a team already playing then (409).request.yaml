@@ -1,0 +1,29 @@
+$kind: http-request
+description: "A team can't play two overlapping matches of the event (G3); the details name the clashing match."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}/matches"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "team1_id": {{org_team1}},
+      "team2_id": {{org_team2}},
+      "starts_at": "{{org_busy_starts}}",
+      "ends_at": "{{org_busy_ends}}"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 team_busy', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('team_busy');
+      });
+      pm.test('details.match_ids names the first match', () => {
+          pm.expect(pm.response.json().error.details.match_ids).to.eql([pm.collectionVariables.get('org_match')]);
+      });
+    language: text/javascript
+order: 26000

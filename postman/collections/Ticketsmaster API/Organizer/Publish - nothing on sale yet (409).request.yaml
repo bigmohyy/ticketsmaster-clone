@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Publishing needs a release with tickets and a sale window that hasn't ended (P1)."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}/publish"
+method: POST
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 nothing_on_sale', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('nothing_on_sale');
+      });
+    language: text/javascript
+order: 23000

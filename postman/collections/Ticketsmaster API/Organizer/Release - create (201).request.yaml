@@ -1,0 +1,32 @@
+$kind: http-request
+description: "A price tier with a per-fan limit (6.2); no tickets or windows yet."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}/releases"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "Floor",
+      "price_cents": 5000,
+      "per_fan_limit": 2
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const r = pm.response.json().release;
+      pm.test('201, standard, $50.00, limit 2, empty', () => {
+          pm.response.to.have.status(201);
+          pm.expect(r.type).to.eql('standard');
+          pm.expect(r.price_cents).to.eql(5000);
+          pm.expect(r.currency).to.eql('USD');
+          pm.expect(r.per_fan_limit).to.eql(2);
+          pm.expect(r.tickets).to.eql({available: 0, held: 0, sold: 0});
+          pm.expect(r.windows).to.eql([]);
+      });
+      pm.collectionVariables.set('org_release', r.release_id);
+    language: text/javascript
+order: 20000

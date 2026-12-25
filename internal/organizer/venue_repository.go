@@ -90,7 +90,7 @@ func (r *Repository) listVenues(ctx context.Context, orgID int64, q VenueQuery) 
 	out := make([]Venue, len(rows))
 	for i, row := range rows {
 		out[i] = venueFrom(orgID, db.GetVenueRow{VenueID: row.VenueID, VenueName: row.VenueName, VenueDetails: row.VenueDetails,
-			CreatedByOrg: row.CreatedByOrg, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			CreatedByOrg: row.CreatedByOrg, CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(),
 			CityID: row.CityID, CityName: row.CityName, Country: row.Country})
 	}
 	return out, next, nil
@@ -115,7 +115,7 @@ func venueFrom(orgID int64, row db.GetVenueRow) Venue {
 		City:    City{ID: row.CityID, Name: row.CityName, Country: row.Country},
 		Address: d.Address, PostalCode: d.PostalCode, Capacity: d.Capacity, Website: d.Website,
 		Editable:  row.CreatedByOrg != nil && *row.CreatedByOrg == orgID,
-		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(),
 	}
 }
 

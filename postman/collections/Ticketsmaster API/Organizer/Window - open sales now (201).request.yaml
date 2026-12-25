@@ -1,0 +1,27 @@
+$kind: http-request
+description: "starts_at left out: the window opens now (W1, the recommended way to open sales at once)."
+url: "{{base_url}}/api/v1/organizer/releases/{{org_release}}/windows"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "ends_at": "{{org_window_ends}}"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const w = pm.response.json().window;
+      pm.test('201, open now, public', () => {
+          pm.response.to.have.status(201);
+          pm.expect(new Date(w.starts_at).getTime()).to.be.at.most(Date.now() + 60000);
+          pm.expect(w.ends_at).to.eql(pm.collectionVariables.get('org_window_ends'));
+          pm.expect(w.presale).to.eql(false);
+          pm.expect(w.presale_code).to.eql(null);
+      });
+    language: text/javascript
+order: 24000

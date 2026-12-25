@@ -1,0 +1,18 @@
+$kind: http-request
+description: "The IDs an event names come from pickers (6.6)."
+url: "{{base_url}}/api/v1/organizer/subcategories"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      const nfl = body.categories.flatMap(c => c.subcategories).find(s => s.name === 'NFL');
+      pm.test('200, NFL among them', () => {
+          pm.response.to.have.status(200);
+          pm.expect(nfl).to.be.an('object');
+      });
+      pm.collectionVariables.set('org_nfl', nfl.subcategory_id);
+    language: text/javascript
+order: 15000

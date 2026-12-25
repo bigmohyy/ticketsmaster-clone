@@ -1,0 +1,27 @@
+$kind: http-request
+description: "The match would fall outside the new times (D9): refused, naming it."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "starts_at": "{{org_moved_starts}}",
+      "ends_at": "{{org_moved_ends}}"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 matches_outside_event', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('matches_outside_event');
+      });
+      pm.test('details.match_ids names the match', () => {
+          pm.expect(pm.response.json().error.details.match_ids).to.eql([pm.collectionVariables.get('org_match')]);
+      });
+    language: text/javascript
+order: 31000

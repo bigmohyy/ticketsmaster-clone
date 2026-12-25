@@ -1,0 +1,23 @@
+$kind: http-request
+description: "Tickets are created for the section's seats, in this release (R3, R5)."
+url: "{{base_url}}/api/v1/organizer/releases/{{org_release}}/tickets"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "section_ids": [{{org_floor}}]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, four tickets created', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().tickets).to.eql({created: 4, moved: 0, unchanged: 0});
+      });
+    language: text/javascript
+order: 21000

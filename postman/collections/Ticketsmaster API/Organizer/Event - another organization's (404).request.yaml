@@ -1,0 +1,15 @@
+$kind: http-request
+description: "Event 3 belongs to the New York Giants: someone else's resource is 404, not 403."
+url: "{{base_url}}/api/v1/organizer/events/3"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('404 event_not_found', () => {
+          pm.response.to.have.status(404);
+          pm.expect(pm.response.json().error.code).to.eql('event_not_found');
+      });
+    language: text/javascript
+order: 17000

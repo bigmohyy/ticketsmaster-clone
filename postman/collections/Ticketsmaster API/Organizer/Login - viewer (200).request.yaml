@@ -1,0 +1,23 @@
+$kind: http-request
+description: "Now a member, the same account logs in."
+url: "{{base_url}}/api/v1/organizer/auth/login"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {"email": "viewer@organizer.dev.test", "password": "organizer dev password"}
+scripts:
+  - type: afterResponse
+    code: |-
+      const token = ((pm.response.headers.get('Set-Cookie') || '').match(/__Host-org-session=([^;]*)/) || [])[1];
+      pm.test('200, a viewer of Live Nation', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().role).to.eql('viewer');
+          pm.expect(token).to.be.a('string').and.not.empty;
+      });
+      pm.collectionVariables.set('org_viewer_token', token);
+    language: text/javascript
+order: 34000

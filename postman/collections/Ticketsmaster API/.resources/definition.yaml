@@ -15,8 +15,12 @@ description: |-
      with a higher `RATE_LIMIT_SIGNUP` for that process. Each run also leaves accounts
      behind (the new fan, one `lock-…@example.com` for the lockout check, and the two
      `holds-…@example.com` fans, with their released hold), until the reset.
+     The Organizer folder logs in as the seed's development accounts
+     (`owner@organizer.dev.test`, `viewer@organizer.dev.test`, password
+     "organizer dev password": development only), makes no signups, and deletes
+     everything it creates, so it can also run alone and again without a reset.
   3. Start the API with `CORS_ALLOWED_ORIGINS=http://localhost:5173` in `.env`
-     (the Auth, Holds and Payments requests send that Origin): `go run ./cmd/api` (port 8081)
+     (the Auth, Holds, Payments and Organizer requests send that Origin): `go run ./cmd/api` (port 8081)
   4. Start fakepay for the Payments folder: `go run ./cmd/fakepay` (port 8090), with
      `FAKEPAY_WEBHOOK_URL=http://localhost:8081/api/v1/webhooks/fakepay`, and the shared
      secrets matching in `.env`: `PAYMENT_PROVIDER_API_KEY` = `FAKEPAY_API_KEY`,
@@ -27,6 +31,8 @@ description: |-
 
   Run everything from a terminal:
   `postman collection run "postman/collections/Ticketsmaster API" -e postman/environments/Local.environment.yaml`
+  One folder alone: add `-i Organizer` (every folder runs alone except Payments, which
+  needs the Holds folder's fans).
 
   Prices are integers in cents (12950 = $129.50) with a separate `currency`.
 variables:

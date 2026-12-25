@@ -1,0 +1,23 @@
+$kind: http-request
+description: "The seeded viewer account has the right password but belongs to no organization yet (6.4, M3)."
+url: "{{base_url}}/api/v1/organizer/auth/login"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {"email": "viewer@organizer.dev.test", "password": "organizer dev password"}
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 not_an_organizer', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('not_an_organizer');
+      });
+      pm.test('no organizer cookie', () => {
+          pm.expect(pm.response.headers.get('Set-Cookie') || '').to.not.include('__Host-org-session=');
+      });
+    language: text/javascript
+order: 1000

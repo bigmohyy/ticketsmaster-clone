@@ -1,0 +1,23 @@
+$kind: http-request
+description: "A role change ends that member's organizer sessions for the organization, so the new role takes effect at their next login."
+url: "{{base_url}}/api/v1/organizer/members/{{org_viewer}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "role": "manager"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, now a manager', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().member.role).to.eql('manager');
+      });
+    language: text/javascript
+order: 38000

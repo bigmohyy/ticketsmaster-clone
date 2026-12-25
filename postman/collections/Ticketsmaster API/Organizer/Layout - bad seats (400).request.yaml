@@ -1,0 +1,29 @@
+$kind: http-request
+description: "A range must run from low to high, and a section needs a name (6.5); every problem comes back at once."
+url: "{{base_url}}/api/v1/organizer/venues/{{org_venue}}/layouts"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Broken {{org_run}}",
+      "image_path": "layouts/x.png",
+      "sections": [
+        {"name": "", "rows": [{"row": "A", "from": 5, "to": 1}]}
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('400 with the fields named', () => {
+          pm.response.to.have.status(400);
+          const err = pm.response.json().error;
+          pm.expect(err.code).to.eql('validation_failed');
+          pm.expect(Object.keys(err.fields).length).to.be.at.least(2);
+      });
+    language: text/javascript
+order: 12000

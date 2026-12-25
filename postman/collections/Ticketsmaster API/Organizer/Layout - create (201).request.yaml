@@ -1,0 +1,37 @@
+$kind: http-request
+description: "Live Nation's own layout on the shared venue (V3): two sections, six seats; a range expands to seats."
+url: "{{base_url}}/api/v1/organizer/venues/{{org_venue}}/layouts"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Stage {{org_run}}",
+      "image_path": "layouts/metlife-stadium/postman-stage.png",
+      "sections": [
+        {"name": "Floor", "rows": [{"row": "A", "from": 1, "to": 4}]},
+        {"name": "Balcony", "seats": [{"row": "1", "number": "1", "rating": 5}, {"row": "1", "number": "2"}]}
+      ]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const l = pm.response.json().layout;
+      pm.test('201, two sections, six seats', () => {
+          pm.response.to.have.status(201);
+          pm.expect(l.venue_id).to.eql(pm.collectionVariables.get('org_venue'));
+          const seats = l.sections.flatMap(s => s.rows.flatMap(r => r.seats));
+          pm.expect(seats.length).to.eql(6);
+      });
+      const floor = l.sections.find(s => s.name === 'Floor');
+      pm.test('Floor row A has seats 1 to 4', () => {
+          pm.expect(floor.rows[0].seats.map(s => s.number)).to.eql(['1', '2', '3', '4']);
+      });
+      pm.collectionVariables.set('org_layout', l.layout_id);
+      pm.collectionVariables.set('org_floor', floor.section_id);
+    language: text/javascript
+order: 13000

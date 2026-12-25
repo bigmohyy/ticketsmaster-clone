@@ -59,7 +59,7 @@ func (r *Repository) listMembers(ctx context.Context, orgID int64) ([]Member, er
 	out := make([]Member, len(rows))
 	for i, row := range rows {
 		out[i] = Member{UserID: row.UserID, Email: row.Email, FirstName: row.FirstName, LastName: row.LastName,
-			Role: row.MemberRole, CreatedAt: row.CreatedAt}
+			Role: row.MemberRole, CreatedAt: row.CreatedAt.UTC()}
 	}
 	return out, nil
 }
@@ -73,7 +73,7 @@ func (r *Repository) member(ctx context.Context, orgID, userID int64) (Member, e
 		return Member{}, fmt.Errorf("get member: %w", err)
 	}
 	return Member{UserID: row.UserID, Email: row.Email, FirstName: row.FirstName, LastName: row.LastName,
-		Role: row.MemberRole, CreatedAt: row.CreatedAt}, nil
+		Role: row.MemberRole, CreatedAt: row.CreatedAt.UTC()}, nil
 }
 
 // lockMember is member, holding the membership row's lock until the
@@ -87,7 +87,7 @@ func (r *Repository) lockMember(ctx context.Context, orgID, userID int64) (Membe
 		return Member{}, fmt.Errorf("lock member: %w", err)
 	}
 	return Member{UserID: row.UserID, Email: row.Email, FirstName: row.FirstName, LastName: row.LastName,
-		Role: row.MemberRole, CreatedAt: row.CreatedAt}, nil
+		Role: row.MemberRole, CreatedAt: row.CreatedAt.UTC()}, nil
 }
 
 // lockOrganization takes the organization's row lock: member changes of

@@ -1,0 +1,50 @@
+$kind: http-request
+description: "The seeded owner of Live Nation (O1). The organizer session has its own cookie, __Host-org-session (D2). This request also sets the dates the folder uses, relative to today, and a suffix that keeps names unique across runs."
+url: "{{base_url}}/api/v1/organizer/auth/login"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+body:
+  type: json
+  content: |-
+    {"email": "owner@organizer.dev.test", "password": "organizer dev password"}
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      const token = ((pm.response.headers.get('Set-Cookie') || '').match(/__Host-org-session=([^;]*)/) || [])[1];
+      pm.test('200, the owner of Live Nation', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.user.email).to.eql('owner@organizer.dev.test');
+          pm.expect(body.organization.org_name).to.eql('Live Nation');
+          pm.expect(body.role).to.eql('owner');
+      });
+      pm.test('an organizer session cookie, HttpOnly and SameSite=Strict', () => {
+          const c = pm.response.headers.get('Set-Cookie');
+          pm.expect(token).to.be.a('string').and.not.empty;
+          pm.expect(c).to.include('HttpOnly');
+          pm.expect(c).to.include('SameSite=Strict');
+      });
+      pm.collectionVariables.set('org_token', token);
+      pm.collectionVariables.set('org_id', body.organization.org_id);
+      // The event: 60 days from now, 18:00 to 22:00 UTC; its match 18:00 to
+      // 21:00; sales from now until 10 days before. Moving it adds one day.
+      const day = (n, h, m) => {
+          const d = new Date();
+          d.setUTCDate(d.getUTCDate() + n);
+          d.setUTCHours(h, m || 0, 0, 0);
+          return d.toISOString().replace('.000Z', 'Z');
+      };
+      pm.collectionVariables.set('org_starts', day(60, 18));
+      pm.collectionVariables.set('org_ends', day(60, 22));
+      pm.collectionVariables.set('org_match_ends', day(60, 21));
+      pm.collectionVariables.set('org_busy_starts', day(60, 19));
+      pm.collectionVariables.set('org_busy_ends', day(60, 21, 30));
+      pm.collectionVariables.set('org_moved_starts', day(61, 18));
+      pm.collectionVariables.set('org_moved_ends', day(61, 22));
+      pm.collectionVariables.set('org_moved_match_starts', day(61, 18));
+      pm.collectionVariables.set('org_window_ends', day(50, 0));
+      pm.collectionVariables.set('org_run', String(Date.now()));
+    language: text/javascript
+order: 3000

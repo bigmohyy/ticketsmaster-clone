@@ -1,0 +1,21 @@
+$kind: http-request
+description: "The matches picker (6.9 G6): teams of the event's subcategory (G1)."
+url: "{{base_url}}/api/v1/organizer/teams?subcategory_id={{org_nfl}}"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      const giants = body.teams.find(t => t.name === 'New York Giants');
+      const jets = body.teams.find(t => t.name === 'New York Jets');
+      pm.test('200, the Giants and the Jets', () => {
+          pm.response.to.have.status(200);
+          pm.expect(giants).to.be.an('object');
+          pm.expect(jets).to.be.an('object');
+      });
+      pm.collectionVariables.set('org_team1', giants.team_id);
+      pm.collectionVariables.set('org_team2', jets.team_id);
+    language: text/javascript
+order: 16000

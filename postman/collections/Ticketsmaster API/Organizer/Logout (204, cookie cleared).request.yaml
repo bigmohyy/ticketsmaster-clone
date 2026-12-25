@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Ends this organizer session."
+url: "{{base_url}}/api/v1/organizer/auth/logout"
+method: POST
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204, the cookie cleared', () => {
+          pm.response.to.have.status(204);
+          pm.expect(pm.response.headers.get('Set-Cookie')).to.match(/__Host-org-session=;.*Max-Age=0/);
+      });
+    language: text/javascript
+order: 47000

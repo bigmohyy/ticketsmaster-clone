@@ -1,0 +1,17 @@
+$kind: http-request
+description: "The organizer reads every layout of theirs, used or not."
+url: "{{base_url}}/api/v1/organizer/layouts/{{org_layout}}"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const l = pm.response.json().layout;
+      pm.test('200, the layout just made', () => {
+          pm.response.to.have.status(200);
+          pm.expect(l.name).to.eql('Postman Stage ' + pm.collectionVariables.get('org_run'));
+          pm.expect(l.sections.length).to.eql(2);
+      });
+    language: text/javascript
+order: 14000

@@ -1,0 +1,16 @@
+$kind: http-request
+description: "The seed gives Live Nation one member (O1)."
+url: "{{base_url}}/api/v1/organizer/members"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, one member: the owner', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.members.map(m => [m.email, m.role])).to.eql([['owner@organizer.dev.test', 'owner']]);
+      });
+    language: text/javascript
+order: 7000

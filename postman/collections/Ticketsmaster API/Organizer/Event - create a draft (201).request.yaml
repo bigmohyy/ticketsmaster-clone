@@ -1,0 +1,34 @@
+$kind: http-request
+description: "Created as a draft on Live Nation's layout; the venue comes from the layout (6.6)."
+url: "{{base_url}}/api/v1/organizer/events"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Bowl {{org_run}}",
+      "layout_id": {{org_layout}},
+      "subcategory_id": {{org_nfl}},
+      "starts_at": "{{org_starts}}",
+      "ends_at": "{{org_ends}}",
+      "ticket_limit": 4
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json().event;
+      pm.test('201, a draft at MetLife with no tickets', () => {
+          pm.response.to.have.status(201);
+          pm.expect(e.status).to.eql('draft');
+          pm.expect(e.venue.venue_id).to.eql(pm.collectionVariables.get('org_venue'));
+          pm.expect(e.layout.layout_id).to.eql(pm.collectionVariables.get('org_layout'));
+          pm.expect(e.has_tickets).to.eql(false);
+          pm.expect(e.starts_at).to.eql(pm.collectionVariables.get('org_starts'));
+      });
+      pm.collectionVariables.set('org_event', e.event_id);
+    language: text/javascript
+order: 18000

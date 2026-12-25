@@ -1,0 +1,31 @@
+$kind: http-request
+description: "Every match moves by the same amount as starts_at, in the same transaction (6.9)."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "starts_at": "{{org_moved_starts}}",
+      "ends_at": "{{org_moved_ends}}",
+      "shift_matches": true
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json().event;
+      pm.test('200, moved a day', () => {
+          pm.response.to.have.status(200);
+          pm.expect(e.starts_at).to.eql(pm.collectionVariables.get('org_moved_starts'));
+      });
+      pm.test('the match moved with it, same ID', () => {
+          pm.expect(e.matches.length).to.eql(1);
+          pm.expect(e.matches[0].match_id).to.eql(pm.collectionVariables.get('org_match'));
+          pm.expect(e.matches[0].starts_at).to.eql(pm.collectionVariables.get('org_moved_match_starts'));
+      });
+    language: text/javascript
+order: 32000

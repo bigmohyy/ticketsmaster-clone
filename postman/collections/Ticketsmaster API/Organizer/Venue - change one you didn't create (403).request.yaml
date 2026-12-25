@@ -1,0 +1,23 @@
+$kind: http-request
+description: "Only the organization that created a venue edits it (D5)."
+url: "{{base_url}}/api/v1/organizer/venues/{{org_venue}}"
+method: PATCH
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "capacity": 80000
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 venue_not_editable', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('venue_not_editable');
+      });
+    language: text/javascript
+order: 10000

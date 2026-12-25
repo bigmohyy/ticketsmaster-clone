@@ -1,0 +1,23 @@
+$kind: http-request
+description: "A seat already in this release is left as it is (R5)."
+url: "{{base_url}}/api/v1/organizer/releases/{{org_release}}/tickets"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "section_ids": [{{org_floor}}]
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, four unchanged', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().tickets).to.eql({created: 0, moved: 0, unchanged: 4});
+      });
+    language: text/javascript
+order: 22000

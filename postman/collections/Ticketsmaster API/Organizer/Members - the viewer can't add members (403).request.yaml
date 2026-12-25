@@ -1,0 +1,24 @@
+$kind: http-request
+description: "Only owners manage members (M2)."
+url: "{{base_url}}/api/v1/organizer/members"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_viewer_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "email": "owner@organizer.dev.test",
+      "role": "viewer"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('403 forbidden_role', () => {
+          pm.response.to.have.status(403);
+          pm.expect(pm.response.json().error.code).to.eql('forbidden_role');
+      });
+    language: text/javascript
+order: 37000

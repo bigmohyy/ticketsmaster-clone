@@ -1,0 +1,16 @@
+$kind: http-request
+description: "The draft goes on sale: fans see it now."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}/publish"
+method: POST
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, published', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.json().event.status).to.eql('published');
+      });
+    language: text/javascript
+order: 27000

@@ -1,0 +1,30 @@
+$kind: http-request
+description: "Giants vs. Jets inside the event's times (6.9)."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}/matches"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "team1_id": {{org_team1}},
+      "team2_id": {{org_team2}},
+      "starts_at": "{{org_starts}}",
+      "ends_at": "{{org_match_ends}}"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const m = pm.response.json().match;
+      pm.test('201, Giants vs. Jets', () => {
+          pm.response.to.have.status(201);
+          pm.expect(m.team1.team_id).to.eql(pm.collectionVariables.get('org_team1'));
+          pm.expect(m.team2.team_id).to.eql(pm.collectionVariables.get('org_team2'));
+          pm.expect(m.starts_at).to.eql(pm.collectionVariables.get('org_starts'));
+      });
+      pm.collectionVariables.set('org_match', m.match_id);
+    language: text/javascript
+order: 25000

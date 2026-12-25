@@ -1,0 +1,18 @@
+$kind: http-request
+description: "The four tickets assigned, buyable now."
+url: "{{base_url}}/api/v1/events/{{org_event}}/tickets"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, four tickets of the release', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.tickets.length).to.eql(4);
+          body.tickets.forEach(t => {
+              pm.expect(t.release.release_id).to.eql(pm.collectionVariables.get('org_release'));
+              pm.expect(t.price).to.eql(5000);
+          });
+      });
+    language: text/javascript
+order: 30000

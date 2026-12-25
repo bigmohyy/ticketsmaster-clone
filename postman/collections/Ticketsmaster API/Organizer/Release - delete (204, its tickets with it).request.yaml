@@ -1,0 +1,15 @@
+$kind: http-request
+description: "None of its tickets is held or sold, so they go too: those seats have no ticket again (D12)."
+url: "{{base_url}}/api/v1/organizer/releases/{{org_release}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204, deleted', () => {
+          pm.response.to.have.status(204);
+      });
+    language: text/javascript
+order: 44000

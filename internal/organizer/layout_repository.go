@@ -42,7 +42,7 @@ func (r *Repository) listOrgVenueLayouts(ctx context.Context, orgID, venueID int
 	for i, row := range rows {
 		out[i] = LayoutSummary{ID: row.LayoutID, Name: row.LayoutName, ImagePath: row.ImagePath,
 			SectionCount: row.SectionCount, SeatCount: row.SeatCount, InUse: row.InUse, Editable: row.Editable,
-			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}
+			CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC()}
 	}
 	return out, nil
 }

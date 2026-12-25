@@ -1,0 +1,15 @@
+$kind: http-request
+description: "The owner removes them again, so the next run starts from the seed's state."
+url: "{{base_url}}/api/v1/organizer/members/{{org_viewer}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('204, removed', () => {
+          pm.response.to.have.status(204);
+      });
+    language: text/javascript
+order: 40000

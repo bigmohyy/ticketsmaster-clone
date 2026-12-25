@@ -1,0 +1,22 @@
+$kind: collection
+description: |-
+  The organizer side (docs/api-design.md, "Step 6 design" 6.10, build
+  step 7): one organizer's story, from login to a published event and
+  back.
+
+  Logs in as the seed's development owner of Live Nation
+  (owner@organizer.dev.test, password "organizer dev password":
+  development only), so it makes no signups and can run alone (O1).
+  The flow: the venue checks on the shared MetLife Stadium (no venue is
+  created: venues can't be deleted, O3); a layout of Live Nation's own; a
+  draft NFL event on it; a release, its seats and a sale window; a match
+  (O4); publish, and the public event page and tickets showing it on
+  sale; the event moved with its match; a viewer added, refused writes,
+  and their session ended by a role change (O5); unpublish, then
+  everything it made deleted again (O2). Names carry a per-run suffix,
+  so a run that stopped halfway doesn't block the next one.
+
+  Not here, on purpose: fans holding or buying the new event's tickets
+  (a hold would make the event undeletable history, O2), presale codes,
+  limits and the races; the Go tests cover them.
+order: 6000

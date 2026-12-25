@@ -1,0 +1,16 @@
+$kind: http-request
+description: "A draft with tickets can't be deleted (E8)."
+url: "{{base_url}}/api/v1/organizer/events/{{org_event}}"
+method: DELETE
+headers:
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('409 event_has_tickets', () => {
+          pm.response.to.have.status(409);
+          pm.expect(pm.response.json().error.code).to.eql('event_has_tickets');
+      });
+    language: text/javascript
+order: 43000

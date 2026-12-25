@@ -11,7 +11,7 @@ The full design, with every decision and the reasons for it, is in [docs/api-des
 
 ## What works today
 
-Phase 1, the core loop: one fan buys one ticket, end to end.
+Phase 1, the core loop: an organizer puts an event on sale, and a fan buys a ticket, end to end.
 
 | Area | Endpoints |
 |---|---|
@@ -20,10 +20,21 @@ Phase 1, the core loop: one fan buys one ticket, end to end.
 | Holds | `POST`, `GET`, `PATCH` and `DELETE /holds`, presale codes, rush holds, expiry |
 | Payments | `POST /payments`, `GET /payments/{id}`, the provider webhook, refunds |
 | Orders | `GET /orders`, `/orders/{id}`, `/orders/{id}/tickets`, `/tickets`, `/tickets/{id}` |
+| Organizers | login with roles (owner, manager, viewer), members, shared venues, layouts, events, releases and seat assignment, sale windows and presale codes, publish and unpublish, per-fan limits, matches (all under `/organizer`) |
 
 Payments go through **fakepay** (`cmd/fakepay`), a small fake payment provider built for this project. It has its own database schema and a checkout endpoint. Its webhooks are signed and sent from an outbox, with retries, and it has test knobs for late, repeated and out-of-order events.
 
-The organizer side (creating venues, events and releases) comes next. Until then, the data comes from a seed script.
+### The organizer side
+
+An organization's staff are normal user accounts with a role in it: **owners** manage members, **managers** change venues, layouts, events and sales, and **viewers** only read. Organizer sessions have their own cookie, so a fan session never passes for one. There is no public organizer signup: an organization and its first owner are made from the command line, for an account that already exists:
+
+```sh
+go run ./cmd/orgadmin create -name "My Promoter" -owner someone@example.com
+go run ./cmd/orgadmin add-owner -org 2 -owner someone@example.com
+go run ./cmd/orgadmin create-team -name "My Team" -subcategory 8 -venue 1
+```
+
+The dev seed comes with one: **`owner@organizer.dev.test`**, an owner of Live Nation, and **`viewer@organizer.dev.test`**, an account in no organization (the Postman Organizer folder adds it as a viewer and removes it again). Both have the password **`organizer dev password`**. **They are for development only:** the seed empties every table and must never run outside a development database.
 
 ## Stack
 
@@ -33,7 +44,8 @@ Go, chi, PostgreSQL 17 (pgx, sqlc, goose), Redis 7.4 (a cache, and a second inst
 cmd/api        the HTTP API (port 8081)
 cmd/worker     background jobs: hold expiry, refunds, cache warming, session cleanup
 cmd/fakepay    the fake payment provider (port 8090)
-internal/      one package per feature (catalog, auth, checkout, orders) plus platform/ (shared infrastructure)
+cmd/orgadmin   creates organizations, their owners, and teams
+internal/      one package per feature (catalog, auth, checkout, orders, organizer) plus platform/ (shared infrastructure)
 db/            migrations, sqlc queries, the dev seed
 docs/          the design and the open items
 ```
@@ -78,7 +90,7 @@ go test -race -count=1 ./...
 
 They include race tests for the seat claims, the webhook against the expiry worker, and concurrent payments.
 
-The Postman collection checks the API from outside, from the catalog through a purchase. Run it with the API and fakepay running, on a freshly reset seed:
+The Postman collection checks the API from outside, from the catalog through a purchase, then an organizer's event from a draft to on sale and back. Run it with the API and fakepay running, on a freshly reset seed:
 
 ```sh
 postman collection run "postman/collections/Ticketsmaster API" -e postman/environments/Local.environment.yaml
@@ -88,7 +100,7 @@ The collection's description lists what to reset before each run.
 
 ## Roadmap
 
-1. **Phase 1:** the core loop (above), then the organizer side.
+1. **Phase 1:** the core loop and the organizer side (above).
 2. **Phase 2:** CI, a k6 load test proving no seat is sold twice, metrics and tracing.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

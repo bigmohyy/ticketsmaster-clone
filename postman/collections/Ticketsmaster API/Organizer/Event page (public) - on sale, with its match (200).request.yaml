@@ -1,0 +1,20 @@
+$kind: http-request
+description: "What a fan sees right after publishing: on sale at the release's price, the match listed."
+url: "{{base_url}}/api/v1/events/{{org_event}}"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      const e = pm.response.json();
+      pm.test('200, on sale at $50.00', () => {
+          pm.response.to.have.status(200);
+          pm.expect(e.status).to.eql('published');
+          pm.expect(e.sale_status).to.eql('on_sale');
+          pm.expect([e.min_price, e.max_price]).to.eql([5000, 5000]);
+      });
+      pm.test('the venue and the match', () => {
+          pm.expect(e.venue.venue_id).to.eql(pm.collectionVariables.get('org_venue'));
+          pm.expect(e.matches.map(m => m.match_id)).to.eql([pm.collectionVariables.get('org_match')]);
+      });
+    language: text/javascript
+order: 29000

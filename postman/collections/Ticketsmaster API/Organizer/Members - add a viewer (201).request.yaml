@@ -1,0 +1,27 @@
+$kind: http-request
+description: "Owners add an existing account by email (M1, M4); the seeded viewer account."
+url: "{{base_url}}/api/v1/organizer/members"
+method: POST
+headers:
+  Content-Type: "application/json"
+  Origin: "{{origin}}"
+  Cookie: "__Host-org-session={{org_token}}"
+body:
+  type: json
+  content: |-
+    {
+      "email": "viewer@organizer.dev.test",
+      "role": "viewer"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      const m = pm.response.json().member;
+      pm.test('201, a viewer', () => {
+          pm.response.to.have.status(201);
+          pm.expect(m.email).to.eql('viewer@organizer.dev.test');
+          pm.expect(m.role).to.eql('viewer');
+      });
+      pm.collectionVariables.set('org_viewer', m.user_id);
+    language: text/javascript
+order: 33000

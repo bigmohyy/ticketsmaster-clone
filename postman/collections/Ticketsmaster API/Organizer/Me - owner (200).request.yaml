@@ -1,0 +1,17 @@
+$kind: http-request
+description: "The person, the organization and the role this session is for (M3)."
+url: "{{base_url}}/api/v1/organizer/me"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, Live Nation, owner', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.organization.org_id).to.eql(pm.collectionVariables.get('org_id'));
+          pm.expect(body.role).to.eql('owner');
+      });
+    language: text/javascript
+order: 6000

@@ -34,7 +34,13 @@
 --     Sideline       standard  $185.00  111 row 2   on sale now
 --     End Zone       standard   $95.00  139 rows 1-2 on sale now
 --
--- Not seeded yet: users, holds, payments, orders (steps 3 to 5). Every ticket
+--   Two development accounts for the organizer side (step 6, build step 7),
+--   both with the password "organizer dev password" (development only):
+--     owner@organizer.dev.test    owner of Live Nation
+--     viewer@organizer.dev.test   not a member: the Postman Organizer folder
+--                                 adds them as a viewer and removes them again
+--
+-- Not seeded yet: fans, holds, payments, orders (steps 3 to 5). Every ticket
 -- is therefore 'available'.
 
 BEGIN;
@@ -65,13 +71,29 @@ $$;
 INSERT INTO payment_providers (provider_name) VALUES ('fakepay');
 
 -- ---------------------------------------------------------------------
--- Organizers. No members yet (step 6, build step 1): an organization's
--- staff are users, and the seed has no users. Give one an owner with
--- go run ./cmd/orgadmin add-owner (after that person signs up).
+-- Organizers. An organization's staff are users with a role (step 6, M1).
+-- Live Nation has one owner, a development account; the New York Giants
+-- have none (give them one with go run ./cmd/orgadmin add-owner, after
+-- that person signs up). The second account belongs to no organization.
+-- Both passwords are "organizer dev password": DEVELOPMENT ONLY, which is
+-- why the emails end in .test (a domain that can never exist).
 -- ---------------------------------------------------------------------
 INSERT INTO organizations (org_name) VALUES
   ('Live Nation'),
   ('New York Giants');
+
+INSERT INTO users (email, password_hash, first_name, last_name) VALUES
+  ('owner@organizer.dev.test',
+   '$argon2id$v=19$m=19456,t=2,p=1$cQ6rLC49We7XrSlmhTb9Pw$L2RVceHVwytKISh7uw6BUAAgEOqDkHGtmyCwioKtN0w',
+   'Olivia', 'Owner'),
+  ('viewer@organizer.dev.test',
+   '$argon2id$v=19$m=19456,t=2,p=1$cQ6rLC49We7XrSlmhTb9Pw$L2RVceHVwytKISh7uw6BUAAgEOqDkHGtmyCwioKtN0w',
+   'Victor', 'Viewer');
+
+INSERT INTO organization_members (org_id, user_id, member_role)
+SELECT o.org_id, u.user_id, 'owner'
+FROM organizations o, users u
+WHERE o.org_name = 'Live Nation' AND u.email = 'owner@organizer.dev.test';
 
 -- ---------------------------------------------------------------------
 -- Place
@@ -341,6 +363,17 @@ BEGIN
   ASSERT NOT EXISTS (
     SELECT 1 FROM tickets WHERE ticket_status <> 'available'
   ), 'every seeded ticket should be available';
+
+  ASSERT (SELECT count(*) FROM users) = 2, 'expected the two organizer accounts';
+  ASSERT (
+    SELECT count(*)
+    FROM organization_members m
+    JOIN organizations o ON o.org_id = m.org_id
+    JOIN users u ON u.user_id = m.user_id
+    WHERE o.org_name = 'Live Nation' AND u.email = 'owner@organizer.dev.test'
+      AND m.member_role = 'owner'
+  ) = 1 AND (SELECT count(*) FROM organization_members) = 1,
+    'expected exactly one member: the owner of Live Nation';
 END
 $$;
 

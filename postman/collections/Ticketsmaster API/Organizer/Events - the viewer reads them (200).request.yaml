@@ -1,0 +1,16 @@
+$kind: http-request
+description: "Every member reads (M2)."
+url: "{{base_url}}/api/v1/organizer/events?when=all"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_viewer_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test('200, the new event among them', () => {
+          pm.response.to.have.status(200);
+          const ids = pm.response.json().events.map(e => e.event_id);
+          pm.expect(ids).to.include(pm.collectionVariables.get('org_event'));
+      });
+    language: text/javascript
+order: 35000

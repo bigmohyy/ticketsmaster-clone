@@ -1,0 +1,20 @@
+$kind: http-request
+description: "Venues are shared by every organization (D5); the seed's MetLife has no creating organization, so nobody can edit it."
+url: "{{base_url}}/api/v1/organizer/venues?q=MetLife"
+method: GET
+headers:
+  Cookie: "__Host-org-session={{org_token}}"
+scripts:
+  - type: afterResponse
+    code: |-
+      const body = pm.response.json();
+      pm.test('200, MetLife Stadium, not editable', () => {
+          pm.response.to.have.status(200);
+          pm.expect(body.venues.length).to.eql(1);
+          pm.expect(body.venues[0].name).to.eql('MetLife Stadium');
+          pm.expect(body.venues[0].editable).to.eql(false);
+      });
+      pm.collectionVariables.set('org_venue', body.venues[0].venue_id);
+      pm.collectionVariables.set('org_city', body.venues[0].city.city_id);
+    language: text/javascript
+order: 8000

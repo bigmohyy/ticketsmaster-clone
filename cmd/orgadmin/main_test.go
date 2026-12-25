@@ -27,6 +27,14 @@ func TestRunArgumentErrors(t *testing.T) {
 		"add-owner, org not a number": {[]string{"add-owner", "-org", "one", "-owner", "a@b.example"}, "invalid value"},
 		"add-owner without owner":     {[]string{"add-owner", "-org", "1"}, "-owner is required"},
 		"valid, no database":          {[]string{"add-owner", "-org", "1", "-owner", "a@b.example"}, "DATABASE_URL is not set"},
+		"create-team without name":    {[]string{"create-team", "-subcategory", "1", "-venue", "1"}, "-name is required"},
+		"create-team without subcat":  {[]string{"create-team", "-name", "Giants", "-venue", "1"}, "-subcategory and -venue are required"},
+		"create-team, venue 0":        {[]string{"create-team", "-name", "Giants", "-subcategory", "1", "-venue", "0"}, "-subcategory and -venue are required"},
+		"create-team, no database":    {[]string{"create-team", "-name", "Giants", "-subcategory", "1", "-venue", "1"}, "DATABASE_URL is not set"},
+		"create-team with -owner":     {[]string{"create-team", "-name", "Giants", "-subcategory", "1", "-venue", "1", "-owner", "a@b.example"}, "create-team doesn't use -owner"},
+		"create with -venue, -org":    {[]string{"create", "-name", "X", "-owner", "a@b.example", "-venue", "1", "-org", "2"}, "create doesn't use -org, -venue"},
+		"add-owner with -name":        {[]string{"add-owner", "-org", "1", "-owner", "a@b.example", "-name", "X"}, "add-owner doesn't use -name"},
+		"create with -subcategory":    {[]string{"create", "-name", "X", "-owner", "a@b.example", "-subcategory", "0"}, "create doesn't use -subcategory"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := run(tt.args, io.Discard)

@@ -68,6 +68,7 @@ func registerRoutes(r chi.Router, deps Deps) {
 				r.Get("/subcategories", deps.Lookups.Subcategories)
 				r.Get("/artists", deps.Lookups.Artists)
 				r.Get("/cities", deps.Lookups.Cities)
+				r.Get("/teams", deps.Lookups.Teams) // the matches picker (6.9 G6)
 				// Releases and their windows (6.7); presale codes only
 				// for owners and managers (R9).
 				r.Get("/events/{event_id}/releases", deps.Releases.List)
@@ -89,6 +90,10 @@ func registerRoutes(r chi.Router, deps Deps) {
 					r.Delete("/events/{event_id}", deps.Events.Delete)
 					r.Post("/events/{event_id}/publish", deps.Events.Publish)
 					r.Post("/events/{event_id}/unpublish", deps.Events.Unpublish)
+					// Matches (6.9); read with their event (G7).
+					r.Post("/events/{event_id}/matches", deps.Events.AddMatch)
+					r.Patch("/matches/{match_id}", deps.Events.UpdateMatch)
+					r.Delete("/matches/{match_id}", deps.Events.DeleteMatch)
 					r.Post("/events/{event_id}/releases", deps.Releases.Create)
 					r.Patch("/releases/{release_id}", deps.Releases.Update)
 					r.Delete("/releases/{release_id}", deps.Releases.Delete)

@@ -162,16 +162,25 @@ FROM
 WHERE
   artist_id = ANY (sqlc.arg (artist_ids)::bigint[]);
 
--- name: EventMatchesOutside :one
--- EventMatchesOutside says whether a match of the event starts before
--- starts_at or ends after ends_at: the event's times must contain its
--- matches (D9).
-SELECT EXISTS (
-  SELECT 1 FROM event_matches
-  WHERE
-    event_id = sqlc.arg (event_id)
-    AND (starts_at < sqlc.arg (starts_at)::timestamptz OR ends_at > sqlc.arg (ends_at)::timestamptz)
-);
+-- name: MatchesOutsideEvent :many
+-- MatchesOutsideEvent returns the event's matches that start before
+-- starts_at or end after ends_at (the first 100, with how many there are):
+-- the event's times must contain its matches (D9).
+SELECT
+  match_id,
+  count(*) OVER ()::int AS total
+FROM
+  event_matches
+WHERE
+  event_id = sqlc.arg (event_id)
+  AND (
+    starts_at < sqlc.arg (starts_at)::timestamptz
+    OR ends_at > sqlc.arg (ends_at)::timestamptz
+  )
+ORDER BY
+  match_id
+LIMIT
+  100;
 
 -- name: InsertEvent :one
 INSERT INTO
@@ -332,9 +341,11 @@ SELECT
 -- EventPublishable says, by Postgres's clock like the windows (5b review,
 -- item 3), whether the event's start is still ahead (starts_ahead) and
 -- whether it has a release with a window that hasn't ended and at least
--- one ticket (sellable; 6.8 P2, D14).
+-- one ticket (sellable; 6.8 P2, D14). The clock is statement_timestamp():
+-- this runs after the event's FOR UPDATE, and now() would be the
+-- transaction's start, before any wait for that lock.
 SELECT
-  e.starts_at > now() AS starts_ahead,
+  e.starts_at > statement_timestamp() AS starts_ahead,
   EXISTS (
     SELECT
       1
@@ -349,7 +360,7 @@ SELECT
           release_windows w
         WHERE
           w.release_id = r.release_id
-          AND w.ends_at > now()
+          AND w.ends_at > statement_timestamp()
       )
       AND EXISTS (
         SELECT

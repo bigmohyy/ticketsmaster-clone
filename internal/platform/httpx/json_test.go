@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 )
@@ -125,8 +126,9 @@ func TestWriteErrorHidesInternalDetails(t *testing.T) {
 // ---- DecodeJSON ----
 
 type holdRequest struct {
-	EventID   int64   `json:"event_id"`
-	TicketIDs []int64 `json:"ticket_ids"`
+	EventID   int64      `json:"event_id"`
+	TicketIDs []int64    `json:"ticket_ids"`
+	StartsAt  *time.Time `json:"starts_at"`
 }
 
 func decode(body string) (holdRequest, error) {
@@ -160,6 +162,8 @@ func TestDecodeJSONRejectsBadBodies(t *testing.T) {
 		{"unknown field", `{"ticket_idss": [10]}`, "validation_failed", "ticket_idss"},
 		{"two values", `{"event_id": 1}{"event_id": 2}`, "invalid_json", "single"},
 		{"not an object", `[1, 2]`, "invalid_json", "object"},
+		{"not a time", `{"starts_at": "soon"}`, "invalid_json", "RFC 3339"},
+		{"a time without a zone", `{"starts_at": "2027-01-02T15:04:05"}`, "invalid_json", "RFC 3339"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

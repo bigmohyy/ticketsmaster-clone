@@ -61,7 +61,7 @@ VALUES
   (
     $1,
     $2,
-    COALESCE($3::timestamptz, now()),
+    COALESCE($3::timestamptz, statement_timestamp()),
     $4,
     $5,
     $6,
@@ -91,7 +91,8 @@ type InsertWindowRow struct {
 }
 
 // InsertWindow adds a window; starts_at null opens it now (Postgres's
-// clock). A presale code another release of the event uses fails with
+// clock when the insert runs, after the event's and the release's locks;
+// now() would be the transaction's start, before any wait). A presale code another release of the event uses fails with
 // 23P01 (release_windows_presale_code_one_release).
 func (q *Queries) InsertWindow(ctx context.Context, arg InsertWindowParams) (InsertWindowRow, error) {
 	row := q.db.QueryRow(ctx, insertWindow,

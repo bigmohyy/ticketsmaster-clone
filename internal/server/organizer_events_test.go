@@ -126,7 +126,8 @@ func TestOrganizerEventRoutes(t *testing.T) {
 	}
 
 	// PATCH: null and empty bodies refused; the viewer can't.
-	for _, b := range []string{`{"name":null}`, `{"artist_ids":null}`, `{}`, `{"layout_id":0}`} {
+	for _, b := range []string{`{"name":null}`, `{"artist_ids":null}`, `{}`, `{"layout_id":0}`, `{"starts_at":"soon"}`,
+		`{"shift_matches":null}`, `{"name":"X","shift_matches":null}`, `{"shift_matches":true}`, `{"shift_matches":"yes"}`} {
 		if rec := send(http.MethodPatch, "/api/v1/organizer/events/"+id, managerToken, b); rec.Code != http.StatusBadRequest {
 			t.Errorf("patch %s: %d %s, want 400", b, rec.Code, rec.Body)
 		}
@@ -150,6 +151,82 @@ func TestOrganizerEventRoutes(t *testing.T) {
 	}
 	if rec := send(http.MethodGet, "/api/v1/organizer/subcategories?x=1", viewerToken, ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("subcategories with a parameter: %d, want 400", rec.Code)
+	}
+
+	// Matches (6.9) and the teams picker (G6).
+	var teamA, teamB int64
+	for _, team := range []*int64{&teamA, &teamB} {
+		if err := tx.QueryRow(context.Background(), `INSERT INTO teams (team_name, subcategory_id, venue_id)
+			SELECT 'Router Team ' || clock_timestamp(), $1, venue_id FROM layouts WHERE layout_id = $2 RETURNING team_id`, subID, layoutID).Scan(team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := send(http.MethodGet, "/api/v1/organizer/teams?subcategory_id="+strconv.FormatInt(subID, 10)+"&q=Router", viewerToken, ""); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"team_id":`+strconv.FormatInt(teamA, 10)) || !strings.Contains(rec.Body.String(), `"next_cursor":null`) {
+		t.Errorf("teams: %d %s", rec.Code, rec.Body)
+	}
+	for _, q := range []string{"?subcategory_id=0", "?subcategory_id=x", "?limit=101", "?colour=red"} {
+		if rec := send(http.MethodGet, "/api/v1/organizer/teams"+q, viewerToken, ""); rec.Code != http.StatusBadRequest {
+			t.Errorf("teams%s: %d %s, want 400", q, rec.Code, rec.Body)
+		}
+	}
+	matchBody := `{"team1_id":` + strconv.FormatInt(teamA, 10) + `,"team2_id":` + strconv.FormatInt(teamB, 10) +
+		`,"starts_at":"` + start.Add(time.Hour).Format(time.RFC3339) + `","ends_at":"` + start.Add(2*time.Hour).Format(time.RFC3339) + `"}`
+	if rec := send(http.MethodPost, "/api/v1/organizer/events/"+id+"/matches", viewerToken, matchBody); rec.Code != http.StatusForbidden {
+		t.Errorf("viewer adds a match: %d, want 403", rec.Code)
+	}
+	if rec := send(http.MethodPost, "/api/v1/organizer/events/"+id+"/matches", managerToken, `{"team1_id":1}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "team2_id") || !strings.Contains(rec.Body.String(), "starts_at") {
+		t.Errorf("match with missing fields: %d %s", rec.Code, rec.Body)
+	}
+	rec = send(http.MethodPost, "/api/v1/organizer/events/"+id+"/matches", managerToken, matchBody)
+	var added struct {
+		Match struct {
+			ID    int64 `json:"match_id"`
+			Team1 struct {
+				ID   int64  `json:"team_id"`
+				Name string `json:"name"`
+			} `json:"team1"`
+		} `json:"match"`
+	}
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &added) != nil || added.Match.Team1.ID != teamA || added.Match.Team1.Name == "" {
+		t.Fatalf("manager adds a match: %d %s", rec.Code, rec.Body)
+	}
+	matchPath := "/api/v1/organizer/matches/" + strconv.FormatInt(added.Match.ID, 10)
+	if rec := send(http.MethodPost, "/api/v1/organizer/events/"+id+"/matches", managerToken, matchBody); rec.Code != http.StatusConflict ||
+		!strings.Contains(rec.Body.String(), `"code":"team_busy"`) || !strings.Contains(rec.Body.String(), `"match_ids":[`+strconv.FormatInt(added.Match.ID, 10)+`]`) {
+		t.Errorf("the same match twice: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodGet, "/api/v1/organizer/events/"+id, viewerToken, ""); !strings.Contains(rec.Body.String(), `"matches":[{"match_id":`+strconv.FormatInt(added.Match.ID, 10)) {
+		t.Errorf("the event's matches: %s", rec.Body)
+	}
+	for _, b := range []string{`{}`, `{"team1_id":null}`, `{"team2_id":0}`, `{"starts_at":"soon"}`} {
+		if rec := send(http.MethodPatch, matchPath, managerToken, b); rec.Code != http.StatusBadRequest {
+			t.Errorf("patch match %s: %d %s, want 400", b, rec.Code, rec.Body)
+		}
+	}
+	if rec := send(http.MethodPatch, matchPath, managerToken, `{"team1_id":`+strconv.FormatInt(teamB, 10)+`,"team2_id":`+strconv.FormatInt(teamA, 10)+`}`); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"team1":{"team_id":`+strconv.FormatInt(teamB, 10)) {
+		t.Errorf("swap the teams: %d %s", rec.Code, rec.Body)
+	}
+	// The event moved a day later with shift_matches: its match moves too.
+	moved := start.Add(24 * time.Hour)
+	if rec := send(http.MethodPatch, "/api/v1/organizer/events/"+id, managerToken, `{"starts_at":"`+moved.Format(time.RFC3339)+
+		`","ends_at":"`+moved.Add(3*time.Hour).Format(time.RFC3339)+`","shift_matches":true}`); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"match_id":`+strconv.FormatInt(added.Match.ID, 10)+`,"starts_at":"`+moved.Add(time.Hour).Format(time.RFC3339)+`"`) {
+		t.Errorf("move the event with its match: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodPatch, "/api/v1/organizer/matches/x", managerToken, `{"team1_id":1}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad match_id: %d, want 400", rec.Code)
+	}
+	if rec := send(http.MethodDelete, matchPath, viewerToken, ""); rec.Code != http.StatusForbidden {
+		t.Errorf("viewer deletes a match: %d, want 403", rec.Code)
+	}
+	if rec := send(http.MethodDelete, matchPath, managerToken, ""); rec.Code != http.StatusNoContent {
+		t.Errorf("delete the match: %d %s", rec.Code, rec.Body)
+	}
+	if rec := send(http.MethodDelete, matchPath, managerToken, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("delete the match again: %d, want 404", rec.Code)
 	}
 
 	// DELETE the draft: 204, then 404.

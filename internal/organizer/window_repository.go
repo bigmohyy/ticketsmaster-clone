@@ -79,8 +79,13 @@ func (r *Repository) insertWindow(ctx context.Context, userID, eventID, releaseI
 		return ReleaseWindow{}, errPresaleCodeTaken
 	}
 	if pgCode(err) == pgCheckViolation {
-		// ends_at > starts_at, when the window opens now and Postgres's
-		// clock has passed the end the service checked against its own.
+		// ends_at > starts_at (release_windows_check). With only ends_at
+		// sent, the window opens at the insert's time, and Postgres's clock
+		// has passed the end the service checked against its own (a long
+		// wait for the locks): the end is in the past.
+		if w.startsAt == nil {
+			return ReleaseWindow{}, apperr.InvalidFields(map[string]string{"ends_at": "must be in the future"})
+		}
 		return ReleaseWindow{}, apperr.InvalidFields(map[string]string{"ends_at": "must be after starts_at"})
 	}
 	if err != nil {

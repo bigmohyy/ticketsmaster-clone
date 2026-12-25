@@ -37,6 +37,16 @@ func (r *Repository) inTx(ctx context.Context, fn func(tx *Repository) error) er
 	})
 }
 
+// inSnapshot runs fn's reads in one read-only REPEATABLE READ snapshot
+// (database.WithSnapshot; on a transaction, a savepoint of it), so reads
+// that belong together, like an event with its artists and matches, see
+// the same moment.
+func (r *Repository) inSnapshot(ctx context.Context, fn func(tx *Repository) error) error {
+	return database.WithSnapshot(ctx, r.conn, func(tx pgx.Tx) error {
+		return fn(NewRepository(tx))
+	})
+}
+
 // errNoRow is a lookup that found nothing; the service turns it into its
 // own answer.
 var errNoRow = errors.New("organizer: not found")

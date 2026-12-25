@@ -67,7 +67,10 @@ func (s *spyMarker) count() int {
 	return len(s.hashes)
 }
 
-func tag() string { return fmt.Sprintf("m%d%x", time.Now().UnixNano(), rand.Uint32()) }
+// tag makes a name unique. It starts with leakTag, so TestMain's leak
+// check can tell this package's categories, subcategories and cities from
+// other packages' (they run at the same time on the same database).
+func tag() string { return fmt.Sprintf("%s%d%x", leakTag, time.Now().UnixNano(), rand.Uint32()) }
 
 func insertID(t *testing.T, conn Conn, sql string, args ...any) int64 {
 	t.Helper()

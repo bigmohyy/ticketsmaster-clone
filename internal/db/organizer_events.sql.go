@@ -123,34 +123,9 @@ func (q *Queries) EventHasTickets(ctx context.Context, eventID int64) (bool, err
 	return exists, err
 }
 
-const eventMatchesOutside = `-- name: EventMatchesOutside :one
-SELECT EXISTS (
-  SELECT 1 FROM event_matches
-  WHERE
-    event_id = $1
-    AND (starts_at < $2::timestamptz OR ends_at > $3::timestamptz)
-)
-`
-
-type EventMatchesOutsideParams struct {
-	EventID  int64
-	StartsAt time.Time
-	EndsAt   time.Time
-}
-
-// EventMatchesOutside says whether a match of the event starts before
-// starts_at or ends after ends_at: the event's times must contain its
-// matches (D9).
-func (q *Queries) EventMatchesOutside(ctx context.Context, arg EventMatchesOutsideParams) (bool, error) {
-	row := q.db.QueryRow(ctx, eventMatchesOutside, arg.EventID, arg.StartsAt, arg.EndsAt)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
-}
-
 const eventPublishable = `-- name: EventPublishable :one
 SELECT
-  e.starts_at > now() AS starts_ahead,
+  e.starts_at > statement_timestamp() AS starts_ahead,
   EXISTS (
     SELECT
       1
@@ -165,7 +140,7 @@ SELECT
           release_windows w
         WHERE
           w.release_id = r.release_id
-          AND w.ends_at > now()
+          AND w.ends_at > statement_timestamp()
       )
       AND EXISTS (
         SELECT
@@ -190,7 +165,9 @@ type EventPublishableRow struct {
 // EventPublishable says, by Postgres's clock like the windows (5b review,
 // item 3), whether the event's start is still ahead (starts_ahead) and
 // whether it has a release with a window that hasn't ended and at least
-// one ticket (sellable; 6.8 P2, D14).
+// one ticket (sellable; 6.8 P2, D14). The clock is statement_timestamp():
+// this runs after the event's FOR UPDATE, and now() would be the
+// transaction's start, before any wait for that lock.
 func (q *Queries) EventPublishable(ctx context.Context, eventID int64) (EventPublishableRow, error) {
 	row := q.db.QueryRow(ctx, eventPublishable, eventID)
 	var i EventPublishableRow
@@ -831,6 +808,58 @@ func (q *Queries) LockOrgEvent(ctx context.Context, arg LockOrgEventParams) (Loc
 		&i.HighDemand,
 	)
 	return i, err
+}
+
+const matchesOutsideEvent = `-- name: MatchesOutsideEvent :many
+SELECT
+  match_id,
+  count(*) OVER ()::int AS total
+FROM
+  event_matches
+WHERE
+  event_id = $1
+  AND (
+    starts_at < $2::timestamptz
+    OR ends_at > $3::timestamptz
+  )
+ORDER BY
+  match_id
+LIMIT
+  100
+`
+
+type MatchesOutsideEventParams struct {
+	EventID  int64
+	StartsAt time.Time
+	EndsAt   time.Time
+}
+
+type MatchesOutsideEventRow struct {
+	MatchID int64
+	Total   int32
+}
+
+// MatchesOutsideEvent returns the event's matches that start before
+// starts_at or end after ends_at (the first 100, with how many there are):
+// the event's times must contain its matches (D9).
+func (q *Queries) MatchesOutsideEvent(ctx context.Context, arg MatchesOutsideEventParams) ([]MatchesOutsideEventRow, error) {
+	rows, err := q.db.Query(ctx, matchesOutsideEvent, arg.EventID, arg.StartsAt, arg.EndsAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MatchesOutsideEventRow
+	for rows.Next() {
+		var i MatchesOutsideEventRow
+		if err := rows.Scan(&i.MatchID, &i.Total); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const orgLayoutVenue = `-- name: OrgLayoutVenue :one

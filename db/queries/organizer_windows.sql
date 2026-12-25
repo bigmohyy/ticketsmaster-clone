@@ -36,7 +36,8 @@ WHERE
 
 -- name: InsertWindow :one
 -- InsertWindow adds a window; starts_at null opens it now (Postgres's
--- clock). A presale code another release of the event uses fails with
+-- clock when the insert runs, after the event's and the release's locks;
+-- now() would be the transaction's start, before any wait). A presale code another release of the event uses fails with
 -- 23P01 (release_windows_presale_code_one_release).
 INSERT INTO
   release_windows (
@@ -52,7 +53,7 @@ VALUES
   (
     sqlc.arg (release_id),
     sqlc.arg (event_id),
-    COALESCE(sqlc.narg (starts_at)::timestamptz, now()),
+    COALESCE(sqlc.narg (starts_at)::timestamptz, statement_timestamp()),
     sqlc.arg (ends_at),
     sqlc.narg (presale_code),
     sqlc.arg (user_id),

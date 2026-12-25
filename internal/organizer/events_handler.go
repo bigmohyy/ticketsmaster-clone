@@ -165,6 +165,8 @@ func (h *EventsHandler) Create(w http.ResponseWriter, r *http.Request) {
 // updateEventRequest is PATCH /organizer/events/{event_id}'s body: absent
 // fields stay as they are; null is refused for every field (none is
 // optional); artist_ids replaces the whole list ([] removes every artist).
+// shift_matches is an instruction, not a field: with a new starts_at,
+// every match moves with the event (6.9); alone it changes nothing.
 type updateEventRequest struct {
 	Name          optional[string]    `json:"name"`
 	LayoutID      optional[int64]     `json:"layout_id"`
@@ -174,6 +176,7 @@ type updateEventRequest struct {
 	TicketLimit   optional[int]       `json:"ticket_limit"`
 	HighDemand    optional[bool]      `json:"high_demand"`
 	ArtistIDs     optional[[]int64]   `json:"artist_ids"`
+	ShiftMatches  optional[bool]      `json:"shift_matches"`
 }
 
 // Validate refuses null, bad IDs and an empty change, and trims the name.
@@ -191,6 +194,9 @@ func (r *updateEventRequest) Validate() error {
 		if f.isNull() {
 			bad[name] = "must not be null"
 		}
+	}
+	if r.ShiftMatches.Null {
+		bad["shift_matches"] = "must not be null"
 	}
 	if v := r.LayoutID.ptr(); v != nil && *v <= 0 {
 		bad["layout_id"] = "must be a positive integer"
@@ -229,6 +235,7 @@ func (h *EventsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		Name: req.Name.ptr(), LayoutID: req.LayoutID.ptr(), SubcategoryID: req.SubcategoryID.ptr(),
 		StartsAt: req.StartsAt.ptr(), EndsAt: req.EndsAt.ptr(), TicketLimit: req.TicketLimit.ptr(),
 		HighDemand: req.HighDemand.ptr(), ArtistIDs: req.ArtistIDs.ptr(),
+		ShiftMatches: req.ShiftMatches.Value,
 	})
 	if err != nil {
 		httpx.WriteError(w, r, err)

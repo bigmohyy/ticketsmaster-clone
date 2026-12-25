@@ -125,6 +125,10 @@ func (r *Repository) orgEvents(ctx context.Context, orgID int64, ids []int64) ([
 	if err != nil {
 		return nil, fmt.Errorf("list event artists: %w", err)
 	}
+	matches, err := r.eventsMatches(ctx, orgID, ids)
+	if err != nil {
+		return nil, err
+	}
 	byEvent := make(map[int64][]EventArtist, len(ids))
 	for _, a := range artists {
 		byEvent[a.EventID] = append(byEvent[a.EventID], EventArtist{ID: a.ArtistID, Name: a.ArtistName})
@@ -142,6 +146,10 @@ func (r *Repository) orgEvents(ctx context.Context, orgID int64, ids []int64) ([
 		if list == nil {
 			list = []EventArtist{} // sent as [], not null
 		}
+		games := matches[id]
+		if games == nil {
+			games = []EventMatch{}
+		}
 		events = append(events, Event{
 			ID: row.EventID, Name: row.EventName, Status: row.EventStatus,
 			StartsAt: row.StartsAt.UTC(), EndsAt: row.EndsAt.UTC(),
@@ -150,7 +158,7 @@ func (r *Repository) orgEvents(ctx context.Context, orgID int64, ids []int64) ([
 			Layout: EventLayout{ID: row.LayoutID, Name: row.LayoutName},
 			Subcategory: EventSubcategory{ID: row.SubcategoryID, Name: row.SubcategoryName,
 				Category: EventCategory{ID: row.CategoryID, Name: row.CategoryName}},
-			Artists: list, HasTickets: row.HasTickets,
+			Artists: list, Matches: games, HasTickets: row.HasTickets,
 			CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(),
 		})
 	}
@@ -262,12 +270,21 @@ func (r *Repository) checkArtists(ctx context.Context, ids []int64) error {
 	return nil
 }
 
-func (r *Repository) eventMatchesOutside(ctx context.Context, eventID int64, startsAt, endsAt time.Time) (bool, error) {
-	outside, err := r.q.EventMatchesOutside(ctx, db.EventMatchesOutsideParams{EventID: eventID, StartsAt: startsAt, EndsAt: endsAt})
+// matchesOutsideEvent returns up to 100 of the event's matches that would
+// fall outside startsAt-endsAt, and how many there are (D9).
+func (r *Repository) matchesOutsideEvent(ctx context.Context, eventID int64, startsAt, endsAt time.Time) ([]int64, int, error) {
+	rows, err := r.q.MatchesOutsideEvent(ctx, db.MatchesOutsideEventParams{EventID: eventID, StartsAt: startsAt, EndsAt: endsAt})
 	if err != nil {
-		return false, fmt.Errorf("check event matches: %w", err)
+		return nil, 0, fmt.Errorf("list matches outside the event: %w", err)
 	}
-	return outside, nil
+	if len(rows) == 0 {
+		return nil, 0, nil
+	}
+	ids := make([]int64, len(rows))
+	for i, row := range rows {
+		ids[i] = row.MatchID
+	}
+	return ids, int(rows[0].Total), nil
 }
 
 func (r *Repository) insertEvent(ctx context.Context, orgID, userID int64, f eventFields) (int64, error) {

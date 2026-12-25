@@ -341,6 +341,7 @@ func decodeError(err error) error {
 		typeErr    *json.UnmarshalTypeError
 		tooBigErr  *http.MaxBytesError
 		invalidErr *json.InvalidUnmarshalError
+		timeErr    *time.ParseError
 	)
 
 	switch {
@@ -366,6 +367,12 @@ func decodeError(err error) error {
 		// encoding/json has no error type for this, so the message is parsed.
 		field := strings.Trim(strings.TrimPrefix(err.Error(), "json: unknown field "), `"`)
 		return apperr.InvalidFields(map[string]string{field: "is not a recognised field"})
+
+	case errors.As(err, &timeErr):
+		// A string that isn't a time, in a time.Time field: encoding/json
+		// passes time's own error through, without the field's name.
+		return apperr.Invalid("invalid_json",
+			"Request body contains a time that isn't an RFC 3339 string, such as 2027-01-02T15:04:05Z")
 
 	case errors.As(err, &tooBigErr):
 		return apperr.Invalid("body_too_large",

@@ -281,20 +281,31 @@ func TestWindowStart(t *testing.T) {
 	tx := testTx(t)
 	w := newReleaseWorld(t, tx)
 	rel := w.release(t, w.draft(t, "Start"), "Floor")
-	var dbNow time.Time // the transaction's now(): what "now" stores in it
-	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&dbNow); err != nil {
-		t.Fatal(err)
+	// "Now" is Postgres's clock when the insert runs (statement_timestamp(),
+	// item 3 of build step 6's fixes), so between a clock read before the
+	// add and one after.
+	dbClock := func() time.Time {
+		t.Helper()
+		var at time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
 	}
+	opensNow := func(label string, got ReleaseWindow, err error, before, after time.Time) {
+		t.Helper()
+		if err != nil || got.StartsAt.Before(before.Truncate(time.Microsecond)) || got.StartsAt.After(after) {
+			t.Errorf("%s: starts_at %v (%v), want now (between %v and %v)", label, got.StartsAt, err, before, after)
+		}
+	}
+	before := dbClock()
 	missing, err := w.releases.AddWindow(ctx, w.orgID, w.userID, rel, window(nil), auth.RoleManager)
-	if err != nil || !missing.StartsAt.Equal(dbNow.UTC()) {
-		t.Errorf("starts_at left out: %v (%v), want now %v", missing.StartsAt, err, dbNow)
-	}
+	opensNow("starts_at left out", missing, err, before, dbClock())
 	in := window(nil)
 	in.StartsAt = new(time.Now().Add(-10 * time.Minute))
+	before = dbClock()
 	recent, err := w.releases.AddWindow(ctx, w.orgID, w.userID, rel, in, auth.RoleManager)
-	if err != nil || !recent.StartsAt.Equal(dbNow.UTC()) {
-		t.Errorf("10 minutes in the past: %v (%v), want now %v", recent.StartsAt, err, dbNow)
-	}
+	opensNow("10 minutes in the past", recent, err, before, dbClock())
 	// Two problems at once: both fields named, nothing compared.
 	_, err = w.releases.AddWindow(ctx, w.orgID, w.userID, rel,
 		WindowInput{StartsAt: new(time.Now().Add(-48 * time.Hour)), EndsAt: time.Now().Add(-time.Hour)}, auth.RoleManager)

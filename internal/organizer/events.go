@@ -44,9 +44,21 @@ var (
 	errEventNotDraft   = apperr.Conflict("event_not_draft", "Only a draft can be deleted.")
 	errEventHasHistory = apperr.Conflict("event_has_history",
 		"This draft was on sale before: holds or payments point to it, so it can't be deleted.")
-	errMatchesOutsideEvent = apperr.Conflict("matches_outside_event",
-		"A match of this event would fall outside its new times; change the match first.")
 )
+
+// errMatchesOutsideEvent refuses event times that would leave matches
+// outside (D9), naming the first 100 and how many there are; shifted says
+// the PATCH moved the matches with shift_matches, so moving them again
+// won't help.
+func errMatchesOutsideEvent(ids []int64, total int, shifted bool) error {
+	msg := "A match of this event would fall outside its new times: change the match first, " +
+		"or send shift_matches: true with the new starts_at to move every match with the event."
+	if shifted {
+		msg = "The shifted matches fall outside the new times: move ends_at or edit the matches."
+	}
+	return apperr.Conflict("matches_outside_event", msg).
+		WithDetails(map[string]any{"match_ids": ids, "count": total})
+}
 
 // errEventFieldLocked refuses changing fields a published or postponed
 // event no longer allows (D9), naming them.
@@ -69,6 +81,7 @@ type Event struct {
 	Layout      EventLayout      `json:"layout"`
 	Subcategory EventSubcategory `json:"subcategory"`
 	Artists     []EventArtist    `json:"artists"`
+	Matches     []EventMatch     `json:"matches"`     // by start, then ID (6.9 G7)
 	HasTickets  bool             `json:"has_tickets"` // venue and layout can no longer change
 	CreatedAt   time.Time        `json:"created_at"`
 	UpdatedAt   time.Time        `json:"updated_at"`
@@ -118,7 +131,9 @@ type EventInput struct {
 }
 
 // EventPatch is a change to an event; nil stays as it is. ArtistIDs, when
-// set, replaces the whole list (E4).
+// set, replaces the whole list (E4). ShiftMatches moves every match by as
+// much as StartsAt moves the event (6.9); without a new start it does
+// nothing.
 type EventPatch struct {
 	Name          *string
 	LayoutID      *int64
@@ -128,6 +143,7 @@ type EventPatch struct {
 	TicketLimit   *int
 	HighDemand    *bool
 	ArtistIDs     *[]int64
+	ShiftMatches  bool
 }
 
 // EventQuery is the event list's filters, order and page (E6).
@@ -180,6 +196,10 @@ type eventHooks struct {
 	// once the event is locked FOR UPDATE (and is to change), before
 	// anything else is read or locked.
 	afterPublishLock func()
+	// afterMatchLock runs inside AddMatch's, UpdateMatch's and
+	// DeleteMatch's transaction once the event is locked FOR NO KEY
+	// UPDATE, before anything else is read.
+	afterMatchLock func()
 }
 
 // NewEvents returns the events service. cache may be nil (no Redis); now
@@ -189,26 +209,42 @@ func NewEvents(repo *Repository, cache EventSalesCache, now func() time.Time) *E
 		failures: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 }
 
-// List returns a page of the organization's events (E6).
+// List returns a page of the organization's events (E6). The page, the
+// events, their artists and their matches are read in one snapshot, so a
+// change committing meanwhile shows whole or not at all.
 func (e *Events) List(ctx context.Context, orgID int64, q EventQuery) (EventPage, error) {
-	ids, next, err := e.repo.listOrgEvents(ctx, orgID, q)
+	var page EventPage
+	err := e.repo.inSnapshot(ctx, func(tx *Repository) error {
+		ids, next, err := tx.listOrgEvents(ctx, orgID, q)
+		if err != nil {
+			return err
+		}
+		if page.Events, err = tx.orgEvents(ctx, orgID, ids); err != nil {
+			return err
+		}
+		if next != nil {
+			page.NextCursor = next.encode()
+		}
+		return nil
+	})
 	if err != nil {
 		return EventPage{}, err
-	}
-	events, err := e.repo.orgEvents(ctx, orgID, ids)
-	if err != nil {
-		return EventPage{}, err
-	}
-	page := EventPage{Events: events}
-	if next != nil {
-		page.NextCursor = next.encode()
 	}
 	return page, nil
 }
 
-// Get returns one of the organization's events, drafts included.
+// Get returns one of the organization's events, drafts included: the
+// event, its artists and its matches from one snapshot (an event PATCH
+// with shift_matches, committing between the reads, can't show the new
+// times with the old matches).
 func (e *Events) Get(ctx context.Context, orgID, eventID int64) (Event, error) {
-	return e.repo.orgEvent(ctx, orgID, eventID)
+	var ev Event
+	err := e.repo.inSnapshot(ctx, func(tx *Repository) error {
+		var err error
+		ev, err = tx.orgEvent(ctx, orgID, eventID)
+		return err
+	})
+	return ev, err
 }
 
 // Create adds a draft event of the organization on one of its layouts (the
@@ -265,8 +301,10 @@ func (e *Events) Create(ctx context.Context, orgID, userID int64, in EventInput)
 // cancelled one nothing (409 event_cancelled). The event's row is locked
 // first, so two changes run one after the other and a ticket's insert
 // (its foreign key) can't slip between the ticket check and a layout
-// change. A change to an event that isn't a draft clears its cached sale
-// setup after the commit.
+// change. A new starts_at with ShiftMatches moves every match by the same
+// delta in the same transaction (6.9); without it, a match left outside
+// the new times → 409 matches_outside_event. A change to an event that
+// isn't a draft clears its cached sale setup after the commit.
 func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p EventPatch) (Event, error) {
 	if p.StartsAt != nil {
 		p.StartsAt = new(toMicros(*p.StartsAt))
@@ -340,8 +378,21 @@ func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p Eve
 			}
 		}
 		timesChanged := !next.startsAt.Equal(cur.startsAt) || !next.endsAt.Equal(cur.endsAt)
+		shift := p.ShiftMatches && !next.startsAt.Equal(cur.startsAt)
 		if timesChanged {
 			now := e.now()
+			if shift {
+				// Moving the matches is a match change: "started" is judged
+				// as the match endpoints judge it (G4), by Postgres's clock
+				// read now that the event is locked, and the time checks
+				// below use the same clock.
+				if now, err = tx.statementTime(ctx); err != nil {
+					return err
+				}
+				if cur.status == eventStatusPublished && !cur.startsAt.After(now) {
+					return errMatchEventStarted
+				}
+			}
 			bad := problems{}
 			if cur.status == eventStatusPublished && !cur.startsAt.After(now) {
 				// E2: a published event that has started (or ended)
@@ -386,14 +437,33 @@ func (e *Events) Update(ctx context.Context, orgID, userID, eventID int64, p Eve
 			if err := tx.checkSubcategory(ctx, next.subcategoryID); err != nil {
 				return err
 			}
-		}
-		if timesChanged {
-			outside, err := tx.eventMatchesOutside(ctx, eventID, next.startsAt, next.endsAt)
+			// G1: matches' teams belong to the event's subcategory. Match
+			// changes lock the event FOR NO KEY UPDATE, so none is added
+			// while this FOR UPDATE is held.
+			has, err := tx.eventHasMatches(ctx, eventID)
 			if err != nil {
 				return err
 			}
-			if outside {
-				return errMatchesOutsideEvent
+			if has {
+				return errEventHasMatches
+			}
+		}
+		if timesChanged {
+			if shift {
+				// 6.9: every match moves by the start's delta, under this
+				// FOR UPDATE (match changes wait for it); the check below
+				// then runs on the shifted times, and a refusal rolls the
+				// shift back with the rest.
+				if _, err := tx.shiftEventMatches(ctx, userID, eventID, next.startsAt.Sub(cur.startsAt)); err != nil {
+					return err
+				}
+			}
+			ids, total, err := tx.matchesOutsideEvent(ctx, eventID, next.startsAt, next.endsAt)
+			if err != nil {
+				return err
+			}
+			if len(ids) > 0 {
+				return errMatchesOutsideEvent(ids, total, shift)
 			}
 		}
 		if next.ticketLimit < cur.ticketLimit {

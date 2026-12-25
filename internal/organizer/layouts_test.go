@@ -38,6 +38,7 @@ func (s *spyLayoutCache) ForgetLayout(_ context.Context, layoutID int64, section
 // subcategory for events.
 type layoutWorld struct {
 	orgID, userID, venueID, subcategoryID int64
+	categoryID, cityID                    int64 // the world's own, for the committed world's cleanup
 	layouts                               *Layouts
 	cache                                 *spyLayoutCache
 }
@@ -46,9 +47,10 @@ func newLayoutWorld(t *testing.T, conn Conn) *layoutWorld {
 	t.Helper()
 	w := &layoutWorld{orgID: org(t, conn), cache: &spyLayoutCache{}}
 	w.userID, _ = user(t, conn, "manager")
-	w.venueID = insertID(t, conn, `INSERT INTO venues (venue_name, city_id) VALUES ($1, $2) RETURNING venue_id`, "Venue "+tag(), city(t, conn))
-	cat := insertID(t, conn, `INSERT INTO categories (category_name) VALUES ($1) RETURNING category_id`, "Cat "+tag())
-	w.subcategoryID = insertID(t, conn, `INSERT INTO subcategories (category_id, subcategory_name) VALUES ($1, $2) RETURNING subcategory_id`, cat, "Sub "+tag())
+	w.cityID = city(t, conn)
+	w.venueID = insertID(t, conn, `INSERT INTO venues (venue_name, city_id) VALUES ($1, $2) RETURNING venue_id`, "Venue "+tag(), w.cityID)
+	w.categoryID = insertID(t, conn, `INSERT INTO categories (category_name) VALUES ($1) RETURNING category_id`, "Cat "+tag())
+	w.subcategoryID = insertID(t, conn, `INSERT INTO subcategories (category_id, subcategory_name) VALUES ($1, $2) RETURNING subcategory_id`, w.categoryID, "Sub "+tag())
 	w.layouts = NewLayouts(NewRepository(conn), catalog.NewRepository(conn), w.cache)
 	return w
 }
@@ -391,8 +393,28 @@ func committedLayoutWorld(t *testing.T) (*layoutWorld, Conn) {
 		}
 		_, _ = pool.Exec(ctx, `DELETE FROM venues WHERE venue_id = $1`, w.venueID)
 		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE user_id = $1`, w.userID)
+		// The category with its subcategories (their teams cascade), then
+		// the city: TestMain counts them too.
+		deleteCategory(t, pool, w.categoryID)
+		if _, err := pool.Exec(ctx, `DELETE FROM cities WHERE city_id = $1`, w.cityID); err != nil {
+			t.Errorf("cleanup city: %v", err)
+		}
 	})
 	return w, pool
+}
+
+// deleteCategory deletes a committed test category with its subcategories
+// (a subcategory's foreign key refuses deleting its category first).
+func deleteCategory(t *testing.T, pool Conn, categoryID int64) {
+	t.Helper()
+	for _, q := range []string{
+		`DELETE FROM subcategories WHERE category_id = $1`,
+		`DELETE FROM categories WHERE category_id = $1`,
+	} {
+		if _, err := pool.Exec(ctx, q, categoryID); err != nil {
+			t.Errorf("cleanup category: %v", err)
+		}
+	}
 }
 
 // A ticket made between the replacement's check and its delete (on

@@ -98,3 +98,69 @@ jobs:
       # without DATABASE_URL / REDIS_URL; the tests job runs them).
       - name: Unit tests
         run: go test -count=1 ./...
+
+  # The full suite (C2): Postgres and both Redis servers, then every test
+  # under the race detector. The services come from docker-compose.yml, the
+  # same file as on a development machine: GitHub's own "service
+  # containers" can't pass Redis its settings (eviction policy, memory
+  # limit, the limits server's append-only file).
+  tests:
+    name: Tests (Postgres, Redis, -race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgres://mohy:dev@localhost:5433/ticketing?sslmode=disable
+      REDIS_URL: redis://localhost:6379/0
+      RATE_LIMIT_REDIS_URL: redis://localhost:6380/0
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://mohy:dev@localhost:5433/ticketing?sslmode=disable
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Start Postgres and both Redis servers
+        run: |
+          docker compose up -d
+          # Postgres restarts once while it initializes: wait for a real query.
+          for _ in $(seq 1 60); do
+            if docker compose exec -T db psql -U mohy -d ticketing -tAc 'select 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker compose exec -T db psql -U mohy -d ticketing -tAc 'select version()'
+          docker compose exec -T redis redis-cli ping
+          docker compose exec -T redis-limits redis-cli ping
+
+      - name: Install goose
+        run: go install github.com/pressly/goose/v3/cmd/goose@v3.29.0
+
+      # C4: every migration up, every Down back to an empty database, and up
+      # again, so a broken Down is found here rather than on the day of a
+      # rollback. Ours first, then fakepay's own (a separate goose table).
+      - name: Migrations up, down to zero, up again
+        run: |
+          round_trip() {
+            goose -dir "$1" -table "$2" up
+            goose -dir "$1" -table "$2" down-to 0
+            goose -dir "$1" -table "$2" up
+          }
+          round_trip db/migrations goose_db_version
+          round_trip db/fakepay/migrations fakepay_goose_db_version
+
+      # The tests expect the dev seed (they also add and remove data of their
+      # own); it checks itself and fails the step if anything is off.
+      - name: Load the seed
+        run: docker compose exec -T db psql -U mohy -d ticketing -v ON_ERROR_STOP=1 -q < db/seed/dev.sql
+
+      # Every package, with the race detector; database and Redis tests run
+      # because the URLs above are set. C6: a test that fails only now and
+      # then is re-run by hand ("Re-run failed jobs") and noted in open-items.
+      - name: go test -race
+        run: go test -race -count=1 -timeout 20m ./...
+
+      # On failure, the services' logs help tell a test bug from a server one.
+      - name: Service logs
+        if: failure()
+        run: docker compose logs --tail 200

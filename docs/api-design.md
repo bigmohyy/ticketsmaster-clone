@@ -1445,7 +1445,7 @@ GitHub Actions, `.github/workflows/ci.yml`. The repository is public, so runs co
 - **C2 (B)** separate jobs side by side: checks (no database), tests (the full suite under `-race`), postman.
 - **C3 (B)** staticcheck and govulncheck on top of gofmt and `go vet`; no linter bundle for now.
 - **C4 (A)** the migrations up, down to zero and up again on CI's empty database; an old Down that fails goes to the owner first (committed migrations are frozen).
-- **C5** the Postman collection in CI with the **Postman CLI** (the owner first chose Newman, open source; Newman reads only the older single-file JSON format, not our folder of YAML files, and the Postman CLI ran the collection with an empty home folder: no account, no secret).
+- **C5** the Postman collection in CI: **Newman first** (open source, no Postman account); **the Postman CLI only if Newman can't run the collection**, with a Postman API key as a GitHub secret if it needs one. What happened (checked 2026-12-26): Newman 6.2.3 can't load it, since it reads only Postman's older single-file JSON format and our collection is a folder of YAML files ("does not contain valid JSON data"); so the Postman CLI, which ran the collection with an empty home folder, no login: **no API key, no secret needed.**
 - **C6 (A)** unreliable tests run as they are: a failure is re-run by hand and noted in open-items; the ones the nightly runs show failing get fixed later in Phase 2.
 - **C7 (A)** we keep pushing to `main`; CI reports after the push.
 - **C8 (B)** the workflow is built on a temporary branch, `ci-setup`, pushed freely; merged into `main` on the owner's "commit and push", then deleted.

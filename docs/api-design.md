@@ -1459,6 +1459,9 @@ GitHub Actions, `.github/workflows/ci.yml`. The repository is public, so runs co
 - **Found and fixed:** Go cuts a file name at its first dot before reading a platform suffix, so sqlc's `organizer_windows.sql.go` (and `release_windows_test.go`) compiled **only on Windows**: on Linux the sale windows' queries didn't exist (the first CI run failed to build). Renamed to `organizer_window.sql` (generated `organizer_window.sql.go`) and `release_window_test.go`; `sqlc.yaml` warns, and the checks job refuses any Go file named for one operating system or architecture (build tags such as `//go:build race` are fine).
 - staticcheck's one other finding, a test written more simply (S1003).
 
+**Build step 1b (built 2026-12-26):** the tests job: Postgres and both Redis servers from `docker-compose.yml` (GitHub's service containers can't pass Redis its settings: eviction policy, memory limit, the limits server's append-only file); goose v3.29.0; every migration up, down to zero and up again, ours and fakepay's (C4: every Down works, also checked on a throwaway first); the seed; `go test -race -count=1 -timeout 20m -v ./...`. The step puts its counts on the run's page as a notice, with the names of skipped tests (a database test skipping itself would mean a missing URL), and the failed tests' names when it fails, then the services' logs. Checked with actionlint (a GitHub Actions checker) before each push.
+- **First runs:** green, about 2.5 minutes for the job, the suite itself 79 s. **1,881 tests passed, 3 skipped**: `TestAssignCap`, `TestAssignmentLockTiming`, `TestReplacingAHundredThousandSeatsInTime`, the timing tests that skip themselves under `-race` on purpose. None of the known unreliable tests failed (C6: they're watched from here on).
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

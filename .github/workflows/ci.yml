@@ -292,7 +292,14 @@ jobs:
           assertions=$(grep -E '^\| +assertions \|' postman-output.txt | tr -s ' ' | cut -d'|' -f3,4)
           echo "::notice title=Postman::requests (run | failed):$requests; assertions (run | failed):$assertions"
           if [ "$status" -ne 0 ]; then
-            failures=$(sed -n '/failure detail/,$p' postman-output.txt | grep -E '^ *[0-9]+\. ' | head -20 | paste -sd' ')
+            # The CLI's failure list ("#  failure  detail", then "1.  AssertionError ...",
+            # its details and 'inside "Folder / Request"'), one line per failure.
+            failures=$(awk '
+              /#  failure/ { inlist = 1; next }
+              inlist && /^ *[0-9]+\. / { if (entry) print entry; sub(/^ *[0-9]+\. +/, ""); entry = $0; next }
+              inlist && NF && $1 != "at" { sub(/^ +/, ""); entry = entry " " $0 }
+              END { if (entry) print entry }
+            ' postman-output.txt | tr -s ' ' | head -20 | paste -sd';' || true)
             echo "::error title=Postman failures::${failures:-see the log}"
           fi
           exit "$status"

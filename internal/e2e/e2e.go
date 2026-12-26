@@ -1,0 +1,436 @@
+// Package e2e starts the real programs (the API, fakepay and the worker) in
+// the test process, wired together over real HTTP, each test on a database
+// of its own (docs/api-design.md "Phase 2 design", 7.2). Tests call Start
+// and talk to the servers through Clients, the way a fan's app and the
+// payment provider do.
+//
+// The end-to-end tests run one at a time in a test process (no
+// t.Parallel): the code shared by the three programs logs through slog's
+// default logger, of which a process has one, and Start points it at the
+// running test's log. Concurrency inside a test (Together) is fine.
+//
+// Without DATABASE_URL the tests skip themselves. REDIS_URL and
+// RATE_LIMIT_REDIS_URL are optional, as for the API: each environment
+// leases its own database number (1-15) on those servers.
+package e2e
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/app"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/app/api"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/app/fakepay"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/app/worker"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+)
+
+// Origin is the site the clients send as their Origin header; the API's
+// CORS_ALLOWED_ORIGINS is set to it, so state-changing requests pass the
+// Origin check.
+const Origin = "http://e2e.test"
+
+// WebhookPath is the API's payment webhook, where fakepay delivers.
+const WebhookPath = "/api/v1/webhooks/fakepay"
+
+const (
+	// setupTimeout bounds creating the database and leasing Redis.
+	setupTimeout = 2 * time.Minute
+	// startTimeout bounds each program's start, until it reports ready.
+	startTimeout = 30 * time.Second
+	// stopTimeout bounds each program's stop: the servers give requests in
+	// flight 10 s, then cut them off.
+	stopTimeout = 20 * time.Second
+	// logDumpLines is how many of the last log lines a failed test prints.
+	logDumpLines = 300
+)
+
+// Settings overrides the environment's settings by name, the keys the
+// programs read (`.env.example`). One map serves all three programs, each
+// reading its own keys. An empty value means unset.
+type Settings map[string]string
+
+// running is set while an environment exists in this process.
+var running atomic.Bool
+
+// Env is one running system: the API, fakepay and the worker on a fresh
+// copy of the seed data.
+type Env struct {
+	// APIURL and FakepayURL are the servers' base URLs (http://127.0.0.1:port).
+	APIURL     string
+	FakepayURL string
+	// Fakepay drives the fake provider's test endpoints.
+	Fakepay *Fakepay
+	// DB is a pool on this environment's database, for checks a test can't
+	// make through the API (and ExpireHoldNow).
+	DB *pgxpool.Pool
+
+	t         *testing.T
+	settings  map[string]string
+	adminURL  string
+	db        testDatabase
+	redis     *redisLease
+	logs      *logBook
+	prevLog   *slog.Logger
+	transport *http.Transport
+	listeners []net.Listener
+
+	mu       sync.Mutex
+	allowed  []*regexp.Regexp
+	programs []*program
+	cancel   context.CancelFunc
+
+	stopOnce   sync.Once
+	stopErr    error
+	stopByTest atomic.Bool
+	webhookKey []byte
+	fanCounter atomic.Int64
+}
+
+// program is one running Run.
+type program struct {
+	name     string
+	finished chan struct{} // closed when Run has returned
+	err      error         // Run's result, read after finished is closed
+}
+
+// Start starts the API, fakepay and the worker on a new copy of the seed
+// data, with the harness's settings and the overrides. They stop when the
+// test ends; the test then also fails if any didn't stop cleanly or logged
+// an ERROR line it didn't allow (AllowErrors).
+func Start(t *testing.T, overrides ...Settings) *Env {
+	t.Helper()
+	env := newEnv(t, overrides)
+	ctx, cancel := context.WithCancel(context.Background())
+	env.cancel = cancel
+
+	apiLn, fakepayLn := env.listen(t), env.listen(t)
+	env.APIURL = "http://" + apiLn.Addr().String()
+	env.FakepayURL = "http://" + fakepayLn.Addr().String()
+	env.fillSettings(overrides)
+	env.Fakepay = &Fakepay{client: env.newClient(env.FakepayURL, ""), apiKey: env.settings["FAKEPAY_API_KEY"]}
+
+	// fakepay first: the API calls it, and it only calls the API later.
+	if err := env.startProgram(ctx, "fakepay", fakepay.Run, fakepayLn); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.startProgram(ctx, "api", api.Run, apiLn); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.startProgram(ctx, "worker", worker.Run, nil); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+// StartAPIErr starts only the API, with the harness's settings and the
+// overrides, expecting it to refuse to start, and returns the error its Run
+// returned. The test fails if the API starts.
+func StartAPIErr(t *testing.T, overrides Settings) error {
+	t.Helper()
+	env := newEnv(t, []Settings{overrides})
+	// The refusal is returned to the test, which judges it: the cleanup
+	// doesn't report it again as an unclean stop.
+	env.stopByTest.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	env.cancel = cancel
+	apiLn := env.listen(t)
+	env.APIURL = "http://" + apiLn.Addr().String()
+	// fakepay isn't started: the API only calls it when a fan pays.
+	env.FakepayURL = "http://127.0.0.1:9"
+	env.fillSettings([]Settings{overrides})
+	err := env.startProgram(ctx, "api", api.Run, apiLn)
+	if err == nil {
+		t.Fatal("the API started; the test expected it to refuse")
+	}
+	var refused *startRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatal(err) // not ready in time: neither started nor refused
+	}
+	return refused.err
+}
+
+// newEnv creates the database and leases Redis, and registers the cleanup.
+func newEnv(t *testing.T, overrides []Settings) *Env {
+	t.Helper()
+	adminURL := os.Getenv("DATABASE_URL")
+	if adminURL == "" {
+		t.Skip("DATABASE_URL not set: the end-to-end tests need Postgres")
+	}
+	if !running.CompareAndSwap(false, true) {
+		t.Fatal("an end-to-end environment is already running in this process: e2e tests must not call t.Parallel")
+	}
+	env := &Env{
+		t:         t,
+		adminURL:  adminURL,
+		logs:      &logBook{},
+		transport: &http.Transport{MaxIdleConnsPerHost: 100},
+	}
+	// One cleanup doing everything in order; it copes with a setup that
+	// failed halfway.
+	t.Cleanup(env.cleanup)
+
+	ctx, cancel := context.WithTimeout(context.Background(), setupTimeout)
+	defer cancel()
+	db, err := createTestDatabase(ctx, adminURL)
+	if err != nil {
+		t.Fatalf("e2e database: %v", err)
+	}
+	env.db = db
+	env.redis, err = leaseRedis(ctx, adminURL, os.Getenv("REDIS_URL"), os.Getenv("RATE_LIMIT_REDIS_URL"))
+	if err != nil {
+		t.Fatalf("e2e Redis: %v", err)
+	}
+	env.DB, err = pgxpool.New(ctx, db.url)
+	if err != nil {
+		t.Fatalf("e2e database pool: %v", err)
+	}
+
+	// The shared code's log lines go to this test's log from here on.
+	env.prevLog = slog.Default()
+	slog.SetDefault(logging.New("development", logLevel(overrides), env.logs))
+	return env
+}
+
+// fillSettings builds the settings every program reads: the harness's
+// defaults, then the overrides.
+func (env *Env) fillSettings(overrides []Settings) {
+	apiKey := randomHex(24)
+	webhookSecret := randomSecret()
+	s := map[string]string{
+		"ENV":          "development",
+		"LOG_LEVEL":    "info",
+		"DATABASE_URL": env.db.url,
+
+		// The API. PORT is never listened on (each server gets the
+		// harness's socket) but must be valid.
+		"PORT":                     "8081",
+		"REDIS_URL":                env.redis.cacheURL,
+		"RATE_LIMIT_REDIS_URL":     env.redis.limitsURL,
+		"CORS_ALLOWED_ORIGINS":     Origin,
+		"SESSION_TOKEN_SECRET":     randomSecret(),
+		"RATE_LIMIT_KEY_SECRET":    randomSecret(),
+		"PAYMENT_PROVIDER_URL":     env.FakepayURL,
+		"PAYMENT_PROVIDER_API_KEY": apiKey,
+		"PAYMENT_WEBHOOK_SECRET":   webhookSecret,
+		// Every test signs its fans up from one IP; 10 an hour (the
+		// default) is too few. A test of the signup limit sets it lower.
+		"RATE_LIMIT_SIGNUP": "1000/1h",
+
+		// fakepay: its URLs point at the harness's sockets, the secrets
+		// match the API's, and deliveries run fast (a poll every 50 ms,
+		// retries from 100 ms), so tests of retries take seconds.
+		"FAKEPAY_PORT":          "8090",
+		"FAKEPAY_PUBLIC_URL":    env.FakepayURL,
+		"FAKEPAY_WEBHOOK_URL":   env.APIURL + WebhookPath,
+		"FAKEPAY_SECRET":        webhookSecret,
+		"FAKEPAY_API_KEY":       apiKey,
+		"FAKEPAY_POLL_INTERVAL": "50ms",
+		"FAKEPAY_RETRY_BASE":    "100ms",
+		"FAKEPAY_RETRY_MAX":     "2s",
+	}
+	for _, o := range overrides {
+		for k, v := range o {
+			s[k] = v
+		}
+	}
+	env.settings = s
+	env.webhookKey, _ = base64.StdEncoding.DecodeString(s["PAYMENT_WEBHOOK_SECRET"])
+}
+
+// startRefusedError is a program whose Run returned before it was ready.
+type startRefusedError struct {
+	name string
+	err  error
+}
+
+func (e *startRefusedError) Error() string {
+	return fmt.Sprintf("%s didn't start: %v", e.name, e.err)
+}
+
+// startProgram runs a program's Run in a goroutine and waits until it
+// reports ready, returns (a *startRefusedError), or startTimeout passes.
+func (env *Env) startProgram(ctx context.Context, name string, run func(context.Context, app.Env) error, ln net.Listener) error {
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	p := &program{name: name, finished: make(chan struct{})}
+	env.mu.Lock()
+	env.programs = append(env.programs, p)
+	env.mu.Unlock()
+
+	settings := env.settings
+	go func() {
+		defer close(p.finished)
+		p.err = run(ctx, app.Env{
+			Getenv:   func(key string) string { return settings[key] },
+			Stdout:   env.logs,
+			Listener: ln,
+			Ready:    func(string) { readyOnce.Do(func() { close(ready) }) },
+		})
+	}()
+
+	select {
+	case <-ready:
+		return nil
+	case <-p.finished:
+		return &startRefusedError{name: name, err: p.err}
+	case <-time.After(startTimeout):
+		return fmt.Errorf("%s not ready after %s", name, startTimeout)
+	}
+}
+
+// Stop stops every program, as a stop signal does, and returns their
+// errors (nil when all stopped cleanly). A test that calls it judges the
+// result itself; otherwise the cleanup stops them and fails the test on an
+// error.
+func (env *Env) Stop() error {
+	env.stopByTest.Store(true)
+	return env.stop()
+}
+
+// StopAsync starts stopping every program and returns at once; the
+// channel receives Stop's result. For a test that keeps talking to a
+// server while it shuts down.
+func (env *Env) StopAsync() <-chan error {
+	env.stopByTest.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- env.stop() }()
+	return done
+}
+
+// stop cancels the programs' context and waits for each Run to return.
+func (env *Env) stop() error {
+	env.stopOnce.Do(func() {
+		if env.cancel != nil {
+			env.cancel()
+		}
+		env.mu.Lock()
+		programs := append([]*program(nil), env.programs...)
+		env.mu.Unlock()
+		var errs []error
+		for _, p := range programs {
+			select {
+			case <-p.finished:
+				if p.err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", p.name, p.err))
+				}
+			case <-time.After(stopTimeout):
+				errs = append(errs, fmt.Errorf("%s didn't stop within %s", p.name, stopTimeout))
+			}
+		}
+		env.stopErr = errors.Join(errs...)
+	})
+	return env.stopErr
+}
+
+// cleanup stops the programs, puts everything back, and checks the run.
+func (env *Env) cleanup() {
+	t := env.t
+	stopErr := env.stop()
+	env.transport.CloseIdleConnections()
+	for _, ln := range env.listeners {
+		_ = ln.Close() // closed already by its server, unless it never started
+	}
+	if env.prevLog != nil {
+		slog.SetDefault(env.prevLog)
+	}
+	if env.DB != nil {
+		env.DB.Close()
+	}
+	if env.redis != nil {
+		env.redis.release()
+	}
+	if env.db.name != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := dropTestDatabase(ctx, env.adminURL, env.db); err != nil {
+			t.Errorf("e2e cleanup: %v", err)
+		}
+		cancel()
+	}
+	running.Store(false)
+
+	if stopErr != nil && !env.stopByTest.Load() {
+		t.Errorf("the programs didn't stop cleanly: %v", stopErr)
+	}
+	lines := env.logs.Lines()
+	env.mu.Lock()
+	allowed := env.allowed
+	env.mu.Unlock()
+	if bad := errorLines(lines, allowed); len(bad) > 0 {
+		if len(bad) > 10 {
+			bad = append(bad[:10], fmt.Sprintf("... and %d more", len(bad)-10))
+		}
+		t.Errorf("ERROR in the programs' logs (AllowErrors if the test expects it):\n%s", strings.Join(bad, "\n"))
+	}
+	if t.Failed() {
+		if len(lines) > logDumpLines {
+			lines = lines[len(lines)-logDumpLines:]
+		}
+		t.Logf("the programs' last %d log lines:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+}
+
+// AllowErrors lets the test pass with ERROR lines matching pattern (a
+// regular expression), for a test that causes one on purpose.
+func (env *Env) AllowErrors(pattern string) {
+	re := regexp.MustCompile(pattern)
+	env.mu.Lock()
+	env.allowed = append(env.allowed, re)
+	env.mu.Unlock()
+}
+
+// Logs returns every log line so far: each program's own (service=api,
+// worker or fakepay) and the shared code's (no service).
+func (env *Env) Logs() []string {
+	return env.logs.Lines()
+}
+
+// listen opens a socket on a free port of the loopback interface.
+func (env *Env) listen(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	env.listeners = append(env.listeners, ln)
+	return ln
+}
+
+// logLevel is the level of the shared code's logger: LOG_LEVEL from the
+// overrides, else info (the harness's default).
+func logLevel(overrides []Settings) slog.Level {
+	raw := "info"
+	for _, o := range overrides {
+		if v, ok := o["LOG_LEVEL"]; ok && v != "" {
+			raw = v
+		}
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(raw)); err != nil {
+		return slog.LevelInfo
+	}
+	return level
+}
+
+// randomSecret returns 32 random bytes in standard base64, the shape of
+// every secret setting.
+func randomSecret() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b) // never fails (crypto/rand's documented contract)
+	return base64.StdEncoding.EncodeToString(b)
+}

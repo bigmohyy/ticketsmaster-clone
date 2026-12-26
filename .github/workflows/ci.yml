@@ -157,8 +157,28 @@ jobs:
       # Every package, with the race detector; database and Redis tests run
       # because the URLs above are set. C6: a test that fails only now and
       # then is re-run by hand ("Re-run failed jobs") and noted in open-items.
+      # The counts go on the run's page as a notice, with the names of the
+      # skipped tests: a database test that skips itself here would mean a
+      # missing URL, and should be seen.
       - name: go test -race
-        run: go test -race -count=1 -timeout 20m ./...
+        shell: bash
+        run: |
+          go test -race -count=1 -timeout 20m -v ./... 2>&1 | tee test-output.txt
+          passed=$(grep -c -- '--- PASS' test-output.txt || true)
+          skipped=$(grep -c -- '--- SKIP' test-output.txt || true)
+          echo "::notice title=go test -race::$passed passed, $skipped skipped"
+          if [ "$skipped" -gt 0 ]; then
+            names=$(grep -- '--- SKIP' test-output.txt | sed -E 's/^ *--- SKIP: ([^ ]+).*/\1/' | sort | paste -sd' ')
+            echo "::notice title=Skipped tests::$names"
+          fi
+
+      - name: Failed tests
+        if: failure()
+        run: |
+          if [ -f test-output.txt ]; then
+            names=$(grep -- '--- FAIL' test-output.txt | sed -E 's/^ *--- FAIL: ([^ ]+).*/\1/' | sort -u | paste -sd' ')
+            echo "::error title=Failed tests::${names:-none named (a build error, a panic or a timeout: see the log)}"
+          fi
 
       # On failure, the services' logs help tell a test bug from a server one.
       - name: Service logs

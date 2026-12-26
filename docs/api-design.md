@@ -1425,6 +1425,40 @@ Owner's decisions: G1 A, G2 A, G3 A, G4 A, G5 A, G6 A, G7 A, G8 A (changed: a sa
 6. **Matches.** *(Agreed 2026-12-25: 6.9; `/code-review` on the diff.)*
 7. **Postman Organizer folder, docs, full run.** *(Agreed, built and run 2026-12-26: 6.10. Step 6 complete.)*
 
+# Phase 2 design
+
+Phase 1 showed every feature works; Phase 2 shows it keeps working: automatically on every push, under real load, and visibly while it runs.
+
+## 7.0 Phase decisions (2026-12-26)
+
+- **P1 (A) The order:** 1 CI → 2 end-to-end Go tests → 3 observability (metrics, traces, dashboards) → 4 k6 load tests (the "no seat sold twice" proof across two API servers; payment idempotency under load) → 5 measure and tune (every open-items row "with k6") → 6 the leftovers that need no load.
+- **P2 (A) Containers, no deploy:** Dockerfiles for the three processes (k6 with two API servers needs them); a public deploy is decided at the end of Phase 2, as its own step.
+- **P3 (A) Live seat updates over SSE move to Phase 3** (a feature, not a proof; k6 shows first what polling costs).
+- **P4 (A) End-to-end tests:** Claude refactors `run()`, the owner writes the test cases from a list, Claude reviews.
+
+## 7.1 Step 1: CI (agreed 2026-12-26)
+
+GitHub Actions, `.github/workflows/ci.yml`. The repository is public, so runs cost nothing.
+
+**Decisions (owner's choices):**
+- **C1 (B)** on every push and pull request, and every night (seed dates are relative to today; the nightly runs record how often the unreliable tests fail).
+- **C2 (B)** separate jobs side by side: checks (no database), tests (the full suite under `-race`), postman.
+- **C3 (B)** staticcheck and govulncheck on top of gofmt and `go vet`; no linter bundle for now.
+- **C4 (A)** the migrations up, down to zero and up again on CI's empty database; an old Down that fails goes to the owner first (committed migrations are frozen).
+- **C5** the Postman collection in CI with the **Postman CLI** (the owner first chose Newman, open source; Newman reads only the older single-file JSON format, not our folder of YAML files, and the Postman CLI ran the collection with an empty home folder: no account, no secret).
+- **C6 (A)** unreliable tests run as they are: a failure is re-run by hand and noted in open-items; the ones the nightly runs show failing get fixed later in Phase 2.
+- **C7 (A)** we keep pushing to `main`; CI reports after the push.
+- **C8 (B)** the workflow is built on a temporary branch, `ci-setup`, pushed freely; merged into `main` on the owner's "commit and push", then deleted.
+
+*Claude's calls (agreed):* the Go version from `go.mod`, modules cached; a newer push cancels a running one; the images of `docker-compose.yml`; no Dependabot for now.
+
+**Build order:** 1a the checks job; 1b the tests job (service containers, migrations round trip, seed, `-race`); 1c the Postman job; 1d the nightly run, the README badge, docs.
+
+**Build step 1a (built 2026-12-26):** the checks job: gofmt, no Go file named for one platform, build, `go vet`, staticcheck (`staticcheck.conf`: S1016 off, since handlers copy request fields into the service's input on purpose, keeping the layers' types apart), govulncheck, the sqlc code regenerated with no difference, the tests that need no database. About 1.5 minutes.
+- **Found and fixed:** six standard-library vulnerabilities reachable from our code at Go 1.27.2 (net/http, encoding/json, crypto/x509; fixed in 1.27.5): `go.mod` now says `go 1.27.5`, and machines with an older Go download it automatically. `golang.org/x/net` has one more, not reachable.
+- **Found and fixed:** Go cuts a file name at its first dot before reading a platform suffix, so sqlc's `organizer_windows.sql.go` (and `release_windows_test.go`) compiled **only on Windows**: on Linux the sale windows' queries didn't exist (the first CI run failed to build). Renamed to `organizer_window.sql` (generated `organizer_window.sql.go`) and `release_window_test.go`; `sqlc.yaml` warns, and the checks job refuses any Go file named for one operating system or architecture (build tags such as `//go:build race` are fine).
+- staticcheck's one other finding, a test written more simply (S1003).
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

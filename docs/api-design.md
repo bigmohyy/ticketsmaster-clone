@@ -1468,6 +1468,29 @@ GitHub Actions, `.github/workflows/ci.yml`. The repository is public, so runs co
 
 **Build step 1d (built 2026-12-26):** the nightly run (03:00 UTC, on `main`; GitHub emails the owner when it fails and pauses the schedule after 60 days without activity in the repository); the CI badge at the top of the README and a CI section (the three jobs, the same checks locally); the roadmap; open-items' unreliable-test rows now "Watch in CI (the nightly runs)". `ci-setup` merged into `main` (fast-forward, `9f711bf`) and deleted on 2026-12-26: **step 1 is complete.**
 
+## 7.2 Step 2: end-to-end Go tests (agreed 2026-12-26)
+
+Today's Go tests check each package with test doubles, and Postman checks the running servers from outside. Nothing in Go starts the real programs: `main`'s wiring, the real HTTP server, graceful shutdown, the API, fakepay and the worker working together. This step adds that, and the harness step 4's "no seat sold twice" proof will use.
+
+**Decisions (owner's choices, all A):**
+- **E1 (A)** each program's work moves into an importable package with a `Run` function: `internal/app/api`, `internal/app/worker`, `internal/app/fakepay`. Each `cmd/*/main.go` shrinks to about 30 lines, and one test can start all three.
+- **E2 (A)** settings reach `Run` as a function: `config.Load(getenv)` and `config.LoadWorker(getenv)`, like fakepay's `LoadConfig(getenv)`. Nothing touches the process environment, so servers in one test process each get their own settings, and tests can run in parallel.
+- **E3 (A)** the operating system picks free ports, so there's no clash with the development servers or between tests. *How (Claude's revised call, 2a):* the test opens a listener on `127.0.0.1:0` for each server **before** starting any and passes it in (`app.Env.Listener`). Reporting the port after start, as first proposed, can't work for this pair: fakepay needs the API's webhook URL when it starts, and the API needs fakepay's URL. A socket opened up front still gets its port from the OS and stays held, so nothing can take it in between. `Env.Ready` still reports the address once the server is serving.
+- **E4 (A)** each test run gets its own database on the same Postgres: created, migrated (ours and fakepay's, goose as a Go library), seeded, dropped at the end. Redis database 1 for both the cache and the limits.
+- **E5 (A)** part of the normal suite: the tests skip without `DATABASE_URL`, so CI's tests job runs them unchanged.
+- **E6 (A)** groups 1–6 now (startup, graceful shutdown, wiring, a purchase, the worker, concurrency); group 7 (failure modes) after step 3, when metrics can show the degraded state. The owner writes them in the order 4, 6, then 1, 2, 3, 5. Tests change settings (rate limits such as `RATE_LIMIT_SIGNUP` for group 6's 20 signups, `HOLD_DURATION`) through the harness, never by changing code.
+
+*Claude's calls (agreed):* OS signals stay in `main` and aren't tested (cancelling the context is the same shutdown path, the same on Windows and Linux); the worker's timing is shortened in tests through settings. *Revised in 2a:* `slog.SetDefault` can't move to `main`, which has no logger before `Run` reads the settings; instead `Env.DefaultLogger` (set by `main`, not by tests) tells `Run` to make its logger the default, so three servers in one test process don't replace each other's.
+
+**Build order:** 2a the refactor; 2b the harness (`e2e.Start(t)`, fan and organizer clients, a fakepay helper, a clean stop check, one example test); 2c the owner's cases, Claude reviews; 2d docs, open-items' "`run()` refactor and real-server test" row closed.
+
+**Build step 2a (built 2026-12-26):** the refactor, no behavior change.
+- `internal/app`: `Env` (`Getenv`, `Stdout`, `Listener`, `Ready`, `DefaultLogger`; `Check` reports a missing `Getenv` or `Stdout` as an error rather than a panic halfway through starting) and `Serve`, the HTTP server loop the API and fakepay shared in copies: serve on the listener, report ready, wait for a stop or a server failure, then `Shutdown` with the timeout, and `Close` whatever is still running past it.
+- `internal/app/api`, `internal/app/worker`, `internal/app/fakepay`: `Run(ctx, env)` with the old `run()`'s body (and its tests, moved with `git mv`), minus `.env`, the signals and the global logger. `Run` closes a listener it was given, even when setup fails.
+- `cmd/*/main.go`: `.env`, the stop signals (a second Ctrl+C still kills at once), `Run` with `os.Getenv`/`os.Stdout`/`DefaultLogger`, the exit code.
+- `config`: `Load(getenv)` and `LoadWorker(getenv)`; the shared readers became methods on a `source` (the getenv function); `Config.Addr()` removed (the port goes through `Env.Listen`). A port already in use now fails before the server starts, not after.
+- Checked: build, vet, staticcheck, gofmt; `internal/app`'s tests under `-race` three times (a request in flight finishes during shutdown; one past the timeout is cut off and `Serve` says so; `Env.Check`), both `Serve` tests caught a mutation each (`Shutdown` → `Close`, the timeout removed); the whole suite under `-race` on a throwaway database; the three programs built from the new `main`s on a throwaway database (ports 8091/8092): the full Postman collection **159 requests, 766 assertions, 0 failed**, no ERROR in any of the three logs.
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

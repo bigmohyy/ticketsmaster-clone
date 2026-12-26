@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"os"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -39,7 +40,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 func TestLoadDefaults(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
 
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -48,9 +49,6 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Port != 8081 {
 		t.Errorf("Port = %d, want 8081", cfg.Port)
-	}
-	if cfg.Addr() != ":8081" {
-		t.Errorf("Addr = %q, want :8081", cfg.Addr())
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want DEBUG in development", cfg.LogLevel)
@@ -79,7 +77,7 @@ func TestLoadLogLevel(t *testing.T) {
 		setEnv(t, map[string]string{"ENV": tt.env, "LOG_LEVEL": tt.raw, "DATABASE_URL": validURL, "SESSION_TOKEN_SECRET": testKeySecret,
 			"PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
 
-		cfg, err := Load()
+		cfg, err := Load(os.Getenv)
 		if err != nil {
 			t.Fatalf("ENV=%s LOG_LEVEL=%q: %v", tt.env, tt.raw, err)
 		}
@@ -97,7 +95,7 @@ func TestLoadReportsEveryProblemTogether(t *testing.T) {
 		// DATABASE_URL missing
 	})
 
-	_, err := Load()
+	_, err := Load(os.Getenv)
 	if err == nil {
 		t.Fatal("Load succeeded, want an error")
 	}
@@ -114,7 +112,7 @@ func TestLoadTrustedProxies(t *testing.T) {
 		"TRUSTED_PROXIES": " 10.0.0.0/8, 172.70.1.9 ,2001:db8::/32, 10.1.2.3/8",
 	})
 
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -132,7 +130,7 @@ func TestLoadTrustedProxies(t *testing.T) {
 func TestLoadNoTrustedProxiesByDefault(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
 
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -143,7 +141,7 @@ func TestLoadNoTrustedProxiesByDefault(t *testing.T) {
 
 func TestLoadRateLimits(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -174,7 +172,7 @@ func TestLoadRateLimits(t *testing.T) {
 		"RATE_LIMIT_MAX_KEYS":           "1000",
 		"WEBHOOK_MAX_CONCURRENT":        "5",
 	})
-	cfg, err = Load()
+	cfg, err = Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -187,12 +185,12 @@ func TestLoadRateLimits(t *testing.T) {
 	}
 	// Below the database pool's connections (10): 9 is the most.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "WEBHOOK_MAX_CONCURRENT": "9"})
-	if cfg, err := Load(); err != nil || cfg.RateLimit.WebhookConcurrency != 9 {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.RateLimit.WebhookConcurrency != 9 {
 		t.Errorf("WEBHOOK_MAX_CONCURRENT=9: %v; want it accepted", err)
 	}
 	for _, bad := range []string{"0", "10", "11", "1001", "-1", "ten"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "WEBHOOK_MAX_CONCURRENT": bad})
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT") {
 			t.Errorf("WEBHOOK_MAX_CONCURRENT=%s: %v; want it refused", bad, err)
 		}
 	}
@@ -216,7 +214,7 @@ func TestLoadRejectsBadNetworkSettings(t *testing.T) {
 		"RATE_LIMIT_MAX_KEYS":           "many",
 	})
 
-	_, err := Load()
+	_, err := Load(os.Getenv)
 	if err == nil {
 		t.Fatal("Load succeeded, want an error")
 	}
@@ -234,7 +232,7 @@ func TestLoadRejectsBadNetworkSettings(t *testing.T) {
 func TestLoadCORSDefaults(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
 
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -254,7 +252,7 @@ func TestLoadCORSOriginsAreNormalised(t *testing.T) {
 		"CORS_MAX_AGE": "90s",
 	})
 
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -290,7 +288,7 @@ func TestLoadRejectsBadCORSOrigins(t *testing.T) {
 		t.Run(origin, func(t *testing.T) {
 			setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_ALLOWED_ORIGINS": origin})
 
-			_, err := Load()
+			_, err := Load(os.Getenv)
 			if err == nil || !strings.Contains(err.Error(), "CORS_ALLOWED_ORIGINS") {
 				t.Errorf("err = %v, want a CORS_ALLOWED_ORIGINS error", err)
 			}
@@ -301,7 +299,7 @@ func TestLoadRejectsBadCORSOrigins(t *testing.T) {
 func TestLoadCORSMaxAge(t *testing.T) {
 	for raw, want := range map[string]time.Duration{"0s": 0, "2h": 2 * time.Hour, "24h": 24 * time.Hour} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_MAX_AGE": raw})
-		cfg, err := Load()
+		cfg, err := Load(os.Getenv)
 		if err != nil {
 			t.Fatalf("CORS_MAX_AGE=%s: %v", raw, err)
 		}
@@ -312,7 +310,7 @@ func TestLoadCORSMaxAge(t *testing.T) {
 
 	for _, raw := range []string{"-1s", "1.5s", "25h", "10", "ten minutes"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "CORS_MAX_AGE": raw})
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CORS_MAX_AGE") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "CORS_MAX_AGE") {
 			t.Errorf("CORS_MAX_AGE=%s: err = %v, want a CORS_MAX_AGE error", raw, err)
 		}
 	}
@@ -321,7 +319,7 @@ func TestLoadCORSMaxAge(t *testing.T) {
 func TestLoadRequestTimeout(t *testing.T) {
 	for raw, want := range map[string]time.Duration{"": 10 * time.Second, "7001ms": 7001 * time.Millisecond, "14s": 14 * time.Second} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
-		cfg, err := Load()
+		cfg, err := Load(os.Getenv)
 		if err != nil {
 			t.Fatalf("REQUEST_TIMEOUT=%q: %v", raw, err)
 		}
@@ -334,7 +332,7 @@ func TestLoadRequestTimeout(t *testing.T) {
 	// leaves no room past the payment provider's 5s timeout.
 	for _, raw := range []string{"0s", "-1s", "500ms", "7s", "15s", "1m", "10", "soon"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "REQUEST_TIMEOUT": raw})
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
 			t.Errorf("REQUEST_TIMEOUT=%s: err = %v, want a REQUEST_TIMEOUT error", raw, err)
 		}
 	}
@@ -345,7 +343,7 @@ func TestLoadRequestTimeout(t *testing.T) {
 func TestLoadHoldDuration(t *testing.T) {
 	for raw, want := range map[string]time.Duration{"": 10 * time.Minute, "1m": time.Minute, "1h": time.Hour, "15m": 15 * time.Minute} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
-		cfg, err := Load()
+		cfg, err := Load(os.Getenv)
 		if err != nil {
 			t.Fatalf("HOLD_DURATION=%q: %v", raw, err)
 		}
@@ -356,7 +354,7 @@ func TestLoadHoldDuration(t *testing.T) {
 
 	for _, raw := range []string{"0s", "-1m", "59s", "61m", "10", "soon"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": raw})
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION") {
 			t.Errorf("HOLD_DURATION=%s: err = %v, want a HOLD_DURATION error", raw, err)
 		}
 	}
@@ -368,7 +366,7 @@ func TestLoadHoldDuration(t *testing.T) {
 // period of at most a day).
 func TestLoadHoldRush(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,36 +388,36 @@ func TestLoadHoldRush(t *testing.T) {
 		t.Errorf("RATE_LIMIT_LAYOUTS default = %+v; want layouts 10/1m", r)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "1000/1s"})
-	if cfg, err := Load(); err != nil || cfg.Holds.SpinLimit.Limit != 1000 || cfg.Holds.SpinLimit.Per != time.Second {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Holds.SpinLimit.Limit != 1000 || cfg.Holds.SpinLimit.Per != time.Second {
 		t.Errorf("HOLD_SPIN_LIMIT=1000/1s, both bounds: %+v, %v; want accepted", cfg.Holds.SpinLimit, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "1001/1h"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_SPIN_LIMIT's count must be between 1 and 1000, got 1001") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "HOLD_SPIN_LIMIT's count must be between 1 and 1000, got 1001") {
 		t.Errorf("HOLD_SPIN_LIMIT=1001/1h: %v; want the count's error", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_SPIN_LIMIT": "3/24h", "RATE_LIMIT_HOLDS": "1/1s"})
-	if cfg, err := Load(); err != nil || cfg.Holds.SpinLimit.Limit != 3 || cfg.Holds.SpinLimit.Per != 24*time.Hour || cfg.RateLimit.Holds.Limit != 1 {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Holds.SpinLimit.Limit != 3 || cfg.Holds.SpinLimit.Per != 24*time.Hour || cfg.RateLimit.Holds.Limit != 1 {
 		t.Errorf("HOLD_SPIN_LIMIT=3/24h, RATE_LIMIT_HOLDS=1/1s: %+v, %+v, %v", cfg.Holds.SpinLimit, cfg.RateLimit.Holds, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "2m"})
-	if cfg, err := Load(); err != nil || cfg.Holds.RushDuration != 2*time.Minute {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Holds.RushDuration != 2*time.Minute {
 		t.Errorf("HOLD_DURATION=2m alone: rush %s, %v; want 2m (the shorter)", cfg.Holds.RushDuration, err)
 	}
 
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "20m", "HOLD_DURATION_RUSH": "20m", "HOLD_RUSH_RATE": "1", "HOLD_RUSH_PERIOD": "24h"})
-	if cfg, err := Load(); err != nil || cfg.Holds.RushDuration != 20*time.Minute || cfg.Holds.RushRate != 1 || cfg.Holds.RushPeriod != 24*time.Hour {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Holds.RushDuration != 20*time.Minute || cfg.Holds.RushRate != 1 || cfg.Holds.RushPeriod != 24*time.Hour {
 		t.Errorf("the widest valid settings (rush as long as normal): %+v, %v", cfg.Holds, err)
 	}
 
 	// An invalid HOLD_DURATION is reported as itself only: the rush default
 	// stays 5m, not derived from it.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "30s"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION must be") || strings.Contains(err.Error(), "HOLD_DURATION_RUSH") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION must be") || strings.Contains(err.Error(), "HOLD_DURATION_RUSH") {
 		t.Errorf("HOLD_DURATION=30s: %v; want only HOLD_DURATION's error", err)
 	}
 
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "5m", "HOLD_DURATION_RUSH": "6m"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION_RUSH (6m0s)") || !strings.Contains(err.Error(), "HOLD_DURATION (5m0s)") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "HOLD_DURATION_RUSH (6m0s)") || !strings.Contains(err.Error(), "HOLD_DURATION (5m0s)") {
 		t.Errorf("a rush hold longer than a normal one: %v; want an error naming both", err)
 	}
 
@@ -440,7 +438,7 @@ func TestLoadHoldRush(t *testing.T) {
 	} {
 		vars["DATABASE_URL"] = validURL
 		setEnv(t, vars)
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "HOLD_") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "HOLD_") {
 			t.Errorf("%v: err = %v, want a HOLD_ error", vars, err)
 		}
 	}
@@ -449,7 +447,7 @@ func TestLoadHoldRush(t *testing.T) {
 func TestLoadRejectsInvalidDatabaseURL(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": "not a url ::"})
 
-	_, err := Load()
+	_, err := Load(os.Getenv)
 	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL is invalid") {
 		t.Errorf("err = %v, want DATABASE_URL is invalid", err)
 	}
@@ -457,7 +455,7 @@ func TestLoadRejectsInvalidDatabaseURL(t *testing.T) {
 
 func TestLoadRedisURL(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": "redis://localhost:6379/0"})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -470,7 +468,7 @@ func TestLoadRejectsInvalidRedisURLWithoutEchoingIt(t *testing.T) {
 	const secret = "s3cret"
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": "http://:" + secret + "@localhost:6379"})
 
-	_, err := Load()
+	_, err := Load(os.Getenv)
 	if err == nil || !strings.Contains(err.Error(), "REDIS_URL is invalid") {
 		t.Fatalf("err = %v, want REDIS_URL is invalid", err)
 	}
@@ -481,7 +479,7 @@ func TestLoadRejectsInvalidRedisURLWithoutEchoingIt(t *testing.T) {
 
 func TestLoadRateLimitRedisURL(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "redis://localhost:6380/0", "RATE_LIMIT_KEY_SECRET": testKeySecret})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -491,7 +489,7 @@ func TestLoadRateLimitRedisURL(t *testing.T) {
 
 	// Optional: empty means in-memory limits only.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	if cfg, err := Load(); err != nil || cfg.RateLimit.RedisURL != "" {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.RateLimit.RedisURL != "" {
 		t.Errorf("unset: RedisURL = %q, err = %v; want empty, no error", cfg.RateLimit.RedisURL, err)
 	}
 }
@@ -500,7 +498,7 @@ func TestLoadRejectsInvalidRateLimitRedisURLWithoutEchoingIt(t *testing.T) {
 	const secret = "s3cret"
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_REDIS_URL": "http://:" + secret + "@localhost:6380"})
 
-	_, err := Load()
+	_, err := Load(os.Getenv)
 	if err == nil || !strings.Contains(err.Error(), "RATE_LIMIT_REDIS_URL is invalid") {
 		t.Fatalf("err = %v, want RATE_LIMIT_REDIS_URL is invalid", err)
 	}
@@ -525,7 +523,7 @@ func TestLoadRejectsRateLimitsInTheCacheRedis(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			setEnv(t, map[string]string{"DATABASE_URL": validURL, "REDIS_URL": tt.cache, "RATE_LIMIT_REDIS_URL": tt.limits, "RATE_LIMIT_KEY_SECRET": testKeySecret})
-			_, err := Load()
+			_, err := Load(os.Getenv)
 			if gotErr := err != nil && strings.Contains(err.Error(), "different Redis server"); gotErr != tt.wantErr {
 				t.Errorf("err = %v, want an error: %v", err, tt.wantErr)
 			}
@@ -535,7 +533,7 @@ func TestLoadRejectsRateLimitsInTheCacheRedis(t *testing.T) {
 
 func TestLoadAuthDefaults(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -582,7 +580,7 @@ func TestLoadRejectsBadAuthSettings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tt.env["DATABASE_URL"] = validURL
 			setEnv(t, tt.env)
-			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("err = %v, want one containing %q", err, tt.want)
 			}
 		})
@@ -592,7 +590,7 @@ func TestLoadRejectsBadAuthSettings(t *testing.T) {
 // The secret decodes to its bytes, and is never repeated in an error.
 func TestLoadKeySecret(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_KEY_SECRET": testKeySecret})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -602,7 +600,7 @@ func TestLoadKeySecret(t *testing.T) {
 
 	const short = "c2VjcmV0LXZhbHVl" // "secret-value", too short
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "RATE_LIMIT_KEY_SECRET": short})
-	_, err = Load()
+	_, err = Load(os.Getenv)
 	if err == nil || strings.Contains(err.Error(), short) || strings.Contains(err.Error(), "secret-value") {
 		t.Errorf("err = %v, want an error that doesn't repeat the secret", err)
 	}
@@ -627,7 +625,7 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": tt.env, "SESSION_TOKEN_SECRET": tt.secret,
 				"PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
-			cfg, err := Load()
+			cfg, err := Load(os.Getenv)
 			switch {
 			case tt.wantErr != "":
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -652,10 +650,10 @@ func TestLoadSessionTokenSecret(t *testing.T) {
 func TestLoadWorker(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production", "REDIS_URL": "redis://localhost:6379/0",
 		"PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SESSION_TOKEN_SECRET is required") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "SESSION_TOKEN_SECRET is required") {
 		t.Fatalf("Load: %v, want the API's secret required (else this test proves nothing)", err)
 	}
-	cfg, err := LoadWorker()
+	cfg, err := LoadWorker(os.Getenv)
 	if err != nil {
 		t.Fatalf("LoadWorker: %v", err)
 	}
@@ -671,7 +669,7 @@ func TestLoadWorker(t *testing.T) {
 	}
 	// In production the provider is required, as for the API.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production"})
-	_, err = LoadWorker()
+	_, err = LoadWorker(os.Getenv)
 	for _, want := range []string{"PAYMENT_PROVIDER_URL is required in production", "PAYMENT_PROVIDER_API_KEY is required in production"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("production worker without the provider: %v; want %q", err, want)
@@ -679,12 +677,12 @@ func TestLoadWorker(t *testing.T) {
 	}
 
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "SESSION_CLEANUP_INTERVAL": "15m"})
-	if cfg, err := LoadWorker(); err != nil || cfg.SessionCleanupInterval != 15*time.Minute {
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.SessionCleanupInterval != 15*time.Minute {
 		t.Errorf("SESSION_CLEANUP_INTERVAL=15m: %s, %v; want 15m", cfg.SessionCleanupInterval, err)
 	}
 	for _, raw := range []string{"30s", "25h", "0", "-1h", "hourly"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "SESSION_CLEANUP_INTERVAL": raw})
-		if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "SESSION_CLEANUP_INTERVAL") {
+		if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "SESSION_CLEANUP_INTERVAL") {
 			t.Errorf("SESSION_CLEANUP_INTERVAL=%s: %v, want refused", raw, err)
 		}
 	}
@@ -692,11 +690,11 @@ func TestLoadWorker(t *testing.T) {
 	// Outside production: fakepay on this machine, the key optional (the
 	// refunds job is then off), but required with a URL set.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	if cfg, err := LoadWorker(); err != nil || cfg.ProviderURL != "http://localhost:8090" || cfg.ProviderAPIKey != "" {
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.ProviderURL != "http://localhost:8090" || cfg.ProviderAPIKey != "" {
 		t.Errorf("development defaults: %+v, %v; want fakepay on this machine, no key", cfg, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "http://pay.test"})
-	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
+	if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
 		t.Errorf("a URL without its key: %v; want refused", err)
 	}
 
@@ -704,13 +702,13 @@ func TestLoadWorker(t *testing.T) {
 	// at most the longest (equal is fine); reported together.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "30s", "REFUND_RETRY_MIN": "10s",
 		"REFUND_RETRY_MAX": "10s", "REFUND_ALERT_AFTER": "1h"})
-	if cfg, err := LoadWorker(); err != nil || cfg.PaymentExpiryGrace != 30*time.Second || cfg.RefundRetryMin != 10*time.Second ||
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.PaymentExpiryGrace != 30*time.Second || cfg.RefundRetryMin != 10*time.Second ||
 		cfg.RefundRetryMax != 10*time.Second || cfg.RefundAlertAfter != time.Hour {
 		t.Errorf("refund overrides: %+v, %v", cfg, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "0", "REFUND_RETRY_MIN": "-1m",
 		"REFUND_RETRY_MAX": "soon", "REFUND_ALERT_AFTER": "0s"})
-	_, err = LoadWorker()
+	_, err = LoadWorker(os.Getenv)
 	for _, want := range []string{"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("bad refund settings: %v; want %s reported", err, want)
@@ -722,12 +720,12 @@ func TestLoadWorker(t *testing.T) {
 	// 1h. Reported together.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "7s", "REFUND_RETRY_MAX": "168h",
 		"REFUND_ALERT_AFTER": "720h", "PAYMENT_EXPIRY_GRACE": "1h"})
-	if _, err := LoadWorker(); err != nil {
+	if _, err := LoadWorker(os.Getenv); err != nil {
 		t.Errorf("settings at their bounds: %v; want accepted", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "6999ms", "REFUND_RETRY_MAX": "169h",
 		"REFUND_ALERT_AFTER": "721h", "PAYMENT_EXPIRY_GRACE": "61m"})
-	_, err = LoadWorker()
+	_, err = LoadWorker(os.Getenv)
 	for _, want := range []string{"REFUND_RETRY_MIN must be between 7s", "REFUND_RETRY_MAX must be at most 168h0m0s",
 		"REFUND_ALERT_AFTER must be at most 720h0m0s", "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -735,16 +733,16 @@ func TestLoadWorker(t *testing.T) {
 		}
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "25h", "REFUND_RETRY_MAX": "48h"})
-	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN must be between") {
+	if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN must be between") {
 		t.Errorf("a shortest wait over 24h: %v; want refused", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "REFUND_RETRY_MIN": "2h", "REFUND_RETRY_MAX": "1h"})
-	if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN (2h0m0s) must not be longer than REFUND_RETRY_MAX (1h0m0s)") {
+	if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "REFUND_RETRY_MIN (2h0m0s) must not be longer than REFUND_RETRY_MAX (1h0m0s)") {
 		t.Errorf("min over max: %v; want refused", err)
 	}
 
 	setEnv(t, map[string]string{"ENV": "staging", "REDIS_URL": "not a url", "LOG_LEVEL": "loud"})
-	_, err = LoadWorker()
+	_, err = LoadWorker(os.Getenv)
 	for _, want := range []string{"ENV must be", "DATABASE_URL is required", "REDIS_URL is invalid", "LOG_LEVEL must be"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("LoadWorker err %v, want it to report %q", err, want)
@@ -758,7 +756,7 @@ func TestLoadWorker(t *testing.T) {
 // together.
 func TestLoadPayments(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	want := PaymentsConfig{ProviderURL: "http://localhost:8090", ProviderTimeout: 5 * time.Second, HoldExtension: 5 * time.Minute, HoldMaxLifetime: 30 * time.Minute, MaxAttemptsPerHold: 3, MaxRowsPerHold: 10, ExpiryGrace: 2 * time.Minute}
 	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Fatalf("defaults: %+v, %v; want %+v", cfg.Payments, err, want)
@@ -767,7 +765,7 @@ func TestLoadPayments(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example/", "PAYMENT_PROVIDER_API_KEY": "k",
 		"HOLD_PAYMENT_EXTENSION": "1m", "HOLD_MAX_LIFETIME": "2h", "PAYMENT_MAX_ATTEMPTS_PER_HOLD": "20", "PAYMENT_MAX_ROWS_PER_HOLD": "25",
 		"PAYMENT_EXPIRY_GRACE": "45s"})
-	cfg, err = Load()
+	cfg, err = Load(os.Getenv)
 	want = PaymentsConfig{ProviderURL: "https://pay.example", ProviderAPIKey: "k", WebhookSecret: []byte("0123456789abcdef0123456789abcdef"), ProviderTimeout: 5 * time.Second, HoldExtension: time.Minute, HoldMaxLifetime: 2 * time.Hour, MaxAttemptsPerHold: 20, MaxRowsPerHold: 25, ExpiryGrace: 45 * time.Second}
 	if err != nil || !reflect.DeepEqual(cfg.Payments, want) {
 		t.Errorf("the bounds: %+v, %v; want %+v", cfg.Payments, err, want)
@@ -775,7 +773,7 @@ func TestLoadPayments(t *testing.T) {
 
 	// HOLD_MAX_LIFETIME's default follows a longer HOLD_DURATION.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "HOLD_DURATION": "1h"})
-	if cfg, err := Load(); err != nil || cfg.Payments.HoldMaxLifetime != time.Hour {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Payments.HoldMaxLifetime != time.Hour {
 		t.Errorf("HOLD_DURATION=1h alone: max lifetime %s, %v; want 1h", cfg.Payments.HoldMaxLifetime, err)
 	}
 
@@ -784,7 +782,7 @@ func TestLoadPayments(t *testing.T) {
 	// repeating it. Around it, they are trimmed (last review, item 3).
 	for _, key := range []string{"k-sec\rret", "k-sec\nret", "k-sec\r\nret", "k-sec\x7fret"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
-		_, err := Load()
+		_, err := Load(os.Getenv)
 		if err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY contains characters not allowed in an HTTP header") {
 			t.Errorf("key %q: %v; want refused", key, err)
 		} else if strings.Contains(err.Error(), "k-sec") {
@@ -794,16 +792,16 @@ func TestLoadPayments(t *testing.T) {
 	// Trimmed like FAKEPAY_API_KEY: a leading space, a trailing line ending.
 	for _, key := range []string{" k-secret", "k-secret\r", "\tk-secret\r\n"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": key})
-		if cfg, err := Load(); err != nil || cfg.Payments.ProviderAPIKey != "k-secret" {
+		if cfg, err := Load(os.Getenv); err != nil || cfg.Payments.ProviderAPIKey != "k-secret" {
 			t.Errorf("key %q: %v, trimmed to %q; want k-secret", key, err, cfg.Payments.ProviderAPIKey)
 		}
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "   "})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required when PAYMENT_PROVIDER_URL is set") {
 		t.Errorf("a key of spaces only: %v; want required (it is empty)", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_WEBHOOK_SECRET": testKeySecret, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k with spaces\tand a tab"})
-	if _, err := Load(); err != nil {
+	if _, err := Load(os.Getenv); err != nil {
 		t.Errorf("a key with a space and a tab (valid in a header): %v; want accepted", err)
 	}
 
@@ -813,11 +811,11 @@ func TestLoadPayments(t *testing.T) {
 	// elsewhere. Never repeated in an error.
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_PROVIDER_URL": "https://pay.example", "PAYMENT_PROVIDER_API_KEY": "k",
 		"PAYMENT_WEBHOOK_SECRET": " MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\r\n"}) // unpadded, spaced
-	if cfg, err := Load(); err != nil || string(cfg.Payments.WebhookSecret) != "0123456789abcdef0123456789abcdef" {
+	if cfg, err := Load(os.Getenv); err != nil || string(cfg.Payments.WebhookSecret) != "0123456789abcdef0123456789abcdef" {
 		t.Errorf("an unpadded, spaced secret: %q, %v; want decoded", cfg.Payments.WebhookSecret, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	if cfg, err := Load(); err != nil || cfg.Payments.WebhookSecret != nil {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Payments.WebhookSecret != nil {
 		t.Errorf("no secret with the default URL: %q, %v; want allowed, empty", cfg.Payments.WebhookSecret, err)
 	}
 	for _, tc := range []struct {
@@ -831,7 +829,7 @@ func TestLoadPayments(t *testing.T) {
 	} {
 		tc.vars["DATABASE_URL"] = validURL
 		setEnv(t, tc.vars)
-		_, err := Load()
+		_, err := Load(os.Getenv)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: %v; want %q", tc.vars, err, tc.want)
 		} else if s := tc.vars["PAYMENT_WEBHOOK_SECRET"]; s != "" && strings.Contains(err.Error(), s) {
@@ -840,7 +838,7 @@ func TestLoadPayments(t *testing.T) {
 	}
 
 	setEnv(t, map[string]string{"ENV": "production", "DATABASE_URL": validURL})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_URL is required in production") ||
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "PAYMENT_PROVIDER_URL is required in production") ||
 		!strings.Contains(err.Error(), "PAYMENT_PROVIDER_API_KEY is required in production") {
 		t.Errorf("production without them: %v; want both required", err)
 	}
@@ -874,7 +872,7 @@ func TestLoadPayments(t *testing.T) {
 	} {
 		tc.vars["DATABASE_URL"] = validURL
 		setEnv(t, tc.vars)
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: %v; want %q", tc.vars, err, tc.want)
 		}
 	}
@@ -891,7 +889,7 @@ func TestLoadPayments(t *testing.T) {
 	} {
 		tc.vars["DATABASE_URL"] = validURL
 		setEnv(t, tc.vars)
-		_, err := Load()
+		_, err := Load(os.Getenv)
 		for _, want := range tc.want {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("%v: %v; want %q among them", tc.vars, err, want)
@@ -904,7 +902,7 @@ func TestLoadPayments(t *testing.T) {
 // WEBHOOK_MAX_CONCURRENT, one number for both (closing the webhook work).
 func TestLoadDBMaxConns(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL})
-	cfg, err := Load()
+	cfg, err := Load(os.Getenv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -912,20 +910,20 @@ func TestLoadDBMaxConns(t *testing.T) {
 		t.Errorf("defaults: DB_MAX_CONNS %d, pool %d/%d; want 10, max 10, min 2", cfg.DBMaxConns, o.MaxConns, o.MinConns)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "40", "WEBHOOK_MAX_CONCURRENT": "39"})
-	if cfg, err := Load(); err != nil || cfg.PoolOptions().MaxConns != 40 {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.PoolOptions().MaxConns != 40 {
 		t.Errorf("DB_MAX_CONNS=40 with 39 webhook slots: %v; want accepted, a pool of 40", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "2", "WEBHOOK_MAX_CONCURRENT": "1"})
-	if cfg, err := Load(); err != nil || cfg.PoolOptions().MaxConns != 2 || cfg.PoolOptions().MinConns != 2 {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.PoolOptions().MaxConns != 2 || cfg.PoolOptions().MinConns != 2 {
 		t.Errorf("DB_MAX_CONNS=2: %v; want accepted, max 2, min 2", err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": "4", "WEBHOOK_MAX_CONCURRENT": "4"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT must be below DB_MAX_CONNS (4)") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "WEBHOOK_MAX_CONCURRENT must be below DB_MAX_CONNS (4)") {
 		t.Errorf("4 webhook slots, DB_MAX_CONNS=4: %v; want refused against the pool's own setting", err)
 	}
 	for _, bad := range []string{"0", "1001", "ten"} {
 		setEnv(t, map[string]string{"DATABASE_URL": validURL, "DB_MAX_CONNS": bad})
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_MAX_CONNS") {
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "DB_MAX_CONNS") {
 			t.Errorf("DB_MAX_CONNS=%s: %v; want it refused", bad, err)
 		}
 	}
@@ -935,11 +933,11 @@ func TestLoadDBMaxConns(t *testing.T) {
 // step 5 fixes, item 4); 1h itself is fine.
 func TestLoadPaymentExpiryGraceBound(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "1h"})
-	if cfg, err := Load(); err != nil || cfg.Payments.ExpiryGrace != time.Hour {
+	if cfg, err := Load(os.Getenv); err != nil || cfg.Payments.ExpiryGrace != time.Hour {
 		t.Errorf("1h: %v, %v; want accepted", cfg.Payments.ExpiryGrace, err)
 	}
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "1h1s"})
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s") {
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s") {
 		t.Errorf("1h1s: %v; want refused", err)
 	}
 }

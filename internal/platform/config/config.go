@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -390,23 +389,24 @@ const (
 	maxSessionCleanupInterval = 24 * time.Hour
 )
 
-// LoadWorker reads the worker's configuration from environment variables:
+// LoadWorker reads the worker's configuration through getenv (as Load does):
 // ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, PAYMENT_PROVIDER_URL and
 // PAYMENT_PROVIDER_API_KEY, and PAYMENT_EXPIRY_GRACE, checked as Load
 // checks them, and the worker's own SESSION_CLEANUP_INTERVAL and
 // REFUND_* settings. Every problem is reported together.
-func LoadWorker() (WorkerConfig, error) {
+func LoadWorker(getenv func(string) string) (WorkerConfig, error) {
+	src := source(getenv)
 	var errs []error
-	cfg := loadShared(&errs)
-	cfg.SessionCleanupInterval = getDuration(&errs, "SESSION_CLEANUP_INTERVAL", "1h")
+	cfg := loadShared(src, &errs)
+	cfg.SessionCleanupInterval = src.duration(&errs, "SESSION_CLEANUP_INTERVAL", "1h")
 	if d := cfg.SessionCleanupInterval; d != 0 && (d < minSessionCleanupInterval || d > maxSessionCleanupInterval) {
 		errs = append(errs, fmt.Errorf("SESSION_CLEANUP_INTERVAL must be between %s and %s, got %s",
 			minSessionCleanupInterval, maxSessionCleanupInterval, d))
 	}
-	cfg.ProviderURL, cfg.ProviderAPIKey, _ = loadProvider(&errs, cfg.Env)
-	cfg.PaymentExpiryGrace = getDuration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
-	cfg.RefundRetryMin = getDuration(&errs, "REFUND_RETRY_MIN", "1m")
-	cfg.RefundRetryMax = getDuration(&errs, "REFUND_RETRY_MAX", "1h")
+	cfg.ProviderURL, cfg.ProviderAPIKey, _ = loadProvider(src, &errs, cfg.Env)
+	cfg.PaymentExpiryGrace = src.duration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
+	cfg.RefundRetryMin = src.duration(&errs, "REFUND_RETRY_MIN", "1m")
+	cfg.RefundRetryMax = src.duration(&errs, "REFUND_RETRY_MAX", "1h")
 	checkPaymentExpiryGrace(&errs, cfg.PaymentExpiryGrace)
 	// Separate checks, so every problem is reported together.
 	if d := cfg.RefundRetryMin; d != 0 && (d < minRefundRetry || d > maxRefundRetryMin) {
@@ -419,7 +419,7 @@ func LoadWorker() (WorkerConfig, error) {
 	if lo, hi := cfg.RefundRetryMin, cfg.RefundRetryMax; lo > 0 && hi > 0 && lo > hi {
 		errs = append(errs, fmt.Errorf("REFUND_RETRY_MIN (%s) must not be longer than REFUND_RETRY_MAX (%s)", lo, hi))
 	}
-	cfg.RefundAlertAfter = getDuration(&errs, "REFUND_ALERT_AFTER", "24h")
+	cfg.RefundAlertAfter = src.duration(&errs, "REFUND_ALERT_AFTER", "24h")
 	if d := cfg.RefundAlertAfter; d > maxRefundAlertAfter {
 		errs = append(errs, fmt.Errorf("REFUND_ALERT_AFTER must be at most %s, got %s", maxRefundAlertAfter, d))
 	}
@@ -430,11 +430,11 @@ func LoadWorker() (WorkerConfig, error) {
 }
 
 // loadShared reads the settings both the API and the worker use.
-func loadShared(errs *[]error) WorkerConfig {
+func loadShared(src source, errs *[]error) WorkerConfig {
 	cfg := WorkerConfig{
-		Env:         getEnv("ENV", "development"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
-		RedisURL:    os.Getenv("REDIS_URL"),
+		Env:         src.env("ENV", "development"),
+		DatabaseURL: src("DATABASE_URL"),
+		RedisURL:    src("REDIS_URL"),
 	}
 
 	// ENV: optional, but must be a known value.
@@ -459,7 +459,7 @@ func loadShared(errs *[]error) WorkerConfig {
 	}
 
 	// LOG_LEVEL: optional. Defaults to debug in development, info elsewhere.
-	level, err := parseLogLevel(os.Getenv("LOG_LEVEL"), cfg.Env)
+	level, err := parseLogLevel(src("LOG_LEVEL"), cfg.Env)
 	if err != nil {
 		*errs = append(*errs, err)
 	}
@@ -467,18 +467,15 @@ func loadShared(errs *[]error) WorkerConfig {
 	return cfg
 }
 
-// Addr returns the address for the HTTP server to listen on, e.g. ":8081".
-func (c Config) Addr() string {
-	return fmt.Sprintf(":%d", c.Port)
-}
-
-// Load reads the configuration from environment variables.
+// Load reads the API's configuration through getenv (os.Getenv in main;
+// a map in tests, so each server a test starts has its own settings).
 // Every problem is collected and reported together, so they can all be
 // fixed in one go instead of one restart at a time.
-func Load() (Config, error) {
+func Load(getenv func(string) string) (Config, error) {
+	src := source(getenv)
 	var errs []error
 
-	shared := loadShared(&errs)
+	shared := loadShared(src, &errs)
 	cfg := Config{
 		Env:         shared.Env,
 		DatabaseURL: shared.DatabaseURL,
@@ -488,7 +485,7 @@ func Load() (Config, error) {
 
 	// PORT: optional, must be a valid port number. Defaults to 8081, not the
 	// usual 8080, because 8080 is already taken on the development machine.
-	rawPort := getEnv("PORT", "8081")
+	rawPort := src.env("PORT", "8081")
 	port, err := strconv.Atoi(rawPort)
 	if err != nil || port < 1 || port > 65535 {
 		errs = append(errs, fmt.Errorf("PORT must be a number between 1 and 65535, got %q", rawPort))
@@ -496,7 +493,7 @@ func Load() (Config, error) {
 	cfg.Port = port
 
 	// TRUSTED_PROXIES: optional, comma-separated IPs or CIDR ranges.
-	proxies, err := parseProxies(os.Getenv("TRUSTED_PROXIES"))
+	proxies, err := parseProxies(src("TRUSTED_PROXIES"))
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -504,24 +501,24 @@ func Load() (Config, error) {
 
 	// Rate limits: optional, with defaults meant for a single small server.
 	// Tune them with load tests (Phase 2).
-	cfg.RateLimit.Global = getRule(&errs, "RATE_LIMIT_GLOBAL", "global", "1000/1s")
-	cfg.RateLimit.Anonymous = getRule(&errs, "RATE_LIMIT_ANONYMOUS", "client_anonymous", "600/1m")
+	cfg.RateLimit.Global = src.rule(&errs, "RATE_LIMIT_GLOBAL", "global", "1000/1s")
+	cfg.RateLimit.Anonymous = src.rule(&errs, "RATE_LIMIT_ANONYMOUS", "client_anonymous", "600/1m")
 	// Twice the anonymous limit: logged-in fans are known (agreed, 3.6).
-	cfg.RateLimit.User = getRule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
-	cfg.RateLimit.GlobalConcurrency = getPositiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
-	cfg.DBMaxConns = getPositiveInt(&errs, "DB_MAX_CONNS", int(database.DefaultOptions().MaxConns))
+	cfg.RateLimit.User = src.rule(&errs, "RATE_LIMIT_USER", "client_user", "1200/1m")
+	cfg.RateLimit.GlobalConcurrency = src.positiveInt(&errs, "RATE_LIMIT_GLOBAL_CONCURRENCY", 500)
+	cfg.DBMaxConns = src.positiveInt(&errs, "DB_MAX_CONNS", int(database.DefaultOptions().MaxConns))
 	if cfg.DBMaxConns > maxDBConns {
 		errs = append(errs, fmt.Errorf("DB_MAX_CONNS must be between 1 and %d, got %d", maxDBConns, cfg.DBMaxConns))
 	}
-	cfg.RateLimit.WebhookConcurrency = getPositiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 3)
+	cfg.RateLimit.WebhookConcurrency = src.positiveInt(&errs, "WEBHOOK_MAX_CONCURRENT", 3)
 	// Every event being applied holds one of the API pool's connections
 	// (DB_MAX_CONNS, the pool cmd/api opens with PoolOptions).
 	if n, poolSize := cfg.RateLimit.WebhookConcurrency, cfg.DBMaxConns; n >= poolSize {
 		errs = append(errs, fmt.Errorf("WEBHOOK_MAX_CONCURRENT must be below DB_MAX_CONNS (%d), got %d", poolSize, n))
 	}
-	cfg.RateLimit.MaxKeys = getPositiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
+	cfg.RateLimit.MaxKeys = src.positiveInt(&errs, "RATE_LIMIT_MAX_KEYS", 100_000)
 	// RATE_LIMIT_REDIS_URL: optional, checked like REDIS_URL (never echoed).
-	cfg.RateLimit.RedisURL = os.Getenv("RATE_LIMIT_REDIS_URL")
+	cfg.RateLimit.RedisURL = src("RATE_LIMIT_REDIS_URL")
 	if cfg.RateLimit.RedisURL != "" {
 		limits, err := redis.ParseURL(cfg.RateLimit.RedisURL)
 		if err != nil {
@@ -534,60 +531,60 @@ func Load() (Config, error) {
 		}
 	}
 
-	cfg.RateLimit.Signup = getRule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
-	cfg.RateLimit.Login = getRule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
-	cfg.RateLimit.PasswordChange = getRule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
-	cfg.RateLimit.Holds = getRule(&errs, "RATE_LIMIT_HOLDS", "holds", "20/1m")
-	cfg.RateLimit.Payments = getRule(&errs, "RATE_LIMIT_PAYMENTS", "payments", "10/1m")
-	cfg.RateLimit.Layouts = getRule(&errs, "RATE_LIMIT_LAYOUTS", "layouts", "10/1m")
-	cfg.RateLimit.KeySecret = getSecret(&errs, "RATE_LIMIT_KEY_SECRET",
+	cfg.RateLimit.Signup = src.rule(&errs, "RATE_LIMIT_SIGNUP", "signup", "10/1h")
+	cfg.RateLimit.Login = src.rule(&errs, "RATE_LIMIT_LOGIN", "login", "30/10m")
+	cfg.RateLimit.PasswordChange = src.rule(&errs, "RATE_LIMIT_PASSWORD_CHANGE", "password_change", "20/1h")
+	cfg.RateLimit.Holds = src.rule(&errs, "RATE_LIMIT_HOLDS", "holds", "20/1m")
+	cfg.RateLimit.Payments = src.rule(&errs, "RATE_LIMIT_PAYMENTS", "payments", "10/1m")
+	cfg.RateLimit.Layouts = src.rule(&errs, "RATE_LIMIT_LAYOUTS", "layouts", "10/1m")
+	cfg.RateLimit.KeySecret = src.secret(&errs, "RATE_LIMIT_KEY_SECRET",
 		cfg.RateLimit.RedisURL != "", "when RATE_LIMIT_REDIS_URL is set")
 
 	// Fan auth.
-	cfg.Auth.SessionIdle = getDuration(&errs, "SESSION_IDLE_TIMEOUT", "168h")
-	cfg.Auth.SessionAbsolute = getDuration(&errs, "SESSION_ABSOLUTE_TIMEOUT", "720h")
+	cfg.Auth.SessionIdle = src.duration(&errs, "SESSION_IDLE_TIMEOUT", "168h")
+	cfg.Auth.SessionAbsolute = src.duration(&errs, "SESSION_ABSOLUTE_TIMEOUT", "720h")
 	if cfg.Auth.SessionIdle > 0 && cfg.Auth.SessionIdle <= time.Hour {
 		errs = append(errs, fmt.Errorf("SESSION_IDLE_TIMEOUT must be over 1h (sessions are extended at most once an hour), got %s", cfg.Auth.SessionIdle))
 	}
 	if cfg.Auth.SessionIdle > 0 && cfg.Auth.SessionAbsolute > 0 && cfg.Auth.SessionAbsolute < cfg.Auth.SessionIdle {
 		errs = append(errs, fmt.Errorf("SESSION_ABSOLUTE_TIMEOUT (%s) must be at least SESSION_IDLE_TIMEOUT (%s)", cfg.Auth.SessionAbsolute, cfg.Auth.SessionIdle))
 	}
-	cfg.Auth.PasswordHashConcurrency = getPositiveInt(&errs, "PASSWORD_HASH_CONCURRENCY", runtime.NumCPU())
+	cfg.Auth.PasswordHashConcurrency = src.positiveInt(&errs, "PASSWORD_HASH_CONCURRENCY", runtime.NumCPU())
 	if maxHashes := maxHashesPerCPU * runtime.NumCPU(); cfg.Auth.PasswordHashConcurrency > maxHashes {
 		errs = append(errs, fmt.Errorf("PASSWORD_HASH_CONCURRENCY must be at most %d (%d per CPU; each hash holds 19 MiB), got %d",
 			maxHashes, maxHashesPerCPU, cfg.Auth.PasswordHashConcurrency))
 	}
-	cfg.Auth.LockoutFailures = getPositiveInt(&errs, "LOGIN_LOCKOUT_FAILURES", 5)
-	cfg.Auth.LockoutDuration = getDuration(&errs, "LOGIN_LOCKOUT_DURATION", "15m")
+	cfg.Auth.LockoutFailures = src.positiveInt(&errs, "LOGIN_LOCKOUT_FAILURES", 5)
+	cfg.Auth.LockoutDuration = src.duration(&errs, "LOGIN_LOCKOUT_DURATION", "15m")
 	if cfg.Auth.LockoutDuration > 0 && cfg.Auth.LockoutDuration < time.Second {
 		// Redis counts the window in whole milliseconds, and PEXPIRE 0 would
 		// delete the key: the lockout would silently be off.
 		errs = append(errs, fmt.Errorf("LOGIN_LOCKOUT_DURATION must be at least 1s, got %s", cfg.Auth.LockoutDuration))
 	}
 	// 100 failures per email per 24h: NIST SP 800-63B allows up to 100.
-	cfg.Auth.ChallengeFailures = getPositiveInt(&errs, "LOGIN_CHALLENGE_FAILURES", 100)
-	cfg.Auth.ChallengeWindow = getDuration(&errs, "LOGIN_CHALLENGE_WINDOW", "24h")
+	cfg.Auth.ChallengeFailures = src.positiveInt(&errs, "LOGIN_CHALLENGE_FAILURES", 100)
+	cfg.Auth.ChallengeWindow = src.duration(&errs, "LOGIN_CHALLENGE_WINDOW", "24h")
 	if cfg.Auth.ChallengeWindow > 0 && cfg.Auth.ChallengeWindow < time.Second {
 		// The same reason as LOGIN_LOCKOUT_DURATION: Redis counts whole
 		// milliseconds.
 		errs = append(errs, fmt.Errorf("LOGIN_CHALLENGE_WINDOW must be at least 1s, got %s", cfg.Auth.ChallengeWindow))
 	}
-	cfg.Auth.SessionTokenSecret = getSecret(&errs, "SESSION_TOKEN_SECRET",
+	cfg.Auth.SessionTokenSecret = src.secret(&errs, "SESSION_TOKEN_SECRET",
 		cfg.Env == "production", "in production (ENV=production)")
 
 	// CORS_ALLOWED_ORIGINS: optional, comma-separated. Empty means no
 	// browser page on another origin may read the API's responses.
-	origins, err := parseOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	origins, err := parseOrigins(src("CORS_ALLOWED_ORIGINS"))
 	if err != nil {
 		errs = append(errs, err)
 	}
 	cfg.CORS.AllowedOrigins = origins
 
 	// CORS_MAX_AGE: optional, a duration like "10m".
-	cfg.CORS.MaxAge = getCORSMaxAge(&errs, getEnv("CORS_MAX_AGE", "10m"))
+	cfg.CORS.MaxAge = getCORSMaxAge(&errs, src.env("CORS_MAX_AGE", "10m"))
 
 	// Holds.
-	cfg.Holds.Duration = getDuration(&errs, "HOLD_DURATION", "10m")
+	cfg.Holds.Duration = src.duration(&errs, "HOLD_DURATION", "10m")
 	if d := cfg.Holds.Duration; d != 0 && (d < minHoldDuration || d > maxHoldDuration) {
 		errs = append(errs, fmt.Errorf("HOLD_DURATION must be between %s and %s, got %s", minHoldDuration, maxHoldDuration, d))
 	}
@@ -601,18 +598,18 @@ func Load() (Config, error) {
 	if d := cfg.Holds.Duration; holdDurationValid && d < rushDefault {
 		rushDefault = d
 	}
-	cfg.Holds.RushDuration = getDuration(&errs, "HOLD_DURATION_RUSH", rushDefault.String())
+	cfg.Holds.RushDuration = src.duration(&errs, "HOLD_DURATION_RUSH", rushDefault.String())
 	if d := cfg.Holds.RushDuration; d != 0 && d < minHoldDuration {
 		errs = append(errs, fmt.Errorf("HOLD_DURATION_RUSH must be at least %s, got %s", minHoldDuration, d))
 	} else if d != 0 && holdDurationValid && d > cfg.Holds.Duration {
 		errs = append(errs, fmt.Errorf("HOLD_DURATION_RUSH (%s) must not be longer than HOLD_DURATION (%s)", d, cfg.Holds.Duration))
 	}
-	cfg.Holds.RushRate = getPositiveInt(&errs, "HOLD_RUSH_RATE", 100)
-	cfg.Holds.RushPeriod = getDuration(&errs, "HOLD_RUSH_PERIOD", "1h")
+	cfg.Holds.RushRate = src.positiveInt(&errs, "HOLD_RUSH_RATE", 100)
+	cfg.Holds.RushPeriod = src.duration(&errs, "HOLD_RUSH_PERIOD", "1h")
 	if d := cfg.Holds.RushPeriod; d > maxHoldRushPeriod {
 		errs = append(errs, fmt.Errorf("HOLD_RUSH_PERIOD must be at most %s, got %s", maxHoldRushPeriod, d))
 	}
-	cfg.Holds.SpinLimit = getRule(&errs, "HOLD_SPIN_LIMIT", "hold_spin", "5/1h")
+	cfg.Holds.SpinLimit = src.rule(&errs, "HOLD_SPIN_LIMIT", "hold_spin", "5/1h")
 	// At least a second: Postgres counts the window in whole milliseconds,
 	// and one that rounds down to 0 would count nothing (the limit off).
 	if d := cfg.Holds.SpinLimit.Per; d > 0 && (d < time.Second || d > maxHoldSpinPeriod) {
@@ -625,10 +622,10 @@ func Load() (Config, error) {
 
 	// Payments.
 	var providerURLSet bool
-	cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, providerURLSet = loadProvider(&errs, cfg.Env)
+	cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, providerURLSet = loadProvider(src, &errs, cfg.Env)
 	// The webhook's secret (build step 4), trimmed and decoded like
 	// fakepay's FAKEPAY_SECRET, so the same value works on both sides.
-	if raw := strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")); raw != "" {
+	if raw := strings.TrimSpace(src("PAYMENT_WEBHOOK_SECRET")); raw != "" {
 		secret, err := webhooksig.DecodeSecret(raw)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("PAYMENT_WEBHOOK_SECRET %w (the same value as fakepay's FAKEPAY_SECRET)", err))
@@ -641,7 +638,7 @@ func Load() (Config, error) {
 		errs = append(errs, errors.New("PAYMENT_WEBHOOK_SECRET is required when PAYMENT_PROVIDER_URL is set"))
 	}
 	cfg.Payments.ProviderTimeout = PaymentProviderTimeout
-	cfg.Payments.HoldExtension = getDuration(&errs, "HOLD_PAYMENT_EXTENSION", "5m")
+	cfg.Payments.HoldExtension = src.duration(&errs, "HOLD_PAYMENT_EXTENSION", "5m")
 	// HOLD_MAX_LIFETIME defaults to 30m, or HOLD_DURATION when that is
 	// longer (a valid one only), so a long HOLD_DURATION alone is still a
 	// valid setting.
@@ -649,7 +646,7 @@ func Load() (Config, error) {
 	if holdDurationValid && cfg.Holds.Duration > lifetimeDefault {
 		lifetimeDefault = cfg.Holds.Duration
 	}
-	cfg.Payments.HoldMaxLifetime = getDuration(&errs, "HOLD_MAX_LIFETIME", lifetimeDefault.String())
+	cfg.Payments.HoldMaxLifetime = src.duration(&errs, "HOLD_MAX_LIFETIME", lifetimeDefault.String())
 	if d := cfg.Payments.HoldExtension; d != 0 && d < minHoldPaymentExtension {
 		errs = append(errs, fmt.Errorf("HOLD_PAYMENT_EXTENSION must be at least %s, got %s", minHoldPaymentExtension, d))
 	}
@@ -665,12 +662,12 @@ func Load() (Config, error) {
 			errs = append(errs, fmt.Errorf("HOLD_PAYMENT_EXTENSION (%s) must not be longer than HOLD_MAX_LIFETIME (%s)", cfg.Payments.HoldExtension, d))
 		}
 	}
-	cfg.Payments.MaxAttemptsPerHold = getPositiveInt(&errs, "PAYMENT_MAX_ATTEMPTS_PER_HOLD", 3)
+	cfg.Payments.MaxAttemptsPerHold = src.positiveInt(&errs, "PAYMENT_MAX_ATTEMPTS_PER_HOLD", 3)
 	if n := cfg.Payments.MaxAttemptsPerHold; n > maxPaymentAttempts {
 		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ATTEMPTS_PER_HOLD must be between 1 and %d, got %d", maxPaymentAttempts, n))
 	}
-	cfg.Payments.MaxRowsPerHold = getPositiveInt(&errs, "PAYMENT_MAX_ROWS_PER_HOLD", 10)
-	cfg.Payments.ExpiryGrace = getDuration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
+	cfg.Payments.MaxRowsPerHold = src.positiveInt(&errs, "PAYMENT_MAX_ROWS_PER_HOLD", 10)
+	cfg.Payments.ExpiryGrace = src.duration(&errs, "PAYMENT_EXPIRY_GRACE", defaultPaymentExpiryGrace)
 	checkPaymentExpiryGrace(&errs, cfg.Payments.ExpiryGrace)
 	if n := cfg.Payments.MaxRowsPerHold; n > maxPaymentRows {
 		errs = append(errs, fmt.Errorf("PAYMENT_MAX_ROWS_PER_HOLD must be between 1 and %d, got %d", maxPaymentRows, n))
@@ -679,7 +676,7 @@ func Load() (Config, error) {
 	}
 
 	// REQUEST_TIMEOUT: optional, a duration like "10s".
-	cfg.RequestTimeout = getRequestTimeout(&errs, getEnv("REQUEST_TIMEOUT", "10s"))
+	cfg.RequestTimeout = getRequestTimeout(&errs, src.env("REQUEST_TIMEOUT", "10s"))
 	if min := PaymentProviderTimeout + providerTimeoutMargin; cfg.RequestTimeout > 0 && cfg.RequestTimeout <= min {
 		errs = append(errs, fmt.Errorf("REQUEST_TIMEOUT must be longer than %s (the payment provider's %s timeout plus %s), got %s",
 			min, PaymentProviderTimeout, providerTimeoutMargin, cfg.RequestTimeout))
@@ -695,8 +692,8 @@ func Load() (Config, error) {
 // (PAYMENT_PROVIDER_URL, PAYMENT_PROVIDER_API_KEY), checked the same way
 // for the API and the worker (its refunds job, build step 5). urlSet says
 // whether the URL was set, not defaulted.
-func loadProvider(errs *[]error, env string) (providerURL, apiKey string, urlSet bool) {
-	providerURL = strings.TrimRight(os.Getenv("PAYMENT_PROVIDER_URL"), "/")
+func loadProvider(src source, errs *[]error, env string) (providerURL, apiKey string, urlSet bool) {
+	providerURL = strings.TrimRight(src("PAYMENT_PROVIDER_URL"), "/")
 	urlSet = providerURL != ""
 	if !urlSet {
 		if env == "production" {
@@ -715,7 +712,7 @@ func loadProvider(errs *[]error, env string) (providerURL, apiKey string, urlSet
 	}
 	// Trimmed like fakepay's FAKEPAY_API_KEY (last review, item 3), so a
 	// stray space or line ending around the same key still matches.
-	apiKey = strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER_API_KEY"))
+	apiKey = strings.TrimSpace(src("PAYMENT_PROVIDER_API_KEY"))
 	switch {
 	case apiKey != "" && !httpguts.ValidHeaderFieldValue(apiKey):
 		// It travels in the Authorization header: a line break or another
@@ -848,10 +845,10 @@ func getRequestTimeout(errs *[]error, raw string) time.Duration {
 	return d
 }
 
-// getDuration reads a duration like "15m" or "168h" that must be more
+// duration reads a duration like "15m" or "168h" that must be more
 // than 0, or uses fallback.
-func getDuration(errs *[]error, key, fallback string) time.Duration {
-	raw := getEnv(key, fallback)
+func (src source) duration(errs *[]error, key, fallback string) time.Duration {
+	raw := src.env(key, fallback)
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
 		*errs = append(*errs, fmt.Errorf("%s must be a duration of more than 0, like 15m or 168h, got %q", key, raw))
@@ -860,12 +857,12 @@ func getDuration(errs *[]error, key, fallback string) time.Duration {
 	return d
 }
 
-// getSecret decodes the secret in the variable key (standard base64, at
+// secret decodes the secret in the variable key (standard base64, at
 // least minKeySecretBytes). It is required when required is true; when
 // says when, for the error. Empty and not required gives nil. The value is
 // never repeated in an error: it is a secret.
-func getSecret(errs *[]error, key string, required bool, when string) []byte {
-	raw := os.Getenv(key)
+func (src source) secret(errs *[]error, key string, required bool, when string) []byte {
+	raw := src(key)
 	if raw == "" {
 		if required {
 			*errs = append(*errs, fmt.Errorf("%s is required %s: at least %d random bytes in base64 (see .env.example for a command that makes one)",
@@ -881,9 +878,9 @@ func getSecret(errs *[]error, key string, required bool, when string) []byte {
 	return secret
 }
 
-// getRule reads a rate limit rule, or uses fallback if the variable is unset.
-func getRule(errs *[]error, key, name, fallback string) ratelimit.Rule {
-	raw := getEnv(key, fallback)
+// rule reads a rate limit rule, or uses fallback if the variable is unset.
+func (src source) rule(errs *[]error, key, name, fallback string) ratelimit.Rule {
+	raw := src.env(key, fallback)
 	r, err := ratelimit.ParseRule(name, raw)
 	if err != nil {
 		*errs = append(*errs, fmt.Errorf("%s %w", key, err))
@@ -891,9 +888,9 @@ func getRule(errs *[]error, key, name, fallback string) ratelimit.Rule {
 	return r
 }
 
-// getPositiveInt reads a whole number of at least 1, or uses fallback.
-func getPositiveInt(errs *[]error, key string, fallback int) int {
-	raw := getEnv(key, strconv.Itoa(fallback))
+// positiveInt reads a whole number of at least 1, or uses fallback.
+func (src source) positiveInt(errs *[]error, key string, fallback int) int {
+	raw := src.env(key, strconv.Itoa(fallback))
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 {
 		*errs = append(*errs, fmt.Errorf("%s must be a whole number of at least 1, got %q", key, raw))
@@ -901,8 +898,14 @@ func getPositiveInt(errs *[]error, key string, fallback int) int {
 	return n
 }
 
-func getEnv(key, fallback string) string {
-	if v, ok := os.LookupEnv(key); ok && v != "" {
+// source is where the settings come from: os.Getenv in main, a map in
+// tests (Phase 2 step 2, E2: each server a test starts gets its own
+// settings, and nothing reads or changes the process's environment).
+type source func(string) string
+
+// env returns the variable key, or fallback when it is unset or empty.
+func (src source) env(key, fallback string) string {
+	if v := src(key); v != "" {
 		return v
 	}
 	return fallback

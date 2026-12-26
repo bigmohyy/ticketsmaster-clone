@@ -184,3 +184,133 @@ jobs:
       - name: Service logs
         if: failure()
         run: docker compose logs --tail 200
+
+  # The Postman collection against the real servers (C2, C5): the API and
+  # fakepay built from this commit, started as on a development machine, on a
+  # freshly seeded database. It checks what the Go tests can't: main.go's
+  # wiring, the real HTTP server, and fakepay's signed webhooks reaching the
+  # API. C5: Newman can't read our collection (a folder of YAML files), so
+  # the Postman CLI runs it; it needs no account or API key for local files.
+  postman:
+    name: Postman (the API and fakepay, the whole collection)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgres://mohy:dev@localhost:5433/ticketing?sslmode=disable
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://mohy:dev@localhost:5433/ticketing?sslmode=disable
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Start Postgres and both Redis servers
+        run: |
+          docker compose up -d
+          for _ in $(seq 1 60); do
+            if docker compose exec -T db psql -U mohy -d ticketing -tAc 'select 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker compose exec -T redis redis-cli ping
+          docker compose exec -T redis-limits redis-cli ping
+
+      - name: Migrations and the seed
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.29.0
+          goose -dir db/migrations up
+          goose -dir db/fakepay/migrations -table fakepay_goose_db_version up
+          docker compose exec -T db psql -U mohy -d ticketing -v ON_ERROR_STOP=1 -q < db/seed/dev.sql
+
+      - name: Build the API and fakepay
+        run: |
+          go build -o bin/api ./cmd/api
+          go build -o bin/fakepay ./cmd/fakepay
+
+      # Made-up secrets for this run only, never stored anywhere: random
+      # values, hidden from the log (add-mask), the pairs the API and fakepay
+      # share set to the same value (README, "Running it locally").
+      - name: Throwaway settings
+        run: |
+          key=$(openssl rand -hex 24)
+          webhook=$(openssl rand -base64 32)
+          limits=$(openssl rand -base64 32)
+          sessions=$(openssl rand -base64 32)
+          for v in "$key" "$webhook" "$limits" "$sessions"; do echo "::add-mask::$v"; done
+          {
+            echo "ENV=development"
+            echo "LOG_LEVEL=info"
+            echo "PORT=8081"
+            echo "REDIS_URL=redis://localhost:6379/0"
+            echo "RATE_LIMIT_REDIS_URL=redis://localhost:6380/0"
+            echo "CORS_ALLOWED_ORIGINS=http://localhost:5173"
+            echo "RATE_LIMIT_KEY_SECRET=$limits"
+            echo "SESSION_TOKEN_SECRET=$sessions"
+            echo "PAYMENT_PROVIDER_URL=http://localhost:8090"
+            echo "PAYMENT_PROVIDER_API_KEY=$key"
+            echo "PAYMENT_WEBHOOK_SECRET=$webhook"
+            echo "FAKEPAY_PORT=8090"
+            echo "FAKEPAY_WEBHOOK_URL=http://localhost:8081/api/v1/webhooks/fakepay"
+            echo "FAKEPAY_API_KEY=$key"
+            echo "FAKEPAY_SECRET=$webhook"
+          } >> "$GITHUB_ENV"
+
+      # Both keep running in the background for the rest of the job; their
+      # output goes to files, checked after the run.
+      - name: Start the API and fakepay
+        run: |
+          nohup ./bin/api > api.log 2>&1 &
+          nohup ./bin/fakepay > fakepay.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fs http://localhost:8081/readyz >/dev/null && curl -fs http://localhost:8090/readyz >/dev/null; then
+              curl -s http://localhost:8081/readyz; echo
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=Servers::the API or fakepay didn't become ready in 60 s"
+          tail -50 api.log fakepay.log
+          exit 1
+
+      - name: Install the Postman CLI
+        run: |
+          curl -fsSL https://dl-cli.pstmn.io/install/linux64.sh | sh
+          postman --version
+
+      # The counts go on the run's page as a notice; when an assertion fails,
+      # the CLI's failure list goes there as an error.
+      - name: Run the collection
+        shell: bash
+        run: |
+          set +e
+          postman collection run "postman/collections/Ticketsmaster API" \
+            -e postman/environments/Local.environment.yaml 2>&1 | tee postman-output.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          requests=$(grep -E '^\| +requests \|' postman-output.txt | tr -s ' ' | cut -d'|' -f3,4)
+          assertions=$(grep -E '^\| +assertions \|' postman-output.txt | tr -s ' ' | cut -d'|' -f3,4)
+          echo "::notice title=Postman::requests (run | failed):$requests; assertions (run | failed):$assertions"
+          if [ "$status" -ne 0 ]; then
+            failures=$(sed -n '/failure detail/,$p' postman-output.txt | grep -E '^ *[0-9]+\. ' | head -20 | paste -sd' ')
+            echo "::error title=Postman failures::${failures:-see the log}"
+          fi
+          exit "$status"
+
+      # The servers must have logged no ERROR during the run (the rule of
+      # every full run since step 3): a 4xx is a WARN, an ERROR is a bug.
+      - name: No ERROR in the servers' logs
+        if: always()
+        run: |
+          errors=$(grep -h 'level=ERROR' api.log fakepay.log | head -5 | cut -c1-400 | paste -sd' ' || true)
+          if [ -n "$errors" ]; then
+            echo "::error title=ERROR in the servers' logs::$errors"
+            exit 1
+          fi
+          echo "::notice title=Server logs::no ERROR in the API's or fakepay's log"
+
+      - name: Service logs
+        if: failure()
+        run: |
+          tail -100 api.log fakepay.log || true
+          docker compose logs --tail 100

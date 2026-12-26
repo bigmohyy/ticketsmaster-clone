@@ -223,8 +223,15 @@ func (f *Fan) Payment(t testing.TB, paymentID int64) Payment {
 // arrived), failing after waitTimeout.
 func (f *Fan) WaitForPayment(t testing.TB, paymentID int64, status string) Payment {
 	t.Helper()
+	return f.WaitForPaymentWithin(t, paymentID, status, waitTimeout)
+}
+
+// WaitForPaymentWithin is WaitForPayment with another timeout, for a
+// status a worker job sets (its wake-ups are up to 30 s apart).
+func (f *Fan) WaitForPaymentWithin(t testing.TB, paymentID int64, status string, timeout time.Duration) Payment {
+	t.Helper()
 	var p Payment
-	Eventually(t, waitTimeout, func() bool {
+	Eventually(t, timeout, func() bool {
 		p = f.Payment(t, paymentID)
 		return p.Status == status
 	}, "payment %d to be %s", paymentID, status)
@@ -284,7 +291,13 @@ func (fp *Fakepay) Refund(t testing.TB, sessionID string) {
 // WebhookSignature signs body as fakepay does, for a test sending its own
 // webhook (header webhooksig.Header).
 func (env *Env) WebhookSignature(body []byte) string {
-	return webhooksig.Sign(env.webhookKey, time.Now(), body)
+	return env.WebhookSignatureAt(body, time.Now())
+}
+
+// WebhookSignatureAt signs body as fakepay would have at the time at (for
+// a signature too old to be accepted).
+func (env *Env) WebhookSignatureAt(body []byte, at time.Time) string {
+	return webhooksig.Sign(env.webhookKey, at, body)
 }
 
 // ExpireHoldNow moves the hold's expiry, and the end of its pending
@@ -308,6 +321,48 @@ func (env *Env) ExpireHoldNow(t testing.TB, holdID int64) {
 		WHERE hold_id = $1 AND payment_status = 'pending' AND session_expires_at IS NOT NULL`, holdID); err != nil {
 		t.Fatalf("end hold %d's checkout session: %v", holdID, err)
 	}
+}
+
+// SeatStatus returns the status the public seat map (the section detail)
+// shows for the seat of the ticket: available, presale, not_yet_on_sale or
+// unavailable (sold, held, ...).
+func (env *Env) SeatStatus(t testing.TB, ticketID int64) string {
+	t.Helper()
+	var eventID, sectionID, seatID int64
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := env.DB.QueryRow(ctx, `SELECT t.event_id, s.section_id, s.seat_id
+		FROM tickets t JOIN seats s ON s.seat_id = t.seat_id WHERE t.ticket_id = $1`, ticketID).Scan(&eventID, &sectionID, &seatID)
+	if err != nil {
+		t.Fatalf("find ticket %d's seat: %v", ticketID, err)
+	}
+	var section struct {
+		Seats []struct {
+			SeatID int64  `json:"seat_id"`
+			Status string `json:"status"`
+		} `json:"seats"`
+	}
+	env.Anonymous().Get(t, fmt.Sprintf("/api/v1/events/%d/sections/%d", eventID, sectionID)).Expect(t, 200).JSON(t, &section)
+	for _, s := range section.Seats {
+		if s.SeatID == seatID {
+			return s.Status
+		}
+	}
+	t.Fatalf("seat %d isn't in section %d's seat map", seatID, sectionID)
+	return ""
+}
+
+// Count runs a query returning one number (SELECT count(*) ...) on this
+// environment's database.
+func (env *Env) Count(t testing.TB, query string, args ...any) int64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var n int64
+	if err := env.DB.QueryRow(ctx, query, args...).Scan(&n); err != nil {
+		t.Fatalf("count (%s): %v", query, err)
+	}
+	return n
 }
 
 // Eventually checks cond every 50 ms until it is true, failing the test

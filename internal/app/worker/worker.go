@@ -316,8 +316,8 @@ type refunder interface {
 // then failed, so the counts are never lost; each refund's own outcome is
 // logged by the refunder. A run whose claims failed (the database) or
 // that was stopped returns the error (logged at ERROR by the runner, at
-// Info for the shutdown) and retries in refundsRetry. A failing overdue
-// check is logged (throttled through overdueFailures: one line per 10 s
+// Info for the shutdown) and retries in refundsRetry; so does a run
+// stopped during the overdue check. A failing overdue check is logged (throttled through overdueFailures: one line per 10 s
 // while the database is down, follow-up 2 of build step 5, item 4) and
 // doesn't stop the refunds.
 func runRefunds(ctx context.Context, r refunder, overdueFailures *logging.Throttled) (time.Duration, error) {
@@ -332,6 +332,14 @@ func runRefunds(ctx context.Context, r refunder, overdueFailures *logging.Thrott
 		return refundsRetry, err
 	}
 	if err := r.CheckOverdue(ctx); err != nil {
+		if ctx.Err() != nil {
+			// The run was stopped (the shutdown, or its deadline) during
+			// the check: not a failing check. Returned like any stopped
+			// run, for the runner to log (Info for the shutdown). Found by
+			// the end-to-end tests (Phase 2 step 2c): a stop right as the
+			// job started logged an ERROR.
+			return refundsRetry, err
+		}
 		overdueFailures.Error(ctx, "refunds: checking for overdue refunds failed", "job", "refunds", "error", err)
 	}
 	wait, ok, err := r.NextRefund(ctx)

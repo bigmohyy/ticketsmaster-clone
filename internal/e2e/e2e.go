@@ -79,6 +79,12 @@ type Env struct {
 	// DB is a pool on this environment's database, for checks a test can't
 	// make through the API (and ExpireHoldNow).
 	DB *pgxpool.Pool
+	// CacheRedisURL and LimitsRedisURL are this environment's leased
+	// databases on the cache Redis and redis-limits ("" when REDIS_URL or
+	// RATE_LIMIT_REDIS_URL is unset), for a test checking what the API
+	// stored there.
+	CacheRedisURL  string
+	LimitsRedisURL string
 
 	t         *testing.T
 	settings  map[string]string
@@ -196,6 +202,7 @@ func newEnv(t *testing.T, overrides []Settings) *Env {
 	if err != nil {
 		t.Fatalf("e2e Redis: %v", err)
 	}
+	env.CacheRedisURL, env.LimitsRedisURL = env.redis.cacheURL, env.redis.limitsURL
 	env.DB, err = pgxpool.New(ctx, db.url)
 	if err != nil {
 		t.Fatalf("e2e database pool: %v", err)

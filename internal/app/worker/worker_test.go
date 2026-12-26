@@ -332,6 +332,27 @@ func TestRunRefunds(t *testing.T) {
 	}
 }
 
+// A run stopped during the overdue check (the shutdown) returns the error
+// for the runner, which logs a stop at Info, instead of logging a failing
+// check at ERROR; it doesn't look up the next refund. Found by the
+// end-to-end tests (Phase 2 step 2c).
+func TestRunRefundsStoppedDuringTheOverdueCheck(t *testing.T) {
+	logs := captureLogs(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := fakeRefunder{overdueErr: fmt.Errorf("overdue refunds: %w", context.Canceled)}
+	wait, err := runRefunds(ctx, &f, logging.NewThrottled(logging.ThrottleEvery, time.Now))
+	if !errors.Is(err, context.Canceled) || wait != refundsRetry {
+		t.Errorf("runRefunds = %v, %v; want %v, context.Canceled", wait, err, refundsRetry)
+	}
+	if f.nextCalls != 0 {
+		t.Errorf("NextRefund called %d times after the stop, want 0", f.nextCalls)
+	}
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("logged an ERROR for a stop: %q", logs)
+	}
+}
+
 // A failing overdue check is logged through the throttle (follow-up 2 of
 // build step 5, item 4): runs one after another during an outage log one
 // ERROR per 10 s, not one per run; after the 10 s, the next failure is

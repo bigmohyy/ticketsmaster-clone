@@ -1,0 +1,81 @@
+# CI (docs/api-design.md, "Phase 2 design", step 1). GitHub runs this file on
+# its own Linux machines ("runners"): a fresh machine per job, the code
+# checked out, then the steps below, in order. A failing step stops its job
+# and marks the commit with a red cross.
+name: CI
+
+on:
+  # Every push, on any branch (C1, C7: we push to main; the ci-setup branch
+  # exists only while this workflow is being built, C8).
+  push:
+  pull_request:
+  # The "Run workflow" button on the Actions tab.
+  workflow_dispatch:
+
+# A newer push cancels a run still going for the same branch: its result
+# would be about code that is already out of date.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# The workflow only reads the repository.
+permissions:
+  contents: read
+
+jobs:
+  # The fast checks (C2): no database, a few minutes, so a formatting or
+  # build mistake is reported long before the full suite would be.
+  checks:
+    name: Checks (format, vet, staticcheck, govulncheck, sqlc, unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      # The Go version comes from go.mod; downloaded modules and build
+      # results are cached between runs.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt (every file formatted)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      # C3: real bugs the compiler and vet miss; settings in staticcheck.conf.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+      # C3: known security holes in the standard library or a dependency,
+      # reported only when our code can reach them.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      # The Go code in internal/db (and internal/fakepay/db) is generated from
+      # db/queries by sqlc: regenerate it and fail if anything changed, so a
+      # query edited without regenerating can't reach main.
+      - name: sqlc generated code is up to date
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.29.0 generate
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "sqlc generate changed files: run it and commit the result."
+            git status --porcelain
+            git diff
+            exit 1
+          fi
+
+      # The tests that need no database or Redis (the others skip themselves
+      # without DATABASE_URL / REDIS_URL; the tests job runs them).
+      - name: Unit tests
+        run: go test -count=1 ./...

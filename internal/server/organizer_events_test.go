@@ -119,10 +119,14 @@ func TestOrganizerEventRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if rec := send(http.MethodGet, "/api/v1/organizer/events?when=past", viewerToken, ""); rec.Code != http.StatusOK ||
-		strings.Index(rec.Body.String(), `"event_id":`+strconv.FormatInt(newer, 10)) < 0 ||
-		strings.Index(rec.Body.String(), `"event_id":`+strconv.FormatInt(newer, 10)) > strings.Index(rec.Body.String(), `"event_id":`+strconv.FormatInt(older, 10)) {
-		t.Errorf("past list, latest first: %d %s", rec.Code, rec.Body)
+	if rec := send(http.MethodGet, "/api/v1/organizer/events?when=past", viewerToken, ""); rec.Code != http.StatusOK {
+		t.Errorf("past list: %d %s", rec.Code, rec.Body)
+	} else {
+		body := rec.Body.String()
+		at := func(id int64) int { return strings.Index(body, `"event_id":`+strconv.FormatInt(id, 10)) }
+		if at(newer) < 0 || at(older) < 0 || at(newer) > at(older) {
+			t.Errorf("past list, latest first: %s", body)
+		}
 	}
 
 	// PATCH: null and empty bodies refused; the viewer can't.

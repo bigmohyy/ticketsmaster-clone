@@ -1466,6 +1466,8 @@ GitHub Actions, `.github/workflows/ci.yml`. The repository is public, so runs co
 - **First run:** green, about 1.5 minutes: **160 requests, 769 assertions, 0 failed**, no ERROR in either log.
 - **Each job fails when it should** (checked on a throwaway branch, `ci-check-failures`, deleted afterwards): a Postman assertion changed and a Go test failing on purpose turned all three jobs red; the tests job named `TestCIFailsOnPurpose`, the Postman job the failed assertion and its request. That check found the Postman failure list missing (a `grep` with no match ended the step under `pipefail` before it printed): fixed, and checked again.
 
+**Build step 1d (built 2026-12-26):** the nightly run (03:00 UTC, on `main`; GitHub emails the owner when it fails and pauses the schedule after 60 days without activity in the repository); the CI badge at the top of the README and a CI section (the three jobs, the same checks locally); the roadmap; open-items' unreliable-test rows now "Watch in CI (the nightly runs)". **Step 1 is complete once `ci-setup` is merged into `main`.**
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

@@ -1,5 +1,7 @@
 # Ticketsmaster
 
+[![CI](https://github.com/bigmohyy/ticketsmaster-clone/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bigmohyy/ticketsmaster-clone/actions/workflows/ci.yml)
+
 A ticket-booking backend in Go, in the style of Ticketmaster. It is a learning and portfolio project: the goal is production-quality code and design, with the hard problems of ticketing done properly:
 
 - **No seat is ever sold twice.** Tickets exist before they are sold, one row per seat per event. Claiming them is one conditional update, and every hold change locks rows in a fixed order.
@@ -98,9 +100,26 @@ postman collection run "postman/collections/Ticketsmaster API" -e postman/enviro
 
 The collection's description lists what to reset before each run.
 
+### CI
+
+GitHub Actions runs three jobs on every push and every night ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
+- **Checks:** gofmt, build, `go vet`, [staticcheck](https://staticcheck.dev) (settings in `staticcheck.conf`), [govulncheck](https://go.dev/doc/security/vuln/) (known security holes our code can reach), the sqlc code up to date, no file named for one operating system, and the tests that need no database.
+- **Tests:** Postgres and both Redis servers from `docker-compose.yml`, every migration up, down to an empty database and up again, the seed, then the whole suite under `-race`.
+- **Postman:** the API and fakepay built and started with throwaway secrets, the whole collection run with the Postman CLI, and no ERROR allowed in either server's log.
+
+The same checks locally:
+
+```sh
+gofmt -l .
+go vet ./...
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+```
+
 ## Roadmap
 
 1. **Phase 1:** the core loop and the organizer side (above).
-2. **Phase 2:** CI, a k6 load test proving no seat is sold twice, metrics and tracing.
+2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers, metrics and tracing, a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

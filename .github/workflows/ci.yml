@@ -5,10 +5,18 @@
 name: CI
 
 on:
-  # Every push, on any branch (C1, C7: we push to main; the ci-setup branch
-  # exists only while this workflow is being built, C8).
+  # Every push, on any branch (C1, C7: we push to main and CI reports after
+  # the push; a branch is rare and temporary, C8).
   push:
   pull_request:
+  # Every night at 03:00 UTC, on main (C1): the seed's dates are relative to
+  # today, and some tests fail only now and then (C6), so a night with no
+  # push can still turn red, and the nights build a record of which tests
+  # fail how often. GitHub emails the repository's owner when a scheduled run
+  # fails, and pauses the schedule after 60 days without any activity in the
+  # repository (one click on the Actions tab turns it back on).
+  schedule:
+    - cron: "0 3 * * *"
   # The "Run workflow" button on the Actions tab.
   workflow_dispatch:
 

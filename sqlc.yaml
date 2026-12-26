@@ -5,6 +5,11 @@
 #   docker run --rm -v "${PWD}:/src" -w /src sqlc/sqlc:1.29.0 generate
 #
 # The generated files are committed and never edited by hand.
+#
+# Never name a query file so that its name, cut at the first dot, ends in an
+# operating system or architecture (_windows, _linux, _amd64...): Go builds a
+# generated organizer_windows.sql.go only on Windows (found by CI, Phase 2
+# step 1; the CI checks job refuses such files).
 version: "2"
 sql:
   - engine: postgresql

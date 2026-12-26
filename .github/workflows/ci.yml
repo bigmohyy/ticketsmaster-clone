@@ -47,6 +47,25 @@ jobs:
             exit 1
           fi
 
+      # Go compiles a file whose name ends in an operating system or an
+      # architecture (foo_windows.go, and foo_windows.sql.go too: the name is
+      # cut at its first dot) only there. We have no platform-specific code,
+      # so such a name is a mistake (found by this workflow's first run: the
+      # sale windows' generated queries existed only on Windows). Build tags
+      # (//go:build race) are fine and not checked here.
+      - name: No file named for one platform
+        run: |
+          platforms=$(go tool dist list | tr '/' '\n' | sort -u | paste -sd'|')
+          bad=""
+          for f in $(git ls-files '*.go'); do
+            name=$(basename "$f"); name=${name%%.*}; name=${name%_test}
+            if [[ "$name" =~ _($platforms)$ ]]; then bad="$bad $f"; fi
+          done
+          if [ -n "$bad" ]; then
+            echo "Go builds these files on one platform only, because of their names:$bad"
+            exit 1
+          fi
+
       - name: Build
         run: go build ./...
 

@@ -28,6 +28,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 )
 
 const (
@@ -45,6 +46,9 @@ const (
 func Run(ctx context.Context, env app.Env) error {
 	if env.Listener != nil {
 		defer func() { _ = env.Listener.Close() }() // closed already by Shutdown, unless setup failed
+	}
+	if env.MetricsListener != nil {
+		defer func() { _ = env.MetricsListener.Close() }() // closed already by its server's stop, unless setup failed
 	}
 	if err := env.Check(); err != nil {
 		return err
@@ -81,6 +85,11 @@ func Run(ctx context.Context, env app.Env) error {
 		return err
 	}
 	defer func() { _ = ln.Close() }() // closed already by Shutdown, unless setup failed
+	metricsLn, err := env.ListenMetrics(cfg.MetricsPort)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metricsLn.Close() }() // closed already by its server's stop, unless setup failed
 
 	if err := fp.EnsureEndpoint(ctx, pool, fp.EndpointID, cfg.WebhookURL, cfg.WebhookSecret); err != nil {
 		return err
@@ -88,8 +97,11 @@ func Run(ctx context.Context, env app.Env) error {
 	service := fp.NewService(pool, fp.EndpointID, cfg.PublicURL, cfg.Delivery.RetryWindow)
 	deliverer := fp.NewDeliverer(pool, fp.EndpointID, cfg.Delivery)
 
+	// Its metrics (Phase 2 step 3): the requests it answers, by route, on
+	// its own port, so a load test sees the provider's side too.
+	registry := metrics.NewRegistry()
 	srv := &http.Server{
-		Handler:           fp.NewRouter(service, cfg.APIKey, pool),
+		Handler:           metrics.NewHTTP(registry).Middleware(fp.NewRouter(service, cfg.APIKey, pool)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -118,9 +130,11 @@ func Run(ctx context.Context, env app.Env) error {
 		"poll_interval", cfg.PollInterval.String(), "retry_window", cfg.Delivery.RetryWindow.String(),
 		"retry_base", cfg.Delivery.RetryBase.String(), "retry_max", cfg.Delivery.RetryMax.String(),
 		"delivery_timeout", cfg.Delivery.Timeout.String(), "disable_after", cfg.Delivery.DisableAfter.String())
+	stopMetrics := app.StartMetrics(logger, metricsLn, metrics.Handler(registry))
 	runErr := app.Serve(ctx, logger, srv, ln, shutdownTimeout, env.ReportReady)
 	cancel() // the jobs stop, whether the server stopped or failed
 	wg.Wait()
+	stopMetrics()
 	logger.Info("fakepay stopped")
 	return runErr
 }

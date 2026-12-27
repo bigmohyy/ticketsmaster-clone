@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -45,6 +46,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 )
 
 const (
@@ -85,6 +87,9 @@ const (
 // jobs.RunEvery), and Run returns once every job has. env.Ready is called
 // with "" once the jobs have started.
 func Run(ctx context.Context, env app.Env) error {
+	if env.MetricsListener != nil {
+		defer func() { _ = env.MetricsListener.Close() }() // closed already by its server's stop, unless setup failed
+	}
 	if err := env.Check(); err != nil {
 		return err
 	}
@@ -169,6 +174,16 @@ func Run(ctx context.Context, env app.Env) error {
 	cleaner := auth.NewSessionCleaner(auth.NewRepository(pool), time.Now)
 	orgCleaner := auth.NewOrgSessionCleaner(auth.NewRepository(pool), time.Now)
 
+	// The worker's metrics (step 3), on its own port: the last setup step
+	// that can fail. Stopped after every job has (below), so a scrape
+	// during the shutdown still answers.
+	registry := metrics.NewRegistry()
+	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
+	if err != nil {
+		return err
+	}
+	stopMetrics := app.StartMetrics(logger, metricsLn, metrics.Handler(registry))
+
 	// The jobs.
 	if warmer != nil {
 		wg.Go(func() {
@@ -226,6 +241,7 @@ func Run(ctx context.Context, env app.Env) error {
 	<-ctx.Done()
 	logger.Info("shutdown started, waiting for running jobs")
 	wg.Wait()
+	stopMetrics()
 	logger.Info("worker stopped")
 	return nil
 }

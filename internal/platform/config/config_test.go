@@ -32,6 +32,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
 		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT", "DB_MAX_CONNS",
 		"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER",
+		"METRICS_PORT", "WORKER_METRICS_PORT",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -55,6 +56,58 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.RedisURL != "" {
 		t.Errorf("RedisURL = %q, want empty (no cache) by default", cfg.RedisURL)
+	}
+}
+
+// The metrics ports (step 3): defaults, a value, bad values, and the API's
+// never the same as its public port. The worker has a key of its own.
+func TestLoadMetricsPort(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	if cfg, err := Load(os.Getenv); err != nil || cfg.MetricsPort != 9091 {
+		t.Errorf("default METRICS_PORT: %d, %v; want 9091", cfg.MetricsPort, err)
+	}
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.MetricsPort != 9092 {
+		t.Errorf("default WORKER_METRICS_PORT: %d, %v; want 9092", cfg.MetricsPort, err)
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "METRICS_PORT": "9191", "WORKER_METRICS_PORT": "9192"})
+	if cfg, err := Load(os.Getenv); err != nil || cfg.MetricsPort != 9191 {
+		t.Errorf("METRICS_PORT=9191: %d, %v", cfg.MetricsPort, err)
+	}
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.MetricsPort != 9192 {
+		t.Errorf("WORKER_METRICS_PORT=9192: %d, %v", cfg.MetricsPort, err)
+	}
+	for _, raw := range []string{"0", "65536", "-1", "metrics"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "METRICS_PORT": raw, "WORKER_METRICS_PORT": raw})
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "METRICS_PORT must be a number") {
+			t.Errorf("METRICS_PORT=%s: %v, want refused", raw, err)
+		}
+		if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "WORKER_METRICS_PORT must be a number") {
+			t.Errorf("WORKER_METRICS_PORT=%s: %v, want refused", raw, err)
+		}
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PORT": "9091"})
+	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "METRICS_PORT must differ from PORT") {
+		t.Errorf("PORT equal to the default METRICS_PORT: %v, want refused", err)
+	}
+
+	// The worker's port never equals either of the API's, set or default
+	// (they share .env and a machine); the API's own bad values are left
+	// to the API.
+	for _, vars := range []map[string]string{
+		{"WORKER_METRICS_PORT": "8081"},
+		{"WORKER_METRICS_PORT": "9091"},
+		{"WORKER_METRICS_PORT": "7000", "PORT": "7000"},
+		{"WORKER_METRICS_PORT": "7001", "METRICS_PORT": "7001"},
+	} {
+		vars["DATABASE_URL"] = validURL
+		setEnv(t, vars)
+		if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "WORKER_METRICS_PORT must differ from the API's") {
+			t.Errorf("%v: %v, want refused", vars, err)
+		}
+	}
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PORT": "not-a-port", "METRICS_PORT": "x"})
+	if _, err := LoadWorker(os.Getenv); err != nil {
+		t.Errorf("the API's bad ports: the worker reported %v, want nothing (the API's to report)", err)
 	}
 }
 

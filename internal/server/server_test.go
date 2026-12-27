@@ -28,7 +28,9 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // fakePinger lets tests choose whether the database is reachable.
@@ -1366,3 +1368,80 @@ func TestPaymentsHaveAPerUserLimit(t *testing.T) {
 		t.Errorf("another fan's POST: status %d; want 400, a bucket of their own", rec.Code)
 	}
 }
+
+// metricSeries returns the http_requests_total series of reg with the
+// method, route and status given (0 when none).
+func metricSeries(t *testing.T, reg *prometheus.Registry, method, route, status string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["method"] == method && labels["route"] == route && labels["status"] == status {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// Through the real router (Phase 2 step 3a, review fix 1): a request the
+// per-client limit refuses before routing is counted under the route it
+// was for; a 404 and a 405 under /api/v1 are counted as unmatched, never
+// under their paths.
+func TestMetricsLabelRequestsByRoute(t *testing.T) {
+	deps := testDeps(fakePinger{})
+	reg := prometheus.NewRegistry()
+	deps.Metrics = metrics.NewHTTP(reg)
+	deps.CORS.AllowedOrigins = []string{"http://localhost:5173"}
+	deps.RateLimit.Anonymous = ratelimit.Rule{Name: "client_anonymous", Limit: 3, Per: time.Hour}
+	h := New(deps)
+	send := func(method, path string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Origin", "http://localhost:5173")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := send(http.MethodGet, "/api/v1/no/such/thing"); code != http.StatusNotFound {
+		t.Fatalf("unknown path: %d, want 404", code)
+	}
+	if code := send(http.MethodPut, "/api/v1/holds"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT /holds: %d, want 405", code)
+	}
+	first := send(http.MethodGet, "/api/v1/events/1")
+	if code := send(http.MethodGet, "/api/v1/events/1"); code != http.StatusTooManyRequests {
+		t.Fatalf("4th request: %d, want 429", code)
+	}
+
+	const route = "/api/v1/events/{event_id}"
+	for _, c := range []struct {
+		method, route, status string
+	}{
+		{"GET", unmatchedRouteLabel, "404"},
+		{"PUT", unmatchedRouteLabel, "405"},
+		{"GET", route, strconv.Itoa(first)},
+		{"GET", route, "429"},
+	} {
+		if got := metricSeries(t, reg, c.method, c.route, c.status); got != 1 {
+			t.Errorf("http_requests_total{%s %s %s} = %v, want 1", c.method, c.route, c.status, got)
+		}
+	}
+	if got := metricSeries(t, reg, "GET", "/api/v1/no/such/thing", "404"); got != 0 {
+		t.Errorf("a series under the raw path: %v", got)
+	}
+}
+
+// unmatchedRouteLabel is the metrics package's label for a request no route
+// matched.
+const unmatchedRouteLabel = "unmatched"

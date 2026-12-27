@@ -85,6 +85,9 @@ type Env struct {
 	// stored there.
 	CacheRedisURL  string
 	LimitsRedisURL string
+	// MetricsURLs are each program's metrics server ("api", "worker",
+	// "fakepay": http://127.0.0.1:port/metrics). See Metric.
+	MetricsURLs map[string]string
 
 	t         *testing.T
 	settings  map[string]string
@@ -128,17 +131,21 @@ func Start(t *testing.T, overrides ...Settings) *Env {
 	apiLn, fakepayLn := env.listen(t), env.listen(t)
 	env.APIURL = "http://" + apiLn.Addr().String()
 	env.FakepayURL = "http://" + fakepayLn.Addr().String()
+	metricsLns := map[string]net.Listener{}
+	for _, name := range []string{"api", "worker", "fakepay"} {
+		metricsLns[name] = env.listenMetrics(t, name)
+	}
 	env.fillSettings(overrides)
 	env.Fakepay = &Fakepay{client: env.newClient(env.FakepayURL, ""), apiKey: env.settings["FAKEPAY_API_KEY"]}
 
 	// fakepay first: the API calls it, and it only calls the API later.
-	if err := env.startProgram(ctx, "fakepay", fakepay.Run, fakepayLn); err != nil {
+	if err := env.startProgram(ctx, "fakepay", fakepay.Run, fakepayLn, metricsLns["fakepay"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.startProgram(ctx, "api", api.Run, apiLn); err != nil {
+	if err := env.startProgram(ctx, "api", api.Run, apiLn, metricsLns["api"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.startProgram(ctx, "worker", worker.Run, nil); err != nil {
+	if err := env.startProgram(ctx, "worker", worker.Run, nil, metricsLns["worker"]); err != nil {
 		t.Fatal(err)
 	}
 	return env
@@ -157,10 +164,13 @@ func StartAPIErr(t *testing.T, overrides Settings) error {
 	env.cancel = cancel
 	apiLn := env.listen(t)
 	env.APIURL = "http://" + apiLn.Addr().String()
+	// Its own metrics socket too, so it never tries the default port (a
+	// development API may hold it).
+	metricsLn := env.listenMetrics(t, "api")
 	// fakepay isn't started: the API only calls it when a fan pays.
 	env.FakepayURL = "http://127.0.0.1:9"
 	env.fillSettings([]Settings{overrides})
-	err := env.startProgram(ctx, "api", api.Run, apiLn)
+	err := env.startProgram(ctx, "api", api.Run, apiLn, metricsLn)
 	if err == nil {
 		t.Fatal("the API started; the test expected it to refuse")
 	}
@@ -272,7 +282,7 @@ func (e *startRefusedError) Error() string {
 
 // startProgram runs a program's Run in a goroutine and waits until it
 // reports ready, returns (a *startRefusedError), or startTimeout passes.
-func (env *Env) startProgram(ctx context.Context, name string, run func(context.Context, app.Env) error, ln net.Listener) error {
+func (env *Env) startProgram(ctx context.Context, name string, run func(context.Context, app.Env) error, ln, metricsLn net.Listener) error {
 	ready := make(chan struct{})
 	var readyOnce sync.Once
 	p := &program{name: name, finished: make(chan struct{})}
@@ -284,10 +294,11 @@ func (env *Env) startProgram(ctx context.Context, name string, run func(context.
 	go func() {
 		defer close(p.finished)
 		p.err = run(ctx, app.Env{
-			Getenv:   func(key string) string { return settings[key] },
-			Stdout:   env.logs,
-			Listener: ln,
-			Ready:    func(string) { readyOnce.Do(func() { close(ready) }) },
+			Getenv:          func(key string) string { return settings[key] },
+			Stdout:          env.logs,
+			Listener:        ln,
+			MetricsListener: metricsLn,
+			Ready:           func(string) { readyOnce.Do(func() { close(ready) }) },
 		})
 	}()
 
@@ -415,6 +426,18 @@ func (env *Env) listen(t *testing.T) net.Listener {
 		t.Fatalf("listen: %v", err)
 	}
 	env.listeners = append(env.listeners, ln)
+	return ln
+}
+
+// listenMetrics opens the socket of a program's metrics server and
+// records its URL.
+func (env *Env) listenMetrics(t *testing.T, program string) net.Listener {
+	t.Helper()
+	ln := env.listen(t)
+	if env.MetricsURLs == nil {
+		env.MetricsURLs = map[string]string{}
+	}
+	env.MetricsURLs[program] = "http://" + ln.Addr().String() + "/metrics"
 	return ln
 }
 

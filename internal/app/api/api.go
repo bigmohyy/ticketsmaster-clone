@@ -27,6 +27,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/redisx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/server"
@@ -47,6 +48,9 @@ const shutdownTimeout = 10 * time.Second
 func Run(ctx context.Context, env app.Env) error {
 	if env.Listener != nil {
 		defer func() { _ = env.Listener.Close() }() // closed already by Shutdown, unless setup failed
+	}
+	if env.MetricsListener != nil {
+		defer func() { _ = env.MetricsListener.Close() }() // closed already by its server's stop, unless setup failed
 	}
 	if err := env.Check(); err != nil {
 		return err
@@ -341,8 +345,13 @@ func Run(ctx context.Context, env app.Env) error {
 		return err
 	}
 
+	// The API's metrics (step 3): its own registry, served on the metrics
+	// port (below), never on the public router.
+	registry := metrics.NewRegistry()
+
 	srv := &http.Server{
 		Handler: server.New(server.Deps{
+			Metrics:        metrics.NewHTTP(registry),
 			DB:             pool,
 			Cache:          cachePinger,
 			RateLimitStore: rateLimitStore,
@@ -401,6 +410,15 @@ func Run(ctx context.Context, env app.Env) error {
 	if err != nil {
 		return err
 	}
+	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+	// Stopped once the server has (deferred after Serve returns, before the
+	// pool closes), so a scrape during the shutdown still answers.
+	stopMetrics := app.StartMetrics(logger, metricsLn, metrics.Handler(registry))
+	defer stopMetrics()
 	logger.Info("server starting",
 		"addr", ln.Addr().String(),
 		"log_level", cfg.LogLevel.String(),

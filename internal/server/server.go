@@ -16,6 +16,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/organizer"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 )
 
@@ -39,7 +40,10 @@ var notLimited = append(slices.Clone(healthPaths), webhookPath)
 // Shortcut for dependencies, holding everything the route needs from
 // outside, New fields are added as features arrive (services, auth, ...).
 type Deps struct {
-	DB Pinger
+	// Metrics counts every request by route, method and status (Phase 2
+	// step 3). Optional: nil records nothing (tests that don't look).
+	Metrics *metrics.HTTP
+	DB      Pinger
 	// Cache is checked by /readyz. Optional: leave it nil when Redis isn't
 	// configured. (Never a nil pointer in a non-nil interface: see main.)
 	Cache Pinger
@@ -119,6 +123,11 @@ func New(deps Deps) http.Handler {
 	// chi requires it before any route. Order matters: each one runs inside
 	// the ones above it.
 	r.Use(httpx.RequestID) // first, so everything after can use the ID
+	// Right after: every answer is counted, 429s, timeouts and Recover's
+	// 500s included, under its route pattern.
+	if deps.Metrics != nil {
+		r.Use(deps.Metrics.Middleware)
+	}
 	// Before logging and rate limiting, which both need the client IP.
 	r.Use(httpx.RealIP(deps.TrustedProxies))
 	// One line per request. Health checks are polled every few seconds, so

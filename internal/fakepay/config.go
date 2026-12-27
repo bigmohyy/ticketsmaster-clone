@@ -18,6 +18,9 @@ type Config struct {
 	Env      string
 	LogLevel slog.Level
 	Port     string
+	// MetricsPort is the metrics server's port, /metrics only (Phase 2
+	// step 3) (FAKEPAY_METRICS_PORT, default 9093).
+	MetricsPort string
 	// DatabaseURL is FAKEPAY_DATABASE_URL, else DATABASE_URL (the same
 	// Postgres in development; fakepay's tables are in its own schema).
 	DatabaseURL string
@@ -80,6 +83,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg.Port = get("FAKEPAY_PORT", "8090")
 	if p, err := strconv.Atoi(cfg.Port); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, fmt.Errorf("FAKEPAY_PORT must be a port number, got %q", cfg.Port))
+	}
+	cfg.MetricsPort = get("FAKEPAY_METRICS_PORT", "9093")
+	// Compared as numbers: "08090" is port 8090.
+	if p, err := strconv.Atoi(cfg.MetricsPort); err != nil || p < 1 || p > 65535 {
+		errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must be a port number, got %q", cfg.MetricsPort))
+	} else if own, err := strconv.Atoi(cfg.Port); err == nil && own == p {
+		errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must differ from FAKEPAY_PORT (both %d)", p))
 	}
 	cfg.DatabaseURL = get("FAKEPAY_DATABASE_URL", get("DATABASE_URL", ""))
 	if cfg.DatabaseURL == "" {

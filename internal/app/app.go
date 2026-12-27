@@ -32,8 +32,13 @@ type Env struct {
 	// every address up front: fakepay's webhook URL points to the API and
 	// the API's provider URL to fakepay. Run closes it.
 	Listener net.Listener
+	// MetricsListener, if set, is the socket the program's metrics server
+	// (/metrics, step 3) serves on instead of its configured metrics port;
+	// a test opens it like Listener. Run closes it.
+	MetricsListener net.Listener
 	// Ready, if set, is called once the program is serving: with the
-	// address it serves on, or "" for the worker, which listens on nothing.
+	// address it serves on, or "" for the worker, which serves only its
+	// metrics.
 	Ready func(addr string)
 	// DefaultLogger makes the program's logger slog's default, which every
 	// package logs through. main sets it; tests don't (three servers in one
@@ -62,6 +67,29 @@ func (env Env) Listen(port string) (net.Listener, error) {
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
+	}
+	return ln, nil
+}
+
+// ListenMetrics returns env.MetricsListener when set, otherwise a new
+// listener on port, for the metrics server.
+//
+// It listens on every interface, like the public port: a decision of step
+// 3 (7.3), so a Prometheus in Docker can reach it; METRICS_ADDR, to choose
+// the interface, is checked in build step 3d (open-items).
+func (env Env) ListenMetrics(port string) (net.Listener, error) {
+	return env.listenMetricsOn("", port)
+}
+
+// listenMetricsOn is ListenMetrics on one host ("" for every interface);
+// tests pass 127.0.0.1, which needs no firewall permission.
+func (env Env) listenMetricsOn(host, port string) (net.Listener, error) {
+	if env.MetricsListener != nil {
+		return env.MetricsListener, nil
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, fmt.Errorf("listen for metrics: %w", err)
 	}
 	return ln, nil
 }
@@ -122,4 +150,44 @@ func Serve(ctx context.Context, logger *slog.Logger, srv *http.Server, ln net.Li
 	}
 	logger.Info("server stopped")
 	return nil
+}
+
+// metricsShutdownTimeout bounds the metrics server's stop: a scrape takes
+// milliseconds.
+const metricsShutdownTimeout = 2 * time.Second
+
+// StartMetrics serves handler (the program's /metrics) on ln in the
+// background, on a server of its own: never the public API's router (step
+// 3, M2 A), so no rate limit, Origin check or session is in the way, and
+// the port can stay closed to the internet. It returns stop, which shuts
+// the server down; programs call it after their main work has stopped, so
+// a scrape during the shutdown still answers. A server failure is logged
+// at ERROR: the program keeps running without its metrics.
+func StartMetrics(logger *slog.Logger, ln net.Listener, handler http.Handler) (stop func()) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", handler)
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics server failed; the program goes on without /metrics", "error", err)
+		}
+	}()
+	logger.Info("metrics server starting", "addr", ln.Addr().String())
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+		<-done
+	}
 }

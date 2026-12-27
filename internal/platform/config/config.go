@@ -26,8 +26,11 @@ import (
 
 // Config holds every setting the API needs, already checked.
 type Config struct {
-	Env         string     // "development", "production" or "test"
-	Port        int        // port the HTTP server listens on
+	Env  string // "development", "production" or "test"
+	Port int    // port the HTTP server listens on
+	// MetricsPort is the port of the metrics server, /metrics only (step
+	// 3, M2 A): never the public API's. (METRICS_PORT, default 9091)
+	MetricsPort int
 	DatabaseURL string     // Postgres connection string
 	LogLevel    slog.Level // lowest level that is logged
 	// DBMaxConns is the most connections the API's database pool opens,
@@ -378,6 +381,12 @@ type WorkerConfig struct {
 	// or given up on, is logged at ERROR, hourly (REFUND_ALERT_AFTER,
 	// default 24h).
 	RefundAlertAfter time.Duration
+	// MetricsPort is the worker's metrics server's port (step 3)
+	// (WORKER_METRICS_PORT, default 9092; never the API's PORT or
+	// METRICS_PORT; each worker instance on one machine needs its own).
+	// Only the worker reads it; Load leaves it 0 (the API's is
+	// Config.MetricsPort).
+	MetricsPort int
 }
 
 // The bounds of SESSION_CLEANUP_INTERVAL. Each run's deadline is one
@@ -392,13 +401,25 @@ const (
 // LoadWorker reads the worker's configuration through getenv (as Load does):
 // ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, PAYMENT_PROVIDER_URL and
 // PAYMENT_PROVIDER_API_KEY, and PAYMENT_EXPIRY_GRACE, checked as Load
-// checks them, and the worker's own SESSION_CLEANUP_INTERVAL and
-// REFUND_* settings. Every problem is reported together.
+// checks them, and the worker's own SESSION_CLEANUP_INTERVAL, REFUND_*
+// and WORKER_METRICS_PORT settings (the last compared with the API's PORT
+// and METRICS_PORT, which it reads for that only). Every problem is
+// reported together.
 func LoadWorker(getenv func(string) string) (WorkerConfig, error) {
 	src := source(getenv)
 	var errs []error
 	cfg := loadShared(src, &errs)
 	cfg.SessionCleanupInterval = src.duration(&errs, "SESSION_CLEANUP_INTERVAL", "1h")
+	// The worker's own key: the API and the worker share .env and run on
+	// one machine in development, so it must differ from both of the API's
+	// ports (read here only to compare; their own problems are the API's
+	// to report). Each worker instance on one machine needs its own.
+	cfg.MetricsPort = src.port(&errs, "WORKER_METRICS_PORT", "9092")
+	for _, key := range []struct{ name, fallback string }{{"PORT", "8081"}, {"METRICS_PORT", "9091"}} {
+		if p, err := strconv.Atoi(src.env(key.name, key.fallback)); err == nil && cfg.MetricsPort != 0 && p == cfg.MetricsPort {
+			errs = append(errs, fmt.Errorf("WORKER_METRICS_PORT must differ from the API's %s (both %d)", key.name, p))
+		}
+	}
 	if d := cfg.SessionCleanupInterval; d != 0 && (d < minSessionCleanupInterval || d > maxSessionCleanupInterval) {
 		errs = append(errs, fmt.Errorf("SESSION_CLEANUP_INTERVAL must be between %s and %s, got %s",
 			minSessionCleanupInterval, maxSessionCleanupInterval, d))
@@ -485,12 +506,13 @@ func Load(getenv func(string) string) (Config, error) {
 
 	// PORT: optional, must be a valid port number. Defaults to 8081, not the
 	// usual 8080, because 8080 is already taken on the development machine.
-	rawPort := src.env("PORT", "8081")
-	port, err := strconv.Atoi(rawPort)
-	if err != nil || port < 1 || port > 65535 {
-		errs = append(errs, fmt.Errorf("PORT must be a number between 1 and 65535, got %q", rawPort))
+	cfg.Port = src.port(&errs, "PORT", "8081")
+	// METRICS_PORT: the metrics server's (/metrics, step 3, M2 A), never
+	// the public port. 9091, next to Prometheus's own 9090.
+	cfg.MetricsPort = src.port(&errs, "METRICS_PORT", "9091")
+	if cfg.Port != 0 && cfg.Port == cfg.MetricsPort {
+		errs = append(errs, fmt.Errorf("METRICS_PORT must differ from PORT (both %d): /metrics is never served on the public port", cfg.Port))
 	}
-	cfg.Port = port
 
 	// TRUSTED_PROXIES: optional, comma-separated IPs or CIDR ranges.
 	proxies, err := parseProxies(src("TRUSTED_PROXIES"))
@@ -902,6 +924,18 @@ func (src source) positiveInt(errs *[]error, key string, fallback int) int {
 // tests (Phase 2 step 2, E2: each server a test starts gets its own
 // settings, and nothing reads or changes the process's environment).
 type source func(string) string
+
+// port reads a port number, 1 to 65535, fallback when unset; a bad value
+// is reported and 0 returned.
+func (src source) port(errs *[]error, key, fallback string) int {
+	raw := src.env(key, fallback)
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 1 || port > 65535 {
+		*errs = append(*errs, fmt.Errorf("%s must be a number between 1 and 65535, got %q", key, raw))
+		return 0
+	}
+	return port
+}
 
 // env returns the variable key, or fallback when it is unset or empty.
 func (src source) env(key, fallback string) string {

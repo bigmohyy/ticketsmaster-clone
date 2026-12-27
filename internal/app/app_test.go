@@ -1,12 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -125,4 +127,119 @@ func TestEnvCheck(t *testing.T) {
 	if err := (Env{Getenv: func(string) string { return "" }, Stdout: io.Discard}).Check(); err != nil {
 		t.Errorf("a complete Env: Check() = %v", err)
 	}
+}
+
+// StartMetrics serves the handler at GET /metrics only, and stop shuts the
+// server down: the port then refuses connections.
+func TestStartMetrics(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "http://" + ln.Addr().String()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stop := StartMetrics(logger, ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "up 1\n")
+	}))
+
+	for path, want := range map[string]int{"/metrics": 200, "/": 404, "/api/v1/holds": 404} {
+		resp, err := http.Get(base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s: %d, want %d", path, resp.StatusCode, want)
+		}
+		if want == 200 && string(body) != "up 1\n" {
+			t.Errorf("GET %s: body %q", path, body)
+		}
+	}
+
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop didn't return")
+	}
+	if c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second); err == nil {
+		_ = c.Close()
+		t.Error("the metrics port still accepts connections after stop")
+	}
+}
+
+// ListenMetrics returns the socket a test passed in, else listens on the
+// port. On 127.0.0.1 here (listenMetricsOn), which needs no firewall
+// permission; the program's own call listens on every interface.
+func TestListenMetrics(t *testing.T) {
+	given, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = given.Close() }()
+	got, err := Env{MetricsListener: given}.ListenMetrics("1")
+	if err != nil || got != given {
+		t.Errorf("ListenMetrics with a listener = %v, %v; want the one given", got, err)
+	}
+	ln, err := Env{}.listenMetricsOn("127.0.0.1", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	if _, err := (Env{}).listenMetricsOn("127.0.0.1", "not-a-port"); err == nil || !strings.Contains(err.Error(), "listen for metrics") {
+		t.Errorf("a bad port: %v, want a listen for metrics error", err)
+	}
+}
+
+// A metrics server that can't serve (here, its socket already closed) is
+// logged at ERROR, and the program goes on: StartMetrics returned, and
+// stop still returns.
+func TestStartMetricsFailureIsLoggedNotFatal(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	var logs safeBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	stop := StartMetrics(logger, ln, http.NotFoundHandler())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "metrics server failed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no ERROR logged; logs: %q", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("logged %q, want it at ERROR", logs.String())
+	}
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop didn't return after the failure")
+	}
+}
+
+// safeBuffer is a bytes.Buffer safe for the server's goroutine and the
+// test's.
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

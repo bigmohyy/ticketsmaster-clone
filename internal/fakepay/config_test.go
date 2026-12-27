@@ -31,7 +31,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != "8090" || cfg.Delivery != defaultPolicy || cfg.PollInterval != 500*time.Millisecond ||
+	if cfg.Port != "8090" || cfg.MetricsPort != "9093" || cfg.Delivery != defaultPolicy || cfg.PollInterval != 500*time.Millisecond ||
 		cfg.DatabaseURL != "postgres://u:p@localhost:5433/db" || cfg.PublicURL != "http://localhost:8090" ||
 		cfg.Env != "development" || cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("defaults: %+v", cfg)
@@ -41,6 +41,27 @@ func TestLoadConfigDefaults(t *testing.T) {
 	e["FAKEPAY_PUBLIC_URL"] = "https://pay.example/"
 	if cfg, _ := LoadConfig(env(e)); cfg.DatabaseURL != "postgres://other" || cfg.PublicURL != "https://pay.example" {
 		t.Errorf("FAKEPAY_DATABASE_URL and the public URL: %s, %s", cfg.DatabaseURL, cfg.PublicURL)
+	}
+}
+
+// FAKEPAY_METRICS_PORT (Phase 2 step 3): a port number, never fakepay's
+// own port.
+func TestLoadConfigMetricsPort(t *testing.T) {
+	e := validEnv()
+	e["FAKEPAY_METRICS_PORT"] = "9193"
+	if cfg, err := LoadConfig(env(e)); err != nil || cfg.MetricsPort != "9193" {
+		t.Errorf("FAKEPAY_METRICS_PORT=9193: %q, %v", cfg.MetricsPort, err)
+	}
+	for raw, want := range map[string]string{
+		"0": "FAKEPAY_METRICS_PORT must be a port number", "metrics": "FAKEPAY_METRICS_PORT must be a port number",
+		"8090":  "FAKEPAY_METRICS_PORT must differ from FAKEPAY_PORT",
+		"08090": "FAKEPAY_METRICS_PORT must differ from FAKEPAY_PORT",
+	} {
+		e := validEnv()
+		e["FAKEPAY_METRICS_PORT"] = raw
+		if _, err := LoadConfig(env(e)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("FAKEPAY_METRICS_PORT=%s: %v, want %q", raw, err, want)
+		}
 	}
 }
 

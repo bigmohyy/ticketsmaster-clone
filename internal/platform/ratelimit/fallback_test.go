@@ -351,3 +351,36 @@ func captureLogs(t *testing.T) *logBuffer {
 	t.Cleanup(func() { slog.SetDefault(old) })
 	return buf
 }
+
+// Stats, for metrics: an outage counts once however many calls fail, the
+// calls sent straight to memory count as skipped, and the state follows
+// the primary.
+func TestFallbackStats(t *testing.T) {
+	f, primary, _, clock := newTestFallback()
+	if got := f.Stats(); got != (BreakerStats{}) {
+		t.Fatalf("Stats at the start = %+v, want zero", got)
+	}
+
+	primary.setErr(errRefused)
+	_, _ = f.Allow(ctx, testRule, "a") // fails: down
+	_, _ = f.Allow(ctx, testRule, "b") // skipped
+	_, _ = f.Allow(ctx, testRule, "c") // skipped
+	if got, want := f.Stats(), (BreakerStats{Down: true, Outages: 1, Skipped: 2}); got != want {
+		t.Errorf("Stats during the outage = %+v, want %+v", got, want)
+	}
+
+	clock.advance(fallbackCoolDown)
+	_, _ = f.Allow(ctx, testRule, "d") // the probe fails: the same outage
+	primary.setErr(nil)
+	clock.advance(fallbackCoolDown)
+	_, _ = f.Allow(ctx, testRule, "e") // the probe answers
+	if got, want := f.Stats(), (BreakerStats{Outages: 1, Skipped: 2}); got != want {
+		t.Errorf("Stats after the recovery = %+v, want %+v", got, want)
+	}
+
+	primary.setErr(errRefused)
+	_, _ = f.Allow(ctx, testRule, "f")
+	if got := f.Stats(); !got.Down || got.Outages != 2 {
+		t.Errorf("Stats after a second outage = %+v, want down with 2 outages", got)
+	}
+}

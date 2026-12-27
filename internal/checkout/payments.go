@@ -93,6 +93,7 @@ type Payments struct {
 	seats        seatForgetter // a hold POST /payments expires (past its expiry)
 	policy       PaymentPolicy
 	newReference func() string
+	recorder     Recorder     // noRecorder unless WithRecorder sets one
 	hooks        paymentHooks // unset in production
 }
 
@@ -113,6 +114,11 @@ type paymentHooks struct {
 	// webhookBeforeCommit runs at the end of HandleEvent's transaction,
 	// before its commit (proves what is logged only after it).
 	webhookBeforeCommit func()
+	// webhookFailBeforeCommit, when set, ends HandleEvent's transaction
+	// with its error just before the commit, after the event was applied,
+	// so the transaction rolls back (proves a rolled-back event records no
+	// order and no refund owed).
+	webhookFailBeforeCommit func() error
 }
 
 // run calls hook when a test set it.
@@ -139,7 +145,7 @@ func NewPayments(repo *Repository, provider PaymentProvider, seats SeatCache, po
 	if policy.ExpiryGrace <= 0 {
 		return nil, errors.New("checkout: the payment expiry grace must be more than 0")
 	}
-	return &Payments{repo: repo, provider: provider, seats: newSeatForgetter(seats), policy: policy, newReference: newPaymentReference}, nil
+	return &Payments{repo: repo, provider: provider, seats: newSeatForgetter(seats), policy: policy, newReference: newPaymentReference, recorder: noRecorder{}}, nil
 }
 
 // Payment is a payment as the API shows it.

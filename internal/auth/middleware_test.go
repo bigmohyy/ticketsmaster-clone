@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -16,8 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
@@ -481,13 +485,36 @@ func TestLoadSessionOverTheReadCap(t *testing.T) {
 	}
 
 	// On a protected route, RequireUser answers 429 with the cap's
-	// Retry-After, never 401 (which would log the fan out).
+	// Retry-After, never 401 (which would log the fan out); behind the
+	// metrics middleware (as the API wires it), the refusal is counted
+	// under the cap's rule.
+	reg := prometheus.NewRegistry()
 	rec = httptest.NewRecorder()
-	mt.mw.LoadSession(mt.mw.RequireUser(http.NotFoundHandler())).ServeHTTP(rec, request(fan.Token))
+	metrics.NewHTTP(reg).Middleware(mt.mw.LoadSession(mt.mw.RequireUser(http.NotFoundHandler()))).ServeHTTP(rec, request(fan.Token))
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"rate_limited"`) {
 		t.Errorf("protected route: status %d, body %s; want 429 rate_limited", rec.Code, rec.Body)
 	}
 	if retry := rec.Header().Get("Retry-After"); retry == "" || retry == "0" {
 		t.Errorf("Retry-After %q, want the seconds until the next read", retry)
+	}
+	refusals := map[string]float64{}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "rate_limit_refusals_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "rule" {
+					refusals[l.GetValue()] += m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if want := map[string]float64{sessionReadsRule: 1}; !maps.Equal(refusals, want) {
+		t.Errorf("rate_limit_refusals_total by rule = %v, want %v", refusals, want)
 	}
 }

@@ -63,6 +63,19 @@ func TestLoadConfigMetricsPort(t *testing.T) {
 			t.Errorf("FAKEPAY_METRICS_PORT=%s: %v, want %q", raw, err, want)
 		}
 	}
+	// The API's and the worker's ports, read from the shared .env when set.
+	for _, key := range []string{"PORT", "METRICS_PORT", "WORKER_METRICS_PORT"} {
+		e := validEnv()
+		e[key] = "9093"
+		want := "FAKEPAY_METRICS_PORT must differ from " + key + " (both 9093)"
+		if _, err := LoadConfig(env(e)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s=9093 with the default FAKEPAY_METRICS_PORT: %v, want %q", key, err, want)
+		}
+		e[key] = "9193" // set, but another port
+		if _, err := LoadConfig(env(e)); err != nil {
+			t.Errorf("%s=9193: %v, want no error", key, err)
+		}
+	}
 }
 
 // Every problem is reported together, and no secret appears in the error.

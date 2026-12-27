@@ -115,6 +115,23 @@ type breaker struct {
 	probing  bool        // while open: one call is trying Redis now
 	openedAt time.Time   // when this outage started
 	notSent  int64       // calls skipped in this outage
+
+	openings uint64 // since the program started, for metrics
+	skipped  uint64 // calls skipped since the program started, for metrics
+}
+
+// BreakerStats is the cache breaker's state, for metrics.
+type BreakerStats struct {
+	Open     bool   // calls skip Redis now
+	Openings uint64 // times it opened since the program started
+	Skipped  uint64 // calls not sent to Redis since the program started
+}
+
+// stats returns the breaker's state.
+func (b *breaker) stats() BreakerStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return BreakerStats{Open: b.open, Openings: b.openings, Skipped: b.skipped}
 }
 
 func newBreaker(now func() time.Time) *breaker {
@@ -132,6 +149,7 @@ func (b *breaker) allow() (ok, probe bool) {
 		return true, false
 	case b.probing || b.now().Before(b.until):
 		b.notSent++
+		b.skipped++
 		return false, false
 	default:
 		b.probing = true
@@ -228,6 +246,7 @@ func (b *breaker) fail(ctx context.Context, err error) {
 			return
 		}
 		b.open, b.openedAt, b.notSent, b.recent = true, now, 0, nil
+		b.openings++
 	}
 	b.probing = false
 	b.until = now.Add(coolDown)

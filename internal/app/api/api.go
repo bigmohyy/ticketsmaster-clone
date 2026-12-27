@@ -85,6 +85,13 @@ func Run(ctx context.Context, env app.Env) error {
 		logger.Info("database pool closed")
 	}()
 
+	// The API's metrics (step 3): its own registry, served on the metrics
+	// port (below), never on the public router. The pool's statistics and
+	// the breakers in front of both Redis are read at each scrape.
+	registry := metrics.NewRegistry()
+	metrics.RegisterPool(registry, pool)
+	var breakers []metrics.Breaker
+
 	// Rate limits. The in-memory limiter always exists: it is the only one
 	// without RATE_LIMIT_REDIS_URL, and the fallback while that Redis is
 	// down. Its cleanup goroutine removes refilled buckets every minute and
@@ -179,6 +186,14 @@ func Run(ctx context.Context, env app.Env) error {
 		lockout, ceiling = lockoutFallback, ceilingFallback
 		passwordChanges, passwordChecks = changesFallback, checksFallback
 		presaleCodes = presaleFallback
+		breakers = append(breakers,
+			app.LimitBreaker("ratelimit_limiter", fallback),
+			app.LimitBreaker("ratelimit_login_lockout", lockoutFallback),
+			app.LimitBreaker("ratelimit_login_ceiling", ceilingFallback),
+			app.LimitBreaker("ratelimit_password_changes", changesFallback),
+			app.LimitBreaker("ratelimit_password_checks", checksFallback),
+			app.LimitBreaker("ratelimit_presale_codes", presaleFallback),
+		)
 	}
 
 	// The HMAC key for emails in lockout keys. config requires it with the
@@ -241,6 +256,7 @@ func Run(ctx context.Context, env app.Env) error {
 			}
 		}
 
+		breakers = append(breakers, app.CacheBreaker(redisCache))
 		seatMap = catalog.NewCachedStore(catalogRepo, redisCache)
 		cachePinger = redisCache
 		sessionCache = redisCache
@@ -293,6 +309,7 @@ func Run(ctx context.Context, env app.Env) error {
 	if err != nil {
 		return err
 	}
+	payments.WithRecorder(newCheckoutMetrics(registry))
 
 	// The event page's data, kept in this server's memory for a second
 	// (decided 2026-11-27, after review): its five queries run about once a
@@ -345,9 +362,7 @@ func Run(ctx context.Context, env app.Env) error {
 		return err
 	}
 
-	// The API's metrics (step 3): its own registry, served on the metrics
-	// port (below), never on the public router.
-	registry := metrics.NewRegistry()
+	metrics.RegisterBreakers(registry, breakers...)
 
 	srv := &http.Server{
 		Handler: server.New(server.Deps{

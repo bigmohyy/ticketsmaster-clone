@@ -100,6 +100,7 @@ func Run(ctx context.Context, env app.Env) error {
 	// Its metrics (Phase 2 step 3): the requests it answers, by route, on
 	// its own port, so a load test sees the provider's side too.
 	registry := metrics.NewRegistry()
+	metrics.RegisterPool(registry, pool)
 	srv := &http.Server{
 		Handler:           metrics.NewHTTP(registry).Middleware(fp.NewRouter(service, cfg.APIKey, pool)),
 		ReadHeaderTimeout: 5 * time.Second,

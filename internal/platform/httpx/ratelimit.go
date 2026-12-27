@@ -127,6 +127,7 @@ func limitBy(limiter ratelimit.Limiter, pick func(r *http.Request) (rule ratelim
 			h.Set("X-RateLimit-Reset", strconv.Itoa(ceilSeconds(res.Reset, 0)))
 
 			if !res.Allowed {
+				reqctx.SetLimitRule(r.Context(), rule.Name)
 				WriteRateLimited(w, r, res.RetryAfter)
 				return
 			}
@@ -142,6 +143,11 @@ func WriteRateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Du
 	WriteError(w, r, apperr.TooManyRequests("rate_limited",
 		"Too many requests. Please slow down and try again shortly.", retryAfter))
 }
+
+// ConcurrencyRuleName names the in-progress cap's refusals, as a rule's
+// name names a rate limit's (the metrics' rule label): it has no Rule of
+// its own.
+const ConcurrencyRuleName = "concurrency"
 
 // ConcurrencyLimit returns middleware that caps how many requests this
 // server processes at the same time: at most maxInFlight; extra ones are
@@ -167,6 +173,7 @@ func ConcurrencyLimit(maxInFlight int, exempt ...string) func(http.Handler) http
 			case slots <- struct{}{}:
 				defer func() { <-slots }() // give it back when the request ends
 			default:
+				reqctx.SetLimitRule(r.Context(), ConcurrencyRuleName)
 				refuseChallenge(w, r, time.Second)
 				return
 			}
@@ -209,6 +216,7 @@ func GlobalLimit(limiter ratelimit.Limiter, rule ratelimit.Rule, exempt ...strin
 			if err != nil {
 				logLimiterError(r, rule, err)
 			} else if !res.Allowed {
+				reqctx.SetLimitRule(r.Context(), rule.Name)
 				refuseChallenge(w, r, res.RetryAfter)
 				return
 			}

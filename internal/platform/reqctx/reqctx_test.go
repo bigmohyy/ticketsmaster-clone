@@ -170,3 +170,26 @@ func TestUserIDMustBePositive(t *testing.T) {
 		}()
 	}
 }
+
+// The outcome slot: what an inner layer records is read through the
+// context the slot was created in; without a slot, setting does nothing.
+func TestOutcomeSlot(t *testing.T) {
+	ctx := WithOutcomeSlot(context.Background())
+	inner := context.WithValue(ctx, ctxKey(99), "a derived context")
+	SetErrorCode(inner, "tickets_unavailable")
+	SetLimitRule(inner, "holds")
+	if code, rule := Outcome(ctx); code != "tickets_unavailable" || rule != "holds" {
+		t.Errorf("Outcome = %q, %q; want the inner layer's values", code, rule)
+	}
+	SetErrorCode(inner, "rate_limited")
+	if code, _ := Outcome(ctx); code != "rate_limited" {
+		t.Errorf("the last code set should win, got %q", code)
+	}
+
+	bare := context.Background()
+	SetErrorCode(bare, "x")
+	SetLimitRule(bare, "y")
+	if code, rule := Outcome(bare); code != "" || rule != "" {
+		t.Errorf("without a slot: %q, %q; want nothing", code, rule)
+	}
+}

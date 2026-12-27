@@ -132,3 +132,113 @@ func TestMetricsDuringShutdown(t *testing.T) {
 		t.Fatal("the programs didn't stop")
 	}
 }
+
+// TestBusinessAndDependencyMetrics: the three programs run. A fan holds a
+// ticket, tries a second hold for the same event, then buys the first on
+// fakepay's page. Checks the 3b metrics: every program's database pool;
+// each breaker registered and closed (skipped without its Redis); the
+// refused hold counted under its error code; the order, its ticket and
+// the webhook's event counted once, and no refund owed (the series there
+// at zero); the worker's checkout totals, read from Postgres at the
+// scrape; every job's runs counted, none failed or timed out.
+func TestBusinessAndDependencyMetrics(t *testing.T) {
+	env := e2e.Start(t)
+	for _, program := range []string{"api", "worker", "fakepay"} {
+		if n := env.Metric(t, program, "db_pool_max_connections"); n <= 0 {
+			t.Errorf("%s: db_pool_max_connections = %v, want > 0", program, n)
+		}
+	}
+	closed := func(t *testing.T, program, breaker string) {
+		t.Helper()
+		open, ok := env.MetricFound(t, program, "dependency_breaker_open", "breaker", breaker)
+		if !ok {
+			t.Errorf("%s: breaker %s not registered", program, breaker)
+		} else if open != 0 {
+			t.Errorf("%s: breaker %s open = %v, want 0", program, breaker, open)
+		}
+	}
+	t.Run("cache breaker", func(t *testing.T) {
+		if env.CacheRedisURL == "" {
+			t.Skip("REDIS_URL unset: no cache Redis, no breaker")
+		}
+		closed(t, "api", "cache_redis")
+		closed(t, "worker", "cache_redis")
+	})
+	t.Run("rate limit breakers", func(t *testing.T) {
+		if env.LimitsRedisURL == "" {
+			t.Skip("RATE_LIMIT_REDIS_URL unset: limits in memory, no breakers")
+		}
+		for _, b := range []string{"ratelimit_limiter", "ratelimit_login_lockout", "ratelimit_login_ceiling",
+			"ratelimit_password_changes", "ratelimit_password_checks", "ratelimit_presale_codes"} {
+			closed(t, "api", b)
+		}
+	})
+
+	fan := env.NewFan(t)
+	tickets := env.OnSaleTickets(t, e2e.EventConcert, 2)
+	hold := fan.Hold(t, e2e.EventConcert, tickets[0])
+	fan.Post(t, "/api/v1/holds", map[string]any{"event_id": e2e.EventConcert, "ticket_ids": []int64{tickets[1]}}).
+		ExpectError(t, 409, "hold_exists")
+	if got := env.Metric(t, "api", "http_requests_total", "route", "/api/v1/holds", "status", "409", "code", "hold_exists"); got != 1 {
+		t.Errorf("refused holds counted under hold_exists = %v, want 1", got)
+	}
+	if got := env.Metric(t, "api", "http_requests_total", "route", "/api/v1/holds", "status", "201", "code", ""); got != 1 {
+		t.Errorf("holds created, with no code = %v, want 1", got)
+	}
+	e2e.Eventually(t, 5*time.Second, func() bool {
+		return env.Metric(t, "worker", "checkout_active_holds") == 1
+	}, "the worker's total of active holds to show the fan's")
+
+	payment := fan.StartPayment(t, hold.HoldID)
+	env.Fakepay.Complete(t, payment.SessionID(), e2e.Pay{})
+	fan.WaitForPayment(t, payment.PaymentID, "succeeded")
+	// The payment's status is committed before the webhook's counts are
+	// recorded (after the commit and the seat cache's clear), so a scrape
+	// right after it can come too early.
+	e2e.Eventually(t, 5*time.Second, func() bool {
+		return env.Metric(t, "api", "payment_webhook_events_total", "type", "payment.succeeded", "result", "processed") >= 1 &&
+			env.Metric(t, "api", "orders_created_total") >= 1
+	}, "the webhook's event and the order to be counted")
+	for _, c := range []struct {
+		name   string
+		labels []string
+		want   float64
+	}{
+		{"orders_created_total", nil, 1},
+		{"tickets_sold_total", nil, 1},
+		{"payment_webhook_events_total", []string{"type", "payment.succeeded", "result", "processed"}, 1},
+		{"refunds_owed_total", nil, 0},
+	} {
+		got, ok := env.MetricFound(t, "api", c.name, c.labels...)
+		if !ok {
+			t.Errorf("api: no %s%v series", c.name, c.labels)
+		} else if got != c.want {
+			t.Errorf("api: %s%v = %v, want %v", c.name, c.labels, got, c.want)
+		}
+	}
+	// One read of the totals answers the scrapes for 2 s (totalsMaxAge):
+	// polled, since the scrape before the purchase may still answer.
+	e2e.Eventually(t, 5*time.Second, func() bool {
+		return env.Metric(t, "worker", "checkout_active_holds") == 0
+	}, "the worker's total of active holds to drop to 0 after the purchase")
+	if got := env.Metric(t, "worker", "checkout_totals_read_failures_total"); got != 0 {
+		t.Errorf("worker: totals read failures = %v, want 0", got)
+	}
+
+	// Every job runs at once when the worker starts: each one's runs are
+	// counted, so each is wrapped.
+	jobs := []string{"hold-expiry", "refunds", "session-cleanup", "org-session-cleanup"}
+	if env.CacheRedisURL != "" {
+		jobs = append(jobs, "warm-cache")
+	}
+	for _, job := range jobs {
+		e2e.Eventually(t, 10*time.Second, func() bool {
+			return env.Metric(t, "worker", "worker_job_runs_total", "job_name", job, "result", "ok") > 0
+		}, "a successful "+job+" run to be counted")
+	}
+	for _, result := range []string{"error", "timeout"} {
+		if got := env.Metric(t, "worker", "worker_job_runs_total", "result", result); got != 0 {
+			t.Errorf("worker: job runs with result %s = %v, want 0", result, got)
+		}
+	}
+}

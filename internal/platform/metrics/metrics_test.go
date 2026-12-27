@@ -10,17 +10,22 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
-// series returns the value of the metric's series with exactly these label
-// values (a counter's or gauge's value, a histogram's sample count), and
-// whether it exists.
+// series returns the sum of the series of the metric whose labels include
+// every pair in labels (counters' and gauges' values, histograms' sample
+// counts), and whether any exists. A test naming only some labels gets
+// every series they match, not the first one.
 func series(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) (float64, bool) {
 	t.Helper()
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
+	var sum float64
+	found := false
 	for _, f := range families {
 		if f.GetName() != name {
 			continue
@@ -29,25 +34,45 @@ func series(t *testing.T, reg *prometheus.Registry, name string, labels map[stri
 			if !sameLabels(m.GetLabel(), labels) {
 				continue
 			}
+			found = true
 			switch {
 			case m.Counter != nil:
-				return m.Counter.GetValue(), true
+				sum += m.Counter.GetValue()
 			case m.Gauge != nil:
-				return m.Gauge.GetValue(), true
+				sum += m.Gauge.GetValue()
 			case m.Histogram != nil:
-				return float64(m.Histogram.GetSampleCount()), true
+				sum += float64(m.Histogram.GetSampleCount())
 			}
 		}
 	}
-	return 0, false
+	return sum, found
+}
+
+// total is the sum of every series of the counter name in reg.
+func total(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum float64
+	for _, f := range families {
+		if f.GetName() == name {
+			for _, m := range f.GetMetric() {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return sum
 }
 
 func sameLabels(got []*dto.LabelPair, want map[string]string) bool {
-	if len(got) != len(want) {
-		return false
-	}
+	have := map[string]string{}
 	for _, l := range got {
-		if want[l.GetName()] != l.GetValue() {
+		have[l.GetName()] = l.GetValue()
+	}
+	for name, value := range want {
+		if v, ok := have[name]; !ok || v != value {
 			return false
 		}
 	}
@@ -148,6 +173,47 @@ func TestMiddlewareRefusedBeforeRouting(t *testing.T) {
 	}
 }
 
+// The code label is the API error code a layer below recorded (httpx's
+// error writers), "" for a success; a refusal by a limit also counts under
+// its rule. A panic is labelled internal_error.
+func TestMiddlewareCodeAndRule(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	r := chi.NewRouter()
+	r.Use(NewHTTP(reg).Middleware)
+	r.Post("/holds", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Limit") != "" {
+			reqctx.SetLimitRule(r.Context(), "holds")
+			reqctx.SetErrorCode(r.Context(), "rate_limited")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		reqctx.SetErrorCode(r.Context(), "tickets_unavailable")
+		w.WriteHeader(http.StatusConflict)
+	})
+	r.Get("/ok", func(w http.ResponseWriter, _ *http.Request) {})
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/holds", nil))
+	limited := httptest.NewRequest("POST", "/holds", nil)
+	limited.Header.Set("Limit", "yes")
+	r.ServeHTTP(httptest.NewRecorder(), limited)
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/ok", nil))
+
+	for _, c := range []map[string]string{
+		{"method": "POST", "route": "/holds", "status": "409", "code": "tickets_unavailable"},
+		{"method": "POST", "route": "/holds", "status": "429", "code": "rate_limited"},
+		{"method": "GET", "route": "/ok", "status": "200", "code": ""},
+	} {
+		if got, ok := series(t, reg, "http_requests_total", c); !ok || got != 1 {
+			t.Errorf("http_requests_total%v = %v (exists %v), want 1", c, got, ok)
+		}
+	}
+	if got, ok := series(t, reg, "rate_limit_refusals_total", map[string]string{"rule": "holds"}); !ok || got != 1 {
+		t.Errorf("rate_limit_refusals_total{holds} = %v (exists %v), want 1", got, ok)
+	}
+	if got := total(t, reg, "rate_limit_refusals_total"); got != 1 {
+		t.Errorf("refusals under every rule = %v, want 1: counted for requests no limit refused", got)
+	}
+}
+
 // Wrapped around a router (as fakepay's is), the middleware still learns
 // the route pattern: it hands the router a route context to fill.
 func TestMiddlewareAroundARouter(t *testing.T) {
@@ -195,7 +261,7 @@ func TestMiddlewarePanic(t *testing.T) {
 		}()
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/x", nil))
 	}()
-	if got, ok := series(t, reg, "http_requests_total", map[string]string{"method": "GET", "route": unmatchedRoute, "status": "500"}); !ok || got != 1 {
+	if got, ok := series(t, reg, "http_requests_total", map[string]string{"method": "GET", "route": unmatchedRoute, "status": "500", "code": "internal_error"}); !ok || got != 1 {
 		t.Errorf("count of the 500 = %v (exists %v), want 1", got, ok)
 	}
 	if after, _ := series(t, reg, "http_requests_in_flight", map[string]string{}); after != 0 {

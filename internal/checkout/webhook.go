@@ -190,7 +190,20 @@ type eventOutcome struct {
 // become an order (refundInvalidEvent: a refund owed, follow-up 3, item 1). After the commit the
 // touched sections' seat cache is cleared. The event's shape (an ID, a
 // type, a reference) was checked by the handler (webhookEvent.Validate).
-func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResult, error) {
+//
+// Each event handled is reported to the Recorder with its result ("error"
+// when handling failed, a panic included), and, after the commit, an order
+// created or a refund owed.
+func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (result EventResult, err error) {
+	defer func() {
+		r := string(result)
+		// A panic reaches this defer with neither set: it failed too (and
+		// "" would be a series of its own).
+		if err != nil || r == "" {
+			r = webhookError
+		}
+		p.recorder.WebhookEvent(eventTypeLabel(ev.Type), r)
+	}()
 	if !knownEventType(ev.Type) {
 		slog.WarnContext(ctx, "payment webhook: unknown event type, ignored",
 			"provider_event_id", truncated(ev.ID, maxLoggedField), "type", truncated(ev.Type, maxLoggedField))
@@ -273,6 +286,9 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 		}
 		if err == nil {
 			p.hooks.run(p.hooks.webhookBeforeCommit)
+			if p.hooks.webhookFailBeforeCommit != nil {
+				err = p.hooks.webhookFailBeforeCommit()
+			}
 		}
 		return err
 	})
@@ -280,10 +296,23 @@ func (p *Payments) HandleEvent(ctx context.Context, ev ProviderEvent) (EventResu
 		return "", err
 	}
 	p.logEvent(ctx, ev, out)
+	p.recordOutcome(out)
 	if len(out.tickets) > 0 {
 		p.seats.forget(ctx, out.eventID, out.tickets)
 	}
 	return out.result, nil
+}
+
+// recordOutcome reports a committed event's order or refund owed to the
+// Recorder. A success that also applied a refund parked before it owes
+// nothing, whatever kept it from becoming an order (logParkedRefundApplied).
+func (p *Payments) recordOutcome(out eventOutcome) {
+	if out.orderID != 0 {
+		p.recorder.OrderCreated(out.sold)
+	}
+	if out.refundReason != "" && !out.parkedRefund {
+		p.recorder.RefundOwed(out.refundReason)
+	}
 }
 
 // ignoreMalformed handles a signed event of a known type that can never be

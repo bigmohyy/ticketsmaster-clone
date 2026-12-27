@@ -53,7 +53,7 @@ func TestCleanSessionsLogging(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
-			err := cleanSessions(context.Background(), "session-cleanup", "sessions", tt.fake)
+			err := cleanSessions(context.Background(), "session-cleanup", "sessions", tt.fake, nil)
 			if !errors.Is(err, tt.fake.err) {
 				t.Errorf("err = %v, want %v returned", err, tt.fake.err)
 			}
@@ -137,7 +137,7 @@ func TestExpireHoldsBacklog(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			wait, err := expireHolds(tc.ctx, &tc.expirer)
+			wait, err := expireHolds(tc.ctx, &tc.expirer, nil)
 			if wait != tc.wantWait || (err != nil) != tc.wantErr {
 				t.Errorf("wait %s, error %v; want %s, error %v", wait, err, tc.wantWait, tc.wantErr)
 			}
@@ -163,7 +163,7 @@ func TestExpireHoldsBacklog(t *testing.T) {
 func TestExpireHoldsReportsStuckHolds(t *testing.T) {
 	logs := captureLogs(t)
 	e := &fakeExpirer{result: checkout.ExpiryResult{Expired: 1, Skipped: 2, Stuck: []int64{31, 32}}, next: time.Second, active: true}
-	if _, err := expireHolds(context.Background(), e); err != nil {
+	if _, err := expireHolds(context.Background(), e, nil); err != nil {
 		t.Fatal(err)
 	}
 	text := logs.String()
@@ -210,7 +210,7 @@ func TestExpireHoldsWaitAndLogging(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			wait, err := expireHolds(context.Background(), &tc.expirer)
+			wait, err := expireHolds(context.Background(), &tc.expirer, nil)
 			if wait != tc.wantWait || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
 				t.Errorf("wait %s, error %v; want %s, %v", wait, err, tc.wantWait, tc.wantErr)
 			}
@@ -300,7 +300,7 @@ func TestRunRefunds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
 			f := tt.fake
-			wait, err := runRefunds(context.Background(), &f, logging.NewThrottled(logging.ThrottleEvery, time.Now))
+			wait, err := runRefunds(context.Background(), &f, logging.NewThrottled(logging.ThrottleEvery, time.Now), nil)
 			if wait != tt.wantWait {
 				t.Errorf("wait = %v, want %v", wait, tt.wantWait)
 			}
@@ -341,7 +341,7 @@ func TestRunRefundsStoppedDuringTheOverdueCheck(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	f := fakeRefunder{overdueErr: fmt.Errorf("overdue refunds: %w", context.Canceled)}
-	wait, err := runRefunds(ctx, &f, logging.NewThrottled(logging.ThrottleEvery, time.Now))
+	wait, err := runRefunds(ctx, &f, logging.NewThrottled(logging.ThrottleEvery, time.Now), nil)
 	if !errors.Is(err, context.Canceled) || wait != refundsRetry {
 		t.Errorf("runRefunds = %v, %v; want %v, context.Canceled", wait, err, refundsRetry)
 	}
@@ -363,7 +363,7 @@ func TestRunRefundsThrottlesTheOverdueError(t *testing.T) {
 	throttle := logging.NewThrottled(logging.ThrottleEvery, func() time.Time { return clock })
 	f := fakeRefunder{overdueErr: errors.New("database down"), next: time.Minute, owed: true}
 	for range 3 {
-		if _, err := runRefunds(context.Background(), &f, throttle); err != nil {
+		if _, err := runRefunds(context.Background(), &f, throttle, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -371,7 +371,7 @@ func TestRunRefundsThrottlesTheOverdueError(t *testing.T) {
 		t.Errorf("logged %d times in three runs, want once (logs %q)", n, logs)
 	}
 	clock = clock.Add(logging.ThrottleEvery)
-	if _, err := runRefunds(context.Background(), &f, throttle); err != nil {
+	if _, err := runRefunds(context.Background(), &f, throttle, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := strings.Count(logs.String(), "overdue refunds failed"); n != 2 {

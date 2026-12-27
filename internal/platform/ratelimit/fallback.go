@@ -40,6 +40,9 @@ func NewFallback(primary, backup Limiter) *Fallback {
 	return &Fallback{breaker: breaker{store: "rate limit store", now: time.Now}, primary: primary, backup: backup}
 }
 
+// Stats returns the fallback's state, for metrics.
+func (f *Fallback) Stats() BreakerStats { return f.stats() }
+
 // MarkUnavailable starts the fallback in its "primary is down" state, for
 // when primary is known to be unreachable already (its startup check
 // failed), so the first requests don't each wait for it to time out.

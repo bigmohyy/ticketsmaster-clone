@@ -31,6 +31,23 @@ type breaker struct {
 	down      bool      // the primary failed and hasn't answered since
 	downUntil time.Time // while down: don't try the primary before this
 	probing   bool      // while down: one call is trying the primary now
+
+	outages uint64 // since the program started, for metrics
+	skipped uint64 // calls sent straight to the backup since the start, for metrics
+}
+
+// BreakerStats is a fallback's state, for metrics.
+type BreakerStats struct {
+	Down    bool   // calls go to the backup (memory) now
+	Outages uint64 // times the primary failed while up, since the program started
+	Skipped uint64 // calls sent straight to the backup, without trying the primary
+}
+
+// stats returns the breaker's state.
+func (b *breaker) stats() BreakerStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return BreakerStats{Down: b.down, Outages: b.outages, Skipped: b.skipped}
 }
 
 // tryPrimary reports whether to use the primary for this call, and whether
@@ -42,6 +59,7 @@ func (b *breaker) tryPrimary() (use, probe bool) {
 	case !b.down:
 		return true, false
 	case b.now().Before(b.downUntil) || b.probing:
+		b.skipped++
 		return false, false
 	default:
 		b.probing = true
@@ -64,6 +82,9 @@ func (b *breaker) endProbe(probe bool) {
 func (b *breaker) failed(ctx context.Context, err error) {
 	b.mu.Lock()
 	firstFailure := !b.down
+	if firstFailure {
+		b.outages++
+	}
 	b.down = true
 	b.probing = false
 	b.downUntil = b.now().Add(fallbackCoolDown)

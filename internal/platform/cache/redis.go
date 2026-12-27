@@ -66,6 +66,10 @@ func NewRedis(url string) (*Redis, error) {
 	return &Redis{client: client, breaker: b}, nil
 }
 
+// BreakerStats returns the state of the breaker in front of this client's
+// data calls (breaker.go), for metrics.
+func (r *Redis) BreakerStats() BreakerStats { return r.breaker.stats() }
+
 // withTimeout gives one call at most d in total: dial, write and read
 // together, whatever go-redis does inside it.
 func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {

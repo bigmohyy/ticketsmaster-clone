@@ -201,6 +201,13 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	if cache.BreakerOpen(c) {
 		t.Error("the breaker is still open after a successful probe")
 	}
+	// For metrics: one opening for the whole outage (a failed probe keeps
+	// it open), and every call skipped while open: the seven calls, the
+	// skipped Get, the one after the failed probe and the one before the
+	// cool-down ended. Probes and bypassing calls were sent.
+	if got, want := c.BreakerStats(), (cache.BreakerStats{Openings: 1, Skipped: uint64(len(calls)) + 3}); got != want {
+		t.Errorf("BreakerStats = %+v, want %+v", got, want)
+	}
 	if err := c.Delete(ctx, key); err != nil {
 		t.Errorf("Delete once closed: %v", err)
 	}

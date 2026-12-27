@@ -165,7 +165,11 @@ func WriteErrorStatus(w http.ResponseWriter, r *http.Request, status int, code, 
 
 // writeErrorDetail fills in the request ID and sends the error. Every error
 // response goes through here or writeInternalError, so all of them carry it.
+//
+// It also records the code for the metrics (reqctx.SetErrorCode: the
+// requests' code label, Phase 2 step 3).
 func writeErrorDetail(w http.ResponseWriter, r *http.Request, status int, d ErrorDetail) {
+	reqctx.SetErrorCode(r.Context(), d.Code)
 	d.RequestID = reqctx.RequestID(r.Context())
 	WriteJSON(w, r, status, ErrorBody{Error: d})
 }
@@ -203,6 +207,7 @@ func StatusFor(kind apperr.Kind) int {
 // middleware only allows letters, digits, '-', '_' and '.', which never
 // need escaping in JSON.
 func writeInternalError(w http.ResponseWriter, r *http.Request) {
+	reqctx.SetErrorCode(r.Context(), "internal_error")
 	body := `{"error":{"code":"internal_error","message":"Something went wrong. Please try again later."}}`
 	if id := reqctx.RequestID(r.Context()); id != "" {
 		body = `{"error":{"code":"internal_error","message":"Something went wrong. Please try again later.","request_id":"` + id + `"}}`

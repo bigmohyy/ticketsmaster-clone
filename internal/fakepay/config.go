@@ -88,8 +88,19 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	// Compared as numbers: "08090" is port 8090.
 	if p, err := strconv.Atoi(cfg.MetricsPort); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must be a port number, got %q", cfg.MetricsPort))
-	} else if own, err := strconv.Atoi(cfg.Port); err == nil && own == p {
-		errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must differ from FAKEPAY_PORT (both %d)", p))
+	} else {
+		if own, err := strconv.Atoi(cfg.Port); err == nil && own == p {
+			errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must differ from FAKEPAY_PORT (both %d)", p))
+		}
+		// fakepay shares .env with the API and the worker in development:
+		// its metrics port must differ from their ports too, when they are
+		// set (read here only to compare; their own problems are theirs to
+		// report). 3b final fixes, item 5.
+		for _, key := range []string{"PORT", "METRICS_PORT", "WORKER_METRICS_PORT"} {
+			if other, err := strconv.Atoi(strings.TrimSpace(getenv(key))); err == nil && other == p {
+				errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must differ from %s (both %d)", key, p))
+			}
+		}
 	}
 	cfg.DatabaseURL = get("FAKEPAY_DATABASE_URL", get("DATABASE_URL", ""))
 	if cfg.DatabaseURL == "" {

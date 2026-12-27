@@ -178,6 +178,9 @@ func NewLockoutFallback(primary, backup Lockout) *LockoutFallback {
 	return &LockoutFallback{breaker: breaker{store: "lockout store", now: time.Now}, primary: primary, backup: backup}
 }
 
+// Stats returns the fallback's state, for metrics.
+func (f *LockoutFallback) Stats() BreakerStats { return f.stats() }
+
 // MarkUnavailable starts in the "primary is down" state, for when primary's
 // startup check failed.
 func (f *LockoutFallback) MarkUnavailable(ctx context.Context, err error) {

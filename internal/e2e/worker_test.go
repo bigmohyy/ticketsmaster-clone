@@ -38,10 +38,12 @@ func TestExpiredHoldFreesSeats(t *testing.T) {
 	}, "the worker to expire hold %d", hold.HoldID)
 
 	fan.Get(t, fmt.Sprintf("/api/v1/holds/%d", hold.HoldID)).ExpectError(t, 410, "hold_expired")
+	// The seat map follows once the worker has cleared the sections' cached
+	// statuses, just after the expiry's commit: polled, not read once.
 	for _, s := range seats {
-		if got := env.SeatStatus(t, s); got != "available" {
-			t.Errorf("seat %d shows %q after the expiry, want available", s, got)
-		}
+		e2e.Eventually(t, 5*time.Second, func() bool {
+			return env.SeatStatus(t, s) == "available"
+		}, "seat %d to show available after the expiry", s)
 	}
 	env.NewFan(t).Hold(t, e2e.EventConcert, seats...)
 }

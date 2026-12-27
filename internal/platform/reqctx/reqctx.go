@@ -10,6 +10,7 @@ package reqctx
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 )
 
@@ -21,6 +22,7 @@ const (
 	requestIDKey ctxKey = iota
 	clientIPKey
 	userSlotKey
+	outcomeSlotKey
 )
 
 // WithRequestID returns a copy of ctx that carries the given request ID.
@@ -116,4 +118,55 @@ func UserID(ctx context.Context) (id int64, ok bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// outcomeSlot holds how a request was refused, for the metrics middleware
+// that created it (Phase 2 step 3, build step 3b): the API error code it
+// was answered with, and the rate limit rule that refused it. A pointer in
+// the context, like userSlot, so the handler's or an inner middleware's
+// value is seen by the outer middleware that reads it after the answer.
+type outcomeSlot struct {
+	mu   sync.Mutex
+	code string
+	rule string
+}
+
+// WithOutcomeSlot returns a copy of ctx with an empty outcome slot, which
+// SetErrorCode and SetLimitRule fill and Outcome reads. The metrics
+// middleware creates it, first, so every later layer can fill it.
+func WithOutcomeSlot(ctx context.Context) context.Context {
+	return context.WithValue(ctx, outcomeSlotKey, &outcomeSlot{})
+}
+
+// SetErrorCode records the API error code the request was answered with
+// (httpx's error writers call it). Without a slot it does nothing; the
+// last code set wins.
+func SetErrorCode(ctx context.Context, code string) {
+	if slot, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot); ok {
+		slot.mu.Lock()
+		slot.code = code
+		slot.mu.Unlock()
+	}
+}
+
+// SetLimitRule records the name of the rate limit rule that refused the
+// request (httpx's limits call it). Without a slot it does nothing.
+func SetLimitRule(ctx context.Context, rule string) {
+	if slot, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot); ok {
+		slot.mu.Lock()
+		slot.rule = rule
+		slot.mu.Unlock()
+	}
+}
+
+// Outcome returns the error code and the refusing rule recorded for the
+// request ("" for each when none was, or without a slot).
+func Outcome(ctx context.Context) (code, rule string) {
+	slot, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot)
+	if !ok {
+		return "", ""
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	return slot.code, slot.rule
 }

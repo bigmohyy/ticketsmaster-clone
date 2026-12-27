@@ -1317,3 +1317,74 @@ ORDER BY
   payment_id
 LIMIT
   sqlc.arg (max_rows);
+
+-- name: CheckoutTotals :one
+-- CheckoutTotals counts what exists right now, for the worker's metrics
+-- (Phase 2 step 3b, read at the scrape): holds active and not yet past
+-- their expiry, holds still active past it (the expiry job is behind or
+-- stuck), payments in progress (pending with a checkout page whose session
+-- hasn't ended), refunds owed and not given up, those owed for longer than
+-- alert_after_ms (REFUND_ALERT_AFTER), and refunds given up on
+-- (refund_failed_at). Each count reads a partial index:
+-- holds_active_expires_at_idx, payments_pending_expiry_idx,
+-- payments_refunds_owed_idx.
+SELECT
+  (
+    SELECT
+      count(*)
+    FROM
+      holds
+    WHERE
+      hold_status = 'active'
+      AND expires_at > now()
+  )::bigint AS active_holds,
+  (
+    SELECT
+      count(*)
+    FROM
+      holds
+    WHERE
+      hold_status = 'active'
+      AND expires_at <= now()
+  )::bigint AS holds_past_expiry,
+  (
+    SELECT
+      count(*)
+    FROM
+      payments
+    WHERE
+      payment_status = 'pending'
+      AND checkout_url IS NOT NULL
+      AND session_expires_at > now()
+  )::bigint AS payments_in_progress,
+  (
+    SELECT
+      count(*)
+    FROM
+      payments
+    WHERE
+      refund_due_at IS NOT NULL
+      AND payment_status IN ('succeeded', 'failed')
+      AND refund_failed_at IS NULL
+  )::bigint AS refunds_owed,
+  (
+    SELECT
+      count(*)
+    FROM
+      payments
+    WHERE
+      refund_due_at IS NOT NULL
+      AND payment_status IN ('succeeded', 'failed')
+      AND refund_failed_at IS NULL
+      AND refund_due_at <= now() - sqlc.arg (alert_after_ms)::bigint * interval '1 millisecond'
+  )::bigint AS refunds_overdue,
+  (
+    SELECT
+      count(*)
+    FROM
+      payments
+    WHERE
+      refund_due_at IS NOT NULL
+      AND payment_status IN ('succeeded', 'failed')
+      AND refund_failed_at IS NOT NULL
+  )::bigint AS refunds_given_up;

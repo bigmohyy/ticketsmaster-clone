@@ -45,21 +45,29 @@ func (env *Env) Metrics(t testing.TB, program string) map[string]*dto.MetricFami
 // Metric scrapes a program's metrics and returns the sum of the metric's
 // series whose labels include every pair given ("route", "/api/v1/holds",
 // "status", "201", ...): a counter's or gauge's value, a histogram's
-// sample count. 0 when no series matches.
+// sample count. 0 when no series matches: use MetricFound when a missing
+// series must not pass for a zero.
 func (env *Env) Metric(t testing.TB, program, name string, labelPairs ...string) float64 {
+	t.Helper()
+	sum, _ := env.MetricFound(t, program, name, labelPairs...)
+	return sum
+}
+
+// MetricFound is Metric, also reporting whether any series matched.
+func (env *Env) MetricFound(t testing.TB, program, name string, labelPairs ...string) (sum float64, found bool) {
 	t.Helper()
 	if len(labelPairs)%2 != 0 {
 		t.Fatalf("Metric %s: labels come in name, value pairs, got %q", name, labelPairs)
 	}
 	family, ok := env.Metrics(t, program)[name]
 	if !ok {
-		return 0
+		return 0, false
 	}
-	var sum float64
 	for _, m := range family.GetMetric() {
 		if !hasLabels(m, labelPairs) {
 			continue
 		}
+		found = true
 		switch {
 		case m.Counter != nil:
 			sum += m.Counter.GetValue()
@@ -73,7 +81,7 @@ func (env *Env) Metric(t testing.TB, program, name string, labelPairs ...string)
 			t.Fatalf("Metric %s: a type Metric doesn't read (%s)", name, fmt.Sprint(family.GetType()))
 		}
 	}
-	return sum
+	return sum, found
 }
 
 // hasLabels reports whether m has every name, value pair.

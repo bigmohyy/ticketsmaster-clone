@@ -101,6 +101,9 @@ func newReadiness(db Pinger, optional map[string]Pinger, ttl time.Duration, now 
 	return &readiness{db: db, optional: optional, ttl: ttl, now: now}
 }
 
+// serve answers /readyz. Its 503 is written with WriteJSON, not an error
+// writer: the body is the health check's own, so the metrics count it with
+// code "" (an operator tells it apart by route and status).
 func (rd *readiness) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	res, ok := rd.result(r.Context())

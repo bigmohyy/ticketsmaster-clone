@@ -195,6 +195,7 @@ func writeNoSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if retryAfter, over := r.Context().Value(overReadCapKey).(time.Duration); over {
+		reqctx.SetLimitRule(r.Context(), sessionReadsRule) // the metrics' rule label
 		httpx.WriteRateLimited(w, r, retryAfter)
 		return
 	}

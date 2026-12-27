@@ -1,8 +1,14 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -256,5 +262,59 @@ func TestRunScheduledStopsOnShutdown(t *testing.T) {
 	})
 	if len(starts) != 2 || !finished.Load() {
 		t.Errorf("%d runs, the last finished %v; want 2, waited for", len(starts), finished.Load())
+	}
+}
+
+// errPgxWriteTimeout is the error pgx returns when a cancellation lands
+// while a query is being written (seen in CI, 2026-12-27): the flush's
+// network error, not context.Canceled.
+var errPgxWriteTimeout = fmt.Errorf("list events opening soon: %w", fmt.Errorf("write failed: %w",
+	&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}))
+
+// A run the shutdown stopped is logged at Info, whether it returned
+// context.Canceled or the timeout pgx reports for a query cancelled
+// mid-write. A real error during the shutdown, and a timeout without one,
+// stay at ERROR.
+func TestRunOnceShutdownErrors(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []struct {
+		name   string
+		parent context.Context
+		err    error
+		want   string
+	}{
+		{"shutdown, cancelled", cancelled, fmt.Errorf("query: %w", context.Canceled), "level=INFO msg=\"job run stopped by shutdown\""},
+		{"shutdown, pgx's write timeout", cancelled, errPgxWriteTimeout, "level=INFO msg=\"job run stopped by shutdown\""},
+		{"shutdown, a database error", cancelled, errors.New("ERROR: relation \"events\" does not exist (SQLSTATE 42P01)"), "level=ERROR msg=\"job run failed\""},
+		{"no shutdown, a timeout", context.Background(), errPgxWriteTimeout, "level=ERROR msg=\"job run failed\""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			runOnce(c.parent, logger, time.Second, func(context.Context) error { return c.err })
+			if !strings.Contains(logs.String(), c.want) {
+				t.Errorf("logged %q, want %s", logs.String(), c.want)
+			}
+		})
+	}
+}
+
+func TestCancellationError(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{context.Canceled, true},
+		{fmt.Errorf("run: %w", context.Canceled), true},
+		{errPgxWriteTimeout, true},
+		{os.ErrDeadlineExceeded, true},
+		{context.DeadlineExceeded, true}, // a net.Error whose Timeout() is true
+		{errors.New("connection refused"), false},
+	} {
+		if got := CancellationError(c.err); got != c.want {
+			t.Errorf("CancellationError(%v) = %v, want %v", c.err, got, c.want)
+		}
 	}
 }

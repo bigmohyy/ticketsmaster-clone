@@ -10,6 +10,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
@@ -27,7 +28,8 @@ const (
 	// 2026-12-27).
 	runTimeout = "timeout"
 	// runStopped: the shutdown cancelled the run (the same condition as
-	// jobs.runOnce's "stopped by shutdown", logged at Info).
+	// jobs.runOnce's "stopped by shutdown", logged at Info:
+	// jobs.CancellationError).
 	runStopped = "stopped"
 	runPanic   = "panic" // it panicked (the runner recovers and logs it)
 )
@@ -157,9 +159,11 @@ func (m *workerMetrics) begin(job string) jobRun {
 // error says why the run ended early: Canceled when the shutdown
 // cancelled it (stopped, as jobs.runOnce decides), DeadlineExceeded when
 // the run reached its own time limit (timeout). Each needs the run's error
-// to be that same one: any other error is the run's own failure even when
-// its context ended meanwhile, and so is a deadline inside the run (a
-// query's) with the run's context still alive.
+// to match: for stopped, a cancellation as jobs.CancellationError sees it
+// (context.Canceled, or the timeout pgx reports for a query cancelled
+// mid-write), for timeout the deadline. Any other error is the run's own
+// failure even when its context ended meanwhile, and so is a deadline
+// inside the run (a query's) with the run's context still alive.
 func (r jobRun) end(ctx context.Context, err error) {
 	if r.m == nil {
 		return
@@ -169,7 +173,7 @@ func (r jobRun) end(ctx context.Context, err error) {
 	case err == nil:
 		r.m.runs.WithLabelValues(r.job, runOK).Inc()
 		r.m.lastOK.WithLabelValues(r.job).SetToCurrentTime()
-	case errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled):
+	case errors.Is(ctx.Err(), context.Canceled) && jobs.CancellationError(err):
 		r.m.runs.WithLabelValues(r.job, runStopped).Inc()
 	case errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded):
 		r.m.runs.WithLabelValues(r.job, runTimeout).Inc()

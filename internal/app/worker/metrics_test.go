@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -224,6 +226,24 @@ func TestWorkerMetricsOtherErrorsAfterTheContextEnded(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A run the shutdown cancelled mid-query, whose error is the timeout pgx
+// reports for a query cancelled while being written (CI, 2026-12-27), is
+// stopped, not an error.
+func TestWorkerMetricsShutdownMidWrite(t *testing.T) {
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	writeTimeout := fmt.Errorf("warm cache: list events opening soon: %w", fmt.Errorf("write failed: %w",
+		&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}))
+	reg := prometheus.NewRegistry()
+	m := newWorkerMetrics(reg, "warm-cache")
+	_ = m.every("warm-cache", func(context.Context) error { return writeTimeout })(stopped)
+	for result, want := range map[string]float64{runStopped: 1, runError: 0, runTimeout: 0} {
+		if got, _ := value(t, reg, "worker_job_runs_total", map[string]string{"job_name": "warm-cache", "result": result}); got != want {
+			t.Errorf("runs{%s} = %v, want %v", result, got, want)
+		}
 	}
 }
 

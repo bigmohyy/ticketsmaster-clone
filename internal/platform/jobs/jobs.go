@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"runtime/debug"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Func is the work of one run. It should stop when ctx is done.
@@ -69,7 +72,7 @@ func runOnce(parent context.Context, logger *slog.Logger, timeout time.Duration,
 	duration := time.Since(start)
 
 	// Stopped by the shutdown: expected, so not an error.
-	if err != nil && parent.Err() != nil && errors.Is(err, context.Canceled) {
+	if parent.Err() != nil && CancellationError(err) {
 		logger.InfoContext(ctx, "job run stopped by shutdown", "duration_ms", duration.Milliseconds())
 		return
 	}
@@ -79,6 +82,29 @@ func runOnce(parent context.Context, logger *slog.Logger, timeout time.Duration,
 	}
 	// Successful runs every minute would flood the log at INFO.
 	logger.DebugContext(ctx, "job run finished", "duration_ms", duration.Milliseconds())
+}
+
+// CancellationError reports whether err is how a call reports that its
+// context was cancelled: context.Canceled, or a timeout. pgx turns most
+// cancellations into context.Canceled, but not one that lands while a
+// query is being written: that comes back as the network's own "i/o
+// timeout" (pgconn's execExtendedSuffix returns the flush error as it is),
+// and pgx can also report a pgconn.Timeout. Seen in CI on 2026-12-27: the
+// harness's shutdown cancelled warm-cache's query mid-write, and the run
+// was logged at ERROR.
+//
+// Only meaningful once the caller knows its context was cancelled (the
+// shutdown): a timeout on its own is a real failure. Any other error, a
+// database error during the shutdown included, isn't a cancellation.
+func CancellationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || pgconn.Timeout(err) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // safeCall calls fn and turns a panic into an error, with the stack trace.

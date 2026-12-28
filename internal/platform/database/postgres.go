@@ -57,6 +57,10 @@ type Options struct {
 	// to see which service owns a connection or a slow query.
 	// If empty, any application_name in the connection URL is kept.
 	AppName string
+
+	// Tracer, if set, is told of every query, batch and COPY (step 3c:
+	// tracing.DBTracer). nil traces nothing.
+	Tracer pgx.QueryTracer
 }
 
 // DefaultOptions returns sensible settings for a small service.
@@ -126,6 +130,7 @@ func NewPool(ctx context.Context, databaseURL string, opts Options) (*pgxpool.Po
 	if opts.AppName != "" {
 		cfg.ConnConfig.RuntimeParams["application_name"] = opts.AppName
 	}
+	cfg.ConnConfig.Tracer = opts.Tracer
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

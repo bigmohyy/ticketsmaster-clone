@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
@@ -170,5 +172,35 @@ func TestSiblingGroupedLoggersAreIndependent(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 2 || strings.Contains(lines[0], "second") || strings.Contains(lines[1], "first") {
 		t.Errorf("the siblings' attributes leaked into each other:\n%s", buf.String())
+	}
+}
+
+// A line logged inside a recorded span carries its trace and span IDs
+// (step 3c); inside one not sampled, or none, neither.
+func TestAddsTraceIDsFromContext(t *testing.T) {
+	sc := func(flags trace.TraceFlags) context.Context {
+		return trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    trace.TraceID{0x4b, 0xf9, 1},
+			SpanID:     trace.SpanID{0x0a, 2},
+			TraceFlags: flags,
+		}))
+	}
+	line := logLine(t, func(l *slog.Logger) { l.InfoContext(sc(trace.FlagsSampled), "hello") })
+	if line["trace_id"] != "4bf90100000000000000000000000000" || line["span_id"] != "0a02000000000000" {
+		t.Errorf("trace_id %v, span_id %v", line["trace_id"], line["span_id"])
+	}
+	// Inside a group, still at the top level.
+	line = logLine(t, func(l *slog.Logger) { l.WithGroup("g").InfoContext(sc(trace.FlagsSampled), "hello", "a", 1) })
+	if line["trace_id"] == nil {
+		t.Errorf("trace_id missing at the top level inside a group: %v", line)
+	}
+	for name, ctx := range map[string]context.Context{"not sampled": sc(0), "no span": context.Background()} {
+		line := logLine(t, func(l *slog.Logger) { l.InfoContext(ctx, "hello") })
+		if _, ok := line["trace_id"]; ok {
+			t.Errorf("%s: trace_id %v", name, line["trace_id"])
+		}
+		if _, ok := line["span_id"]; ok {
+			t.Errorf("%s: span_id %v", name, line["span_id"])
+		}
 	}
 }

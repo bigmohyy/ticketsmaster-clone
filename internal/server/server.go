@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
@@ -18,6 +19,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 )
 
 // healthPaths are polled by platforms every few seconds. They are logged at
@@ -43,6 +45,10 @@ type Deps struct {
 	// Metrics counts every request by route, method and status (Phase 2
 	// step 3). Optional: nil records nothing (tests that don't look).
 	Metrics *metrics.HTTP
+	// Tracing records a span for every request but the health checks, each
+	// in a new trace linked to the caller's (step 3c, T1). Optional: nil
+	// records nothing.
+	Tracing trace.TracerProvider
 	DB      Pinger
 	// Cache is checked by /readyz. Optional: leave it nil when Redis isn't
 	// configured. (Never a nil pointer in a non-nil interface: see main.)
@@ -123,6 +129,12 @@ func New(deps Deps) http.Handler {
 	// chi requires it before any route. Order matters: each one runs inside
 	// the ones above it.
 	r.Use(httpx.RequestID) // first, so everything after can use the ID
+	// Then the request's span, around everything else, so the logs, the
+	// queries and the calls inside it belong to its trace. A caller's trace
+	// is only linked: the API is public (T1).
+	if deps.Tracing != nil {
+		r.Use(tracing.Middleware(deps.Tracing, tracing.Always(tracing.LinkIncoming), healthPaths...))
+	}
 	// Right after: every answer is counted, 429s, timeouts and Recover's
 	// 500s included, under its route pattern.
 	if deps.Metrics != nil {

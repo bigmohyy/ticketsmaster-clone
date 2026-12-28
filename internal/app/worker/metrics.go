@@ -249,14 +249,14 @@ const totalsMaxAge = 2 * time.Second
 // totalsReader is what the totals collector needs of a checkout.Repository
 // (a fake in tests).
 type totalsReader interface {
-	Totals(ctx context.Context, alertAfter time.Duration) (checkout.Totals, error)
+	Totals(ctx context.Context, policy checkout.TotalsPolicy) (checkout.Totals, error)
 }
 
 var (
 	activeHoldsDesc = prometheus.NewDesc("checkout_active_holds",
 		"Holds active now and not yet past their expiry.", nil, nil)
 	holdsPastExpiryDesc = prometheus.NewDesc("checkout_holds_past_expiry",
-		"Holds still active past their expiry: the hold-expiry job is behind or stuck (a few for seconds is normal).", nil, nil)
+		"Holds still active past their expiry and due (a hold whose payment is in progress isn't, until PAYMENT_EXPIRY_GRACE after its session ended): the hold-expiry job is behind or stuck (a few for seconds is normal).", nil, nil)
 	paymentsInProgressDesc = prometheus.NewDesc("checkout_payments_in_progress",
 		"Payments pending with a checkout page whose session hasn't ended: fans who may be paying now.", nil, nil)
 	refundsOwedDesc = prometheus.NewDesc("checkout_refunds_owed",
@@ -278,10 +278,10 @@ var (
 // answers (an alert then sees no data, not a wrong zero), counts one
 // failure, and logs a warning at most once per 10 s.
 type totalsCollector struct {
-	repo       totalsReader
-	alertAfter time.Duration
-	now        func() time.Time // replaced in tests
-	warn       *logging.Throttled
+	repo   totalsReader
+	policy checkout.TotalsPolicy
+	now    func() time.Time // replaced in tests
+	warn   *logging.Throttled
 
 	// mu is held for a read and its keeping, so a scrape arriving during a
 	// read waits, then finds the fresh result.
@@ -292,10 +292,10 @@ type totalsCollector struct {
 	failures uint64
 }
 
-// newTotalsCollector returns the collector; alertAfter is
-// REFUND_ALERT_AFTER.
-func newTotalsCollector(repo totalsReader, alertAfter time.Duration) *totalsCollector {
-	return &totalsCollector{repo: repo, alertAfter: alertAfter, now: time.Now,
+// newTotalsCollector returns the collector, judging by policy
+// (REFUND_ALERT_AFTER and PAYMENT_EXPIRY_GRACE).
+func newTotalsCollector(repo totalsReader, policy checkout.TotalsPolicy) *totalsCollector {
+	return &totalsCollector{repo: repo, policy: policy, now: time.Now,
 		warn: logging.NewThrottled(logging.ThrottleEvery, time.Now)}
 }
 
@@ -317,7 +317,7 @@ func (c *totalsCollector) read() (checkout.Totals, uint64, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), totalsReadTimeout)
 	defer cancel()
-	c.totals, c.err = c.repo.Totals(ctx, c.alertAfter)
+	c.totals, c.err = c.repo.Totals(ctx, c.policy)
 	c.readAt = c.now()
 	if c.err != nil {
 		c.failures++

@@ -21,6 +21,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/webhooksig"
 )
 
@@ -33,6 +34,10 @@ type Config struct {
 	MetricsPort int
 	DatabaseURL string     // Postgres connection string
 	LogLevel    slog.Level // lowest level that is logged
+	// Tracing is where spans go and how many traces are kept (step 3c:
+	// OTEL_EXPORTER_OTLP_ENDPOINT, empty = off; TRACE_SAMPLE_RATIO, 0 to 1,
+	// default 1).
+	Tracing tracing.Config
 	// DBMaxConns is the most connections the API's database pool opens,
 	// 1 to 1000; WEBHOOK_MAX_CONCURRENT must stay below it. Read it
 	// through PoolOptions, so the pool and that check use one number.
@@ -356,6 +361,8 @@ type WorkerConfig struct {
 	DatabaseURL string
 	LogLevel    slog.Level
 	RedisURL    string
+	// Tracing is Config.Tracing: the same two settings.
+	Tracing tracing.Config
 	// SessionCleanupInterval is how often the worker deletes expired
 	// sessions (SESSION_CLEANUP_INTERVAL, default 1h, decided 2026-11-30,
 	// option 5B). Only the worker reads it; Load leaves it 0.
@@ -485,6 +492,11 @@ func loadShared(src source, errs *[]error) WorkerConfig {
 		*errs = append(*errs, err)
 	}
 	cfg.LogLevel = level
+
+	// OTEL_EXPORTER_OTLP_ENDPOINT and TRACE_SAMPLE_RATIO (step 3c).
+	tracingCfg, tracingErrs := tracing.ReadConfig(src, cfg.Env == "production")
+	cfg.Tracing = tracingCfg
+	*errs = append(*errs, tracingErrs...)
 	return cfg
 }
 
@@ -502,6 +514,7 @@ func Load(getenv func(string) string) (Config, error) {
 		DatabaseURL: shared.DatabaseURL,
 		RedisURL:    shared.RedisURL,
 		LogLevel:    shared.LogLevel,
+		Tracing:     shared.Tracing,
 	}
 
 	// PORT: optional, must be a valid port number. Defaults to 8081, not the

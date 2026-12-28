@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"slices"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
@@ -16,8 +18,9 @@ import (
 //     filter by field.
 //
 // Every log call made with a context (slog.InfoContext and friends) adds the
-// request ID from that context, if there is one, as "request_id", and the
-// logged-in user's ID, if there is one, as "user_id".
+// request ID from that context, if there is one, as "request_id", the
+// trace and span IDs of a recorded span in it as "trace_id" and "span_id",
+// and the logged-in user's ID, if there is one, as "user_id".
 func New(env string, level slog.Level, out io.Writer) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: level}
 
@@ -75,6 +78,11 @@ func (h contextHandler) Handle(ctx context.Context, rec slog.Record) error {
 	var top []slog.Attr
 	if id := reqctx.RequestID(ctx); id != "" {
 		top = append(top, slog.String("request_id", id))
+	}
+	// The trace the line belongs to (step 3c), when it is recorded: an ID
+	// of a trace that was not sampled would lead nowhere.
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		top = append(top, slog.String("trace_id", sc.TraceID().String()), slog.String("span_id", sc.SpanID().String()))
 	}
 	// The user first: without one (most log calls outside a logged-in
 	// request), the record's attributes needn't be searched at all. Inside a

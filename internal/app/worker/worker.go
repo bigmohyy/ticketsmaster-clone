@@ -47,6 +47,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 )
 
 const (
@@ -106,7 +107,17 @@ func Run(ctx context.Context, env app.Env) error {
 	)
 	env.UseLogger(logger)
 
-	pool, err := database.NewPool(ctx, cfg.DatabaseURL, database.DefaultOptions())
+	// Traces (step 3c): set up first, so its stop, deferred first, runs
+	// last, once every job has returned.
+	tp, stopTracing, err := env.Tracing(ctx, logger, cfg.Tracing, "ticketsmaster-worker", cfg.Env)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
+
+	poolOptions := database.DefaultOptions()
+	poolOptions.Tracer = tracing.NewDBTracer(tp)
+	pool, err := database.NewPool(ctx, cfg.DatabaseURL, poolOptions)
 	if err != nil {
 		return err
 	}
@@ -142,6 +153,7 @@ func Run(ctx context.Context, env app.Env) error {
 		if err != nil {
 			return err
 		}
+		redisCache.AddHook(tracing.NewRedisHook(tp, "cache"))
 		defer func() {
 			_ = redisCache.Close()
 			logger.Info("redis connections closed")
@@ -168,7 +180,8 @@ func Run(ctx context.Context, env app.Env) error {
 		logger.Warn("PAYMENT_PROVIDER_API_KEY is empty: the refunds job is off, so money owed back stays owed; set it to fakepay's FAKEPAY_API_KEY")
 	} else {
 		refunder, err = checkout.NewRefunder(checkout.NewRepository(pool),
-			checkout.NewHTTPProvider("fakepay", cfg.ProviderURL, cfg.ProviderAPIKey, config.PaymentProviderTimeout),
+			checkout.NewHTTPProvider("fakepay", cfg.ProviderURL, cfg.ProviderAPIKey, config.PaymentProviderTimeout).
+				WithTransport(tracing.Transport(tp, "fakepay", nil)),
 			checkout.RefundPolicy{
 				RetryMin: cfg.RefundRetryMin, RetryMax: cfg.RefundRetryMax, AlertAfter: cfg.RefundAlertAfter,
 				CallTimeout: config.PaymentProviderTimeout,
@@ -192,7 +205,10 @@ func Run(ctx context.Context, env app.Env) error {
 		jobNames = append(jobNames, "refunds")
 	}
 	m := newWorkerMetrics(registry, jobNames...)
-	registry.MustRegister(newTotalsCollector(checkout.NewRepository(pool), cfg.RefundAlertAfter))
+	w := jobWrappers{m: m, tp: tp}
+	registry.MustRegister(newTotalsCollector(checkout.NewRepository(pool), checkout.TotalsPolicy{
+		RefundAlertAfter: cfg.RefundAlertAfter, PaymentExpiryGrace: cfg.PaymentExpiryGrace,
+	}))
 	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
 	if err != nil {
 		return err
@@ -202,7 +218,7 @@ func Run(ctx context.Context, env app.Env) error {
 	// The jobs.
 	if warmer != nil {
 		wg.Go(func() {
-			jobs.RunEvery(ctx, "warm-cache", warmInterval, m.every("warm-cache", func(ctx context.Context) error {
+			jobs.RunEvery(ctx, "warm-cache", warmInterval, w.every("warm-cache", func(ctx context.Context) error {
 				return warmCache(ctx, warmer, m)
 			}))
 		})
@@ -210,7 +226,7 @@ func Run(ctx context.Context, env app.Env) error {
 	wg.Go(func() {
 		jobs.RunScheduled(ctx, "hold-expiry", jobs.Schedule{
 			MinWait: checkout.ExpiryMinWait, MaxWait: checkout.ExpiryMaxWait, Timeout: holdExpiryTimeout,
-		}, m.scheduled("hold-expiry", func(ctx context.Context) (time.Duration, error) {
+		}, w.scheduled("hold-expiry", func(ctx context.Context) (time.Duration, error) {
 			return expireHolds(ctx, expirer, m)
 		}))
 	})
@@ -220,14 +236,14 @@ func Run(ctx context.Context, env app.Env) error {
 		wg.Go(func() {
 			jobs.RunScheduled(ctx, "refunds", jobs.Schedule{
 				MinWait: refundsMinWait, MaxWait: refundsMaxWait, Timeout: refundsTimeout,
-			}, m.scheduled("refunds", func(ctx context.Context) (time.Duration, error) {
+			}, w.scheduled("refunds", func(ctx context.Context) (time.Duration, error) {
 				return runRefunds(ctx, refunder, overdueFailures, m)
 			}))
 		})
 	}
 
 	wg.Go(func() {
-		jobs.RunEvery(ctx, "session-cleanup", cfg.SessionCleanupInterval, m.every("session-cleanup", func(ctx context.Context) error {
+		jobs.RunEvery(ctx, "session-cleanup", cfg.SessionCleanupInterval, w.every("session-cleanup", func(ctx context.Context) error {
 			return cleanSessions(ctx, "session-cleanup", "sessions", cleaner, m)
 		}))
 	})
@@ -235,7 +251,7 @@ func Run(ctx context.Context, env app.Env) error {
 	// fan cleanup never uses up their deadline, and each has its own error
 	// line.
 	wg.Go(func() {
-		jobs.RunEvery(ctx, "org-session-cleanup", cfg.SessionCleanupInterval, m.every("org-session-cleanup", func(ctx context.Context) error {
+		jobs.RunEvery(ctx, "org-session-cleanup", cfg.SessionCleanupInterval, w.every("org-session-cleanup", func(ctx context.Context) error {
 			return cleanSessions(ctx, "org-session-cleanup", "organizer sessions", orgCleaner, m)
 		}))
 	})

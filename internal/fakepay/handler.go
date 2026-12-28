@@ -6,13 +6,17 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 )
 
 // Limits of a request.
@@ -36,8 +40,19 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// merchantRoutes are the routes behind the API key, which only our API
+// (and tests) call: "METHOD pattern". NewRouter puts the key check on
+// exactly these, and only these continue a caller's trace (3c fixes, T1).
+var merchantRoutes = []string{
+	"POST /sessions",
+	"POST /sessions/{id}/refund",
+	"POST /endpoint/enable",
+	"POST /events/{id}/resend",
+}
+
 // NewRouter returns fakepay's HTTP API (decided 2026-12-14, (b) and (c);
-// the last two routes added in review):
+// the last two routes added in review), its requests traced through tp
+// (step 3c):
 //
 //	POST /sessions                 create (the API key; idempotent by reference)
 //	GET  /sessions/{id}            read (open: the fan's payment page reads it)
@@ -46,9 +61,14 @@ type Pinger interface {
 //	POST /endpoint/enable          enable the webhook endpoint again (the API key)
 //	POST /events/{id}/resend       send a delivered or exhausted event again (the API key)
 //	GET  /healthz, /readyz
-func NewRouter(service *Service, apiKey string, db Pinger) http.Handler {
+func NewRouter(service *Service, apiKey string, db Pinger, tp trace.TracerProvider) http.Handler {
 	r := chi.NewRouter()
-	r.Use(httpx.RequestID, httpx.LogRequests("/healthz", "/readyz"), httpx.Recover)
+	// The span after RequestID, so it carries the ID, and around the log
+	// line, so the line carries the trace. The open routes link a caller's
+	// trace (anyone can call them); the merchant routes continue ours.
+	r.Use(httpx.RequestID,
+		tracing.Middleware(tp, traceIncoming(r), "/healthz", "/readyz"),
+		httpx.LogRequests("/healthz", "/readyz"), httpx.Recover)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -62,14 +82,35 @@ func NewRouter(service *Service, apiKey string, db Pinger) http.Handler {
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	h := handler{service: service}
-	merchant := requireAPIKey(apiKey)
-	r.With(merchant).Post("/sessions", h.create)
 	r.Get("/sessions/{id}", h.get)
 	r.Post("/sessions/{id}/complete", h.complete)
-	r.With(merchant).Post("/sessions/{id}/refund", h.refund)
-	r.With(merchant).Post("/endpoint/enable", h.enableEndpoint)
-	r.With(merchant).Post("/events/{id}/resend", h.resend)
+	merchant := requireAPIKey(apiKey)
+	handlers := map[string]http.HandlerFunc{
+		"POST /sessions":             h.create,
+		"POST /sessions/{id}/refund": h.refund,
+		"POST /endpoint/enable":      h.enableEndpoint,
+		"POST /events/{id}/resend":   h.resend,
+	}
+	for _, route := range merchantRoutes {
+		method, pattern, _ := strings.Cut(route, " ")
+		handle, ok := handlers[route]
+		if !ok {
+			panic("fakepay.NewRouter: no handler for " + route) // a bug in this file
+		}
+		r.With(merchant).Method(method, pattern, handle)
+	}
 	return r
+}
+
+// traceIncoming continues a caller's trace on the merchant routes and
+// links it on every other route, looked up in router before routing.
+func traceIncoming(router chi.Routes) tracing.IncomingPolicy {
+	return func(r *http.Request) tracing.Incoming {
+		if slices.Contains(merchantRoutes, routing.Method(r.Method)+" "+routing.Find(router, r)) {
+			return tracing.ContinueIncoming
+		}
+		return tracing.LinkIncoming
+	}
 }
 
 // requireAPIKey lets through only requests with "Authorization: Bearer

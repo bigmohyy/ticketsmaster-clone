@@ -112,6 +112,13 @@ func NewHTTPProvider(name, baseURL, apiKey string, timeout time.Duration) *HTTPP
 	}
 }
 
+// WithTransport sends the provider's requests through rt (step 3c: a
+// tracing.Transport) and returns p. Call it before the first request.
+func (p *HTTPProvider) WithTransport(rt http.RoundTripper) *HTTPProvider {
+	p.client.Transport = rt
+	return p
+}
+
 // Name is the provider's payment_providers row.
 func (p *HTTPProvider) Name() string { return p.name }
 

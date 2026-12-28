@@ -193,3 +193,18 @@ func TestOutcomeSlot(t *testing.T) {
 		t.Errorf("without a slot: %q, %q; want nothing", code, rule)
 	}
 }
+
+// A second WithOutcomeSlot keeps the first slot (the tracing middleware
+// creates it, the metrics middleware inside it asks again): both read what
+// the handler set.
+func TestOutcomeSlotCreatedOnce(t *testing.T) {
+	outer := WithOutcomeSlot(context.Background())
+	inner := WithOutcomeSlot(outer)
+	if inner != outer {
+		t.Error("a second WithOutcomeSlot made a new context")
+	}
+	SetErrorCode(inner, "hold_exists")
+	if code, _ := Outcome(outer); code != "hold_exists" {
+		t.Errorf("outer slot reads %q, want the inner layer's code", code)
+	}
+}

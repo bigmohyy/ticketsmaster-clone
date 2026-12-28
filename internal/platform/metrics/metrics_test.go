@@ -12,6 +12,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
 )
 
 // series returns the sum of the series of the metric whose labels include
@@ -110,7 +111,7 @@ func TestMiddlewareLabels(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
 
-			method := methodLabel(tt.method)
+			method := routing.Method(tt.method)
 			if got, ok := series(t, reg, "http_requests_total", map[string]string{"method": method, "route": tt.route, "status": tt.status}); !ok || got != 1 {
 				t.Errorf("http_requests_total{%s %s %s} = %v (exists %v), want 1", method, tt.route, tt.status, got, ok)
 			}

@@ -29,6 +29,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 )
 
 const (
@@ -64,12 +65,24 @@ func Run(ctx context.Context, env app.Env) error {
 	)
 	env.UseLogger(logger)
 
+	// Traces (step 3c): set up first, so its stop, deferred first, runs
+	// last. Its jobs record no trace of their own (they poll every half
+	// second); a webhook it sends starts one (a client span), which our
+	// API's request links to.
+	tp, stopTracing, err := env.Tracing(ctx, logger, cfg.Tracing, "fakepay", cfg.Env)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
+
 	// The jobs get a context of their own, cancelled when Run returns: when
 	// the server fails, they stop too.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pool, err := database.NewPool(ctx, cfg.DatabaseURL, database.DefaultOptions())
+	poolOptions := database.DefaultOptions()
+	poolOptions.Tracer = tracing.NewDBTracer(tp)
+	pool, err := database.NewPool(ctx, cfg.DatabaseURL, poolOptions)
 	if err != nil {
 		return err
 	}
@@ -95,14 +108,17 @@ func Run(ctx context.Context, env app.Env) error {
 		return err
 	}
 	service := fp.NewService(pool, fp.EndpointID, cfg.PublicURL, cfg.Delivery.RetryWindow)
-	deliverer := fp.NewDeliverer(pool, fp.EndpointID, cfg.Delivery)
+	deliverer := fp.NewDeliverer(pool, fp.EndpointID, cfg.Delivery).WithTransport(tracing.Transport(tp, "webhook", nil))
 
 	// Its metrics (Phase 2 step 3): the requests it answers, by route, on
-	// its own port, so a load test sees the provider's side too.
+	// its own port, so a load test sees the provider's side too. Its spans
+	// (3c) are the router's: the API-key routes continue our API's trace,
+	// so a payment's call and fakepay's work are one trace; the routes a
+	// fan's browser calls start their own.
 	registry := metrics.NewRegistry()
 	metrics.RegisterPool(registry, pool)
 	srv := &http.Server{
-		Handler:           metrics.NewHTTP(registry).Middleware(fp.NewRouter(service, cfg.APIKey, pool)),
+		Handler:           metrics.NewHTTP(registry).Middleware(fp.NewRouter(service, cfg.APIKey, pool, tp)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

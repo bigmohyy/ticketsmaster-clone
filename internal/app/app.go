@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Env is what Run gets from its caller instead of reading the process's
@@ -44,6 +46,11 @@ type Env struct {
 	// package logs through. main sets it; tests don't (three servers in one
 	// process would replace each other's).
 	DefaultLogger bool
+	// TracerProvider, if set, is the provider the program records its spans
+	// through instead of one built from its settings (step 3c): a test
+	// passes one recording in memory, one per program. Run never shuts it
+	// down.
+	TracerProvider trace.TracerProvider
 }
 
 // Check reports what is missing in env, so a caller's mistake is an error

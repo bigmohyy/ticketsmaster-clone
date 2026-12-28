@@ -1,21 +1,19 @@
 package metrics
 
 import (
-	"context"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
 )
 
 // unmatchedRoute is the route label of a request no route matched (a 404
 // or a scan of made-up paths): one series for all of them, never the path.
-const unmatchedRoute = "unmatched"
+const unmatchedRoute = routing.Unmatched
 
 // HTTP counts a server's requests: how many, how long they took, and how
 // many are in progress. Labels: the route pattern (chi's, e.g.
@@ -82,18 +80,11 @@ func NewHTTP(reg prometheus.Registerer) *HTTP {
 // answered.
 func (m *HTTP) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rctx := chi.RouteContext(r.Context())
-		if rctx == nil {
-			// A router finding a route context in the request uses it
-			// rather than one from its pool (which it would reset after
-			// serving, before this reads the pattern).
-			rctx = chi.NewRouteContext()
-			r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
-		}
+		r, rctx := routing.WithRouteContext(r)
 		// The slot every later layer records its refusal in.
 		r = r.WithContext(reqctx.WithOutcomeSlot(r.Context()))
 		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w}
+		rec := routing.NewStatusRecorder(w)
 		m.inFlight.Inc()
 		defer func() {
 			// A panic nothing below recovered (the API's Recover is
@@ -105,8 +96,8 @@ func (m *HTTP) Middleware(next http.Handler) http.Handler {
 			if p != nil {
 				status = http.StatusInternalServerError
 			}
-			route := routeLabel(rctx, r)
-			method := methodLabel(r.Method)
+			route := routing.Pattern(rctx, r)
+			method := routing.Method(r.Method)
 			code, rule := reqctx.Outcome(r.Context())
 			if p != nil {
 				code = "internal_error"
@@ -124,42 +115,6 @@ func (m *HTTP) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// routeLabel is the request's route pattern, or unmatchedRoute. A request
-// answered by middleware before the router matched it (the API's rate
-// limits, the Origin check and the in-progress cap run first, so a 429 or
-// 403 never reaches its route) has no pattern yet, or only a mount's
-// ("/api/v1/*"): its route is then looked up in the router the request
-// went through (the owner's decision (a), review of build step 3a), so the
-// refusals count under the route they were for. A path no route matches,
-// or a method the route lacks (404, 405), is unmatched. Around a router
-// (fakepay) there is no router to ask, and none is needed: nothing there
-// answers before routing.
-func routeLabel(rctx *chi.Context, r *http.Request) string {
-	route := rctx.RoutePattern()
-	if (route == "" || strings.HasSuffix(route, "/*")) && rctx.Routes != nil {
-		path := r.URL.RawPath
-		if path == "" {
-			path = r.URL.Path
-		}
-		route = rctx.Routes.Find(chi.NewRouteContext(), r.Method, path)
-	}
-	if route == "" || strings.HasSuffix(route, "/*") {
-		return unmatchedRoute
-	}
-	return route
-}
-
-// methodLabel is the method, or "other" for one outside the standard set
-// (a client can send any word: never a label value).
-func methodLabel(method string) string {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
-		http.MethodPatch, http.MethodDelete, http.MethodOptions:
-		return method
-	}
-	return "other"
-}
-
 // statusClass is "2xx", "3xx", "4xx" or "5xx" (anything else: "other").
 func statusClass(status int) string {
 	switch {
@@ -173,46 +128,4 @@ func statusClass(status int) string {
 		return "5xx"
 	}
 	return "other"
-}
-
-// statusRecorder remembers the status code a handler wrote. It implements
-// only Write and WriteHeader, plus Unwrap: a handler needing the
-// connection's other features (Phase 3's live seat updates over SSE flush
-// as they go) must reach them through http.ResponseController, which finds
-// the real writer through Unwrap, never with a type assertion such as
-// w.(http.Flusher), which fails on this wrapper.
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-// WriteHeader records the first status written.
-func (r *statusRecorder) WriteHeader(status int) {
-	if r.status == 0 {
-		r.status = status
-	}
-	r.ResponseWriter.WriteHeader(status)
-}
-
-// Write records 200 when the handler wrote a body without a status.
-func (r *statusRecorder) Write(b []byte) (int, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
-	return r.ResponseWriter.Write(b)
-}
-
-// Unwrap gives http.ResponseController the real writer (flushing, the
-// per-request deadlines).
-func (r *statusRecorder) Unwrap() http.ResponseWriter {
-	return r.ResponseWriter
-}
-
-// Status is the status written, 200 when the handler wrote nothing (what
-// Go's server sends then).
-func (r *statusRecorder) Status() int {
-	if r.status == 0 {
-		return http.StatusOK
-	}
-	return r.status
 }

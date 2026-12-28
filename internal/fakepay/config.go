@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/webhooksig"
 )
 
@@ -40,6 +41,9 @@ type Config struct {
 	// PollInterval is how often the delivery worker looks for due events.
 	PollInterval time.Duration
 	Delivery     DeliveryPolicy
+	// Tracing is the same two settings the API reads
+	// (OTEL_EXPORTER_OTLP_ENDPOINT, TRACE_SAMPLE_RATIO; step 3c).
+	Tracing tracing.Config
 }
 
 // minAPIKeyLength bounds FAKEPAY_API_KEY: a key anyone could guess
@@ -143,6 +147,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("FAKEPAY_DISABLE_AFTER (%s) must be at most FAKEPAY_RETRY_WINDOW (%s) minus FAKEPAY_RETRY_MAX (%s)",
 			cfg.Delivery.DisableAfter, cfg.Delivery.RetryWindow, cfg.Delivery.RetryMax))
 	}
+	tracingCfg, tracingErrs := tracing.ReadConfig(getenv, cfg.Env == "production")
+	cfg.Tracing = tracingCfg
+	errs = append(errs, tracingErrs...)
 	if len(errs) > 0 {
 		return Config{}, fmt.Errorf("invalid configuration:\n%w", errors.Join(errs...))
 	}

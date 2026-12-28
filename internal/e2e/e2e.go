@@ -32,6 +32,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/app"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/app/api"
@@ -98,6 +101,7 @@ type Env struct {
 	prevLog   *slog.Logger
 	transport *http.Transport
 	listeners []net.Listener
+	spans     map[string]*tracetest.SpanRecorder // by program, set before any starts
 
 	mu       sync.Mutex
 	allowed  []*regexp.Regexp
@@ -291,6 +295,24 @@ func (env *Env) startProgram(ctx context.Context, name string, run func(context.
 	env.mu.Unlock()
 
 	settings := env.settings
+	// Every span, in memory (step 3c): each program its own provider, as
+	// each has in production, so a test reads what each recorded (Spans).
+	// A test setting OTEL_EXPORTER_OTLP_ENDPOINT gets the programs' own
+	// providers instead, sending to that collector (Spans is then empty).
+	var tp trace.TracerProvider
+	if settings["OTEL_EXPORTER_OTLP_ENDPOINT"] == "" {
+		recorder := tracetest.NewSpanRecorder()
+		env.mu.Lock()
+		if env.spans == nil {
+			env.spans = map[string]*tracetest.SpanRecorder{}
+		}
+		env.spans[name] = recorder
+		env.mu.Unlock()
+		tp = sdktrace.NewTracerProvider(
+			sdktrace.WithSampler(sdktrace.AlwaysSample()),
+			sdktrace.WithSpanProcessor(recorder),
+		)
+	}
 	go func() {
 		defer close(p.finished)
 		p.err = run(ctx, app.Env{
@@ -299,6 +321,7 @@ func (env *Env) startProgram(ctx context.Context, name string, run func(context.
 			Listener:        ln,
 			MetricsListener: metricsLn,
 			Ready:           func(string) { readyOnce.Do(func() { close(ready) }) },
+			TracerProvider:  tp,
 		})
 	}()
 
@@ -416,6 +439,19 @@ func (env *Env) AllowErrors(pattern string) {
 // worker or fakepay) and the shared code's (no service).
 func (env *Env) Logs() []string {
 	return env.logs.Lines()
+}
+
+// Spans returns the spans a program ("api", "worker", "fakepay") has
+// ended so far, oldest first. Every span is recorded (no sampling), unless
+// the test set OTEL_EXPORTER_OTLP_ENDPOINT (then none here).
+func (env *Env) Spans(program string) []sdktrace.ReadOnlySpan {
+	env.mu.Lock()
+	recorder := env.spans[program]
+	env.mu.Unlock()
+	if recorder == nil {
+		return nil
+	}
+	return recorder.Ended()
 }
 
 // listen opens a socket on a free port of the loopback interface.

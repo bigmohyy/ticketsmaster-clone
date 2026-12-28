@@ -137,3 +137,35 @@ func TestLoadConfigDisableAfterInsideTheWindow(t *testing.T) {
 		}
 	}
 }
+
+// Tracing (step 3c): the API's two settings, off by default, their
+// problems reported with the rest.
+func TestLoadConfigTracing(t *testing.T) {
+	cfg, err := LoadConfig(env(validEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tracing.Endpoint != "" || cfg.Tracing.SampleRatio != 1 {
+		t.Errorf("default tracing %+v", cfg.Tracing)
+	}
+	e := validEnv()
+	e["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://jaeger:4318"
+	e["TRACE_SAMPLE_RATIO"] = "0.5"
+	if cfg, err := LoadConfig(env(e)); err != nil || cfg.Tracing.Endpoint != "http://jaeger:4318" || cfg.Tracing.SampleRatio != 0.5 {
+		t.Errorf("tracing %+v, %v", cfg.Tracing, err)
+	}
+	prod := validEnv()
+	prod["ENV"] = "production"
+	prod["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://jaeger:4318"
+	if _, err := LoadConfig(env(prod)); err == nil || !strings.Contains(err.Error(), "must be https in production") {
+		t.Errorf("production with an http endpoint: %v", err)
+	}
+	e["TRACE_SAMPLE_RATIO"] = "lots"
+	e["FAKEPAY_API_KEY"] = ""
+	_, err = LoadConfig(env(e))
+	for _, want := range []string{"TRACE_SAMPLE_RATIO", "FAKEPAY_API_KEY"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v, want %s reported", err, want)
+		}
+	}
+}

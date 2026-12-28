@@ -89,6 +89,13 @@ func NewDeliverer(conn Conn, endpointID int64, policy DeliveryPolicy) *Deliverer
 	}
 }
 
+// WithTransport sends the webhooks through rt (step 3c: a
+// tracing.Transport) and returns d. Call it before the first delivery.
+func (d *Deliverer) WithTransport(rt http.RoundTripper) *Deliverer {
+	d.client.Transport = rt
+	return d
+}
+
 // RunTimeout is one delivery run's deadline: a send's timeout plus a
 // margin, so a run always has time for at least one whole send and its
 // record.

@@ -66,6 +66,10 @@ func NewRedis(url string) (*Redis, error) {
 	return &Redis{client: client, breaker: b}, nil
 }
 
+// AddHook adds a go-redis hook to the client (step 3c: tracing.RedisHook).
+// Calls the breaker skips never reach it. Add hooks before the first call.
+func (r *Redis) AddHook(h redis.Hook) { r.client.AddHook(h) }
+
 // BreakerStats returns the state of the breaker in front of this client's
 // data calls (breaker.go), for metrics.
 func (r *Redis) BreakerStats() BreakerStats { return r.breaker.stats() }

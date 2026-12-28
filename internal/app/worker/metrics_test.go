@@ -315,20 +315,20 @@ func TestWorkerMetricsJobResults(t *testing.T) {
 type fakeTotals struct {
 	totals      checkout.Totals
 	err         error
-	alertAfter  time.Duration
+	policy      checkout.TotalsPolicy
 	hasDeadline bool
 	calls       atomic.Int32
 	// With entered set, each read signals it and then waits for release.
 	entered, release chan struct{}
 }
 
-func (f *fakeTotals) Totals(ctx context.Context, alertAfter time.Duration) (checkout.Totals, error) {
+func (f *fakeTotals) Totals(ctx context.Context, policy checkout.TotalsPolicy) (checkout.Totals, error) {
 	f.calls.Add(1)
 	if f.entered != nil {
 		f.entered <- struct{}{}
 		<-f.release
 	}
-	f.alertAfter = alertAfter
+	f.policy = policy
 	_, f.hasDeadline = ctx.Deadline()
 	return f.totals, f.err
 }
@@ -341,7 +341,7 @@ func TestTotalsCollector(t *testing.T) {
 	logs := captureLogs(t)
 	repo := &fakeTotals{totals: checkout.Totals{ActiveHolds: 4, HoldsPastExpiry: 6, PaymentsInProgress: 2, RefundsOwed: 3, RefundsOverdue: 1, RefundsGivenUp: 5}}
 	clock := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	c := newTotalsCollector(repo, 6*time.Hour)
+	c := newTotalsCollector(repo, checkout.TotalsPolicy{RefundAlertAfter: 6 * time.Hour, PaymentExpiryGrace: 2 * time.Minute})
 	c.now = func() time.Time { return clock }
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(c)
@@ -359,8 +359,8 @@ func TestTotalsCollector(t *testing.T) {
 	if n := repo.calls.Load(); n != 1 {
 		t.Errorf("%d reads for %d scrapes within 2 s, want 1", n, len(want))
 	}
-	if repo.alertAfter != 6*time.Hour || !repo.hasDeadline {
-		t.Errorf("read with alertAfter %s, deadline %v; want 6h and a deadline", repo.alertAfter, repo.hasDeadline)
+	if want := (checkout.TotalsPolicy{RefundAlertAfter: 6 * time.Hour, PaymentExpiryGrace: 2 * time.Minute}); repo.policy != want || !repo.hasDeadline {
+		t.Errorf("read with %+v, deadline %v; want %+v and a deadline", repo.policy, repo.hasDeadline, want)
 	}
 
 	repo.err = errors.New("checkout totals: connection refused")
@@ -396,7 +396,7 @@ func TestTotalsCollector(t *testing.T) {
 func TestTotalsCollectorOneReadInFlight(t *testing.T) {
 	repo := &fakeTotals{totals: checkout.Totals{ActiveHolds: 1}, entered: make(chan struct{}, 5), release: make(chan struct{})}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(newTotalsCollector(repo, time.Hour))
+	reg.MustRegister(newTotalsCollector(repo, checkout.TotalsPolicy{RefundAlertAfter: time.Hour}))
 
 	const scrapes = 5
 	results := make(chan float64, scrapes)

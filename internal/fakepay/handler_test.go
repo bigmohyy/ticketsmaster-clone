@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 const testAPIKey = "test-api-key-at-least-32-characters-long"
@@ -51,7 +53,7 @@ func errorCode(body map[string]any) string {
 func TestRouter(t *testing.T) {
 	tx := testTx(t)
 	s := newTestService(t, tx, "http://merchant.test/webhook")
-	h := NewRouter(s, testAPIKey, pinger{})
+	h := NewRouter(s, testAPIKey, pinger{}, noop.NewTracerProvider())
 	expires := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	create := `{"reference":"pay_http","amount_cents":12950,"currency":"USD","expires_at":"` + expires + `"}`
 
@@ -164,7 +166,7 @@ func TestRouter(t *testing.T) {
 	if code, _ := call(t, h, "GET", "/readyz", "", ""); code != 200 {
 		t.Errorf("/readyz: %d", code)
 	}
-	if code, _ := call(t, NewRouter(s, testAPIKey, pinger{errors.New("down")}), "GET", "/readyz", "", ""); code != 503 {
+	if code, _ := call(t, NewRouter(s, testAPIKey, pinger{errors.New("down")}, noop.NewTracerProvider()), "GET", "/readyz", "", ""); code != 503 {
 		t.Errorf("/readyz with the database down: %d; want 503", code)
 	}
 }

@@ -32,7 +32,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
 		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT", "DB_MAX_CONNS",
 		"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER",
-		"METRICS_PORT", "WORKER_METRICS_PORT",
+		"METRICS_PORT", "WORKER_METRICS_PORT", "OTEL_EXPORTER_OTLP_ENDPOINT", "TRACE_SAMPLE_RATIO",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -992,5 +992,61 @@ func TestLoadPaymentExpiryGraceBound(t *testing.T) {
 	setEnv(t, map[string]string{"DATABASE_URL": validURL, "PAYMENT_EXPIRY_GRACE": "1h1s"})
 	if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "PAYMENT_EXPIRY_GRACE must be at most 1h0m0s") {
 		t.Errorf("1h1s: %v; want refused", err)
+	}
+}
+
+// Tracing (step 3c): off by default with every trace kept; both loaders
+// read the two settings and report their problems with the rest (their
+// rules are tracing.ReadConfig's, tested there).
+func TestLoadTracing(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	cfg, err := Load(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tracing.Endpoint != "" || cfg.Tracing.SampleRatio != 1 {
+		t.Errorf("default tracing %+v, want off, ratio 1", cfg.Tracing)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318", "TRACE_SAMPLE_RATIO": "0.1"})
+	cfg, err = Load(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := LoadWorker(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]float64{"Load": cfg.Tracing.SampleRatio, "LoadWorker": worker.Tracing.SampleRatio} {
+		if got != 0.1 {
+			t.Errorf("%s: ratio %v, want 0.1", name, got)
+		}
+	}
+	if cfg.Tracing.Endpoint != "http://localhost:4318" || worker.Tracing.Endpoint != "http://localhost:4318" {
+		t.Errorf("endpoints %q, %q", cfg.Tracing.Endpoint, worker.Tracing.Endpoint)
+	}
+
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "OTEL_EXPORTER_OTLP_ENDPOINT": "localhost", "TRACE_SAMPLE_RATIO": "2", "PORT": "x"})
+	for name, load := range map[string]func() error{
+		"Load":       func() error { _, err := Load(os.Getenv); return err },
+		"LoadWorker": func() error { _, err := LoadWorker(os.Getenv); return err },
+	} {
+		err := load()
+		for _, want := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "TRACE_SAMPLE_RATIO"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %s reported", name, err, want)
+			}
+		}
+	}
+
+	// Production: https only (3c fixes).
+	setEnv(t, map[string]string{"DATABASE_URL": validURL, "ENV": "production", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://jaeger:4318"})
+	for name, load := range map[string]func() error{
+		"Load":       func() error { _, err := Load(os.Getenv); return err },
+		"LoadWorker": func() error { _, err := LoadWorker(os.Getenv); return err },
+	} {
+		if err := load(); err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_ENDPOINT must be https in production") {
+			t.Errorf("%s in production with an http endpoint: %v", name, err)
+		}
 	}
 }

@@ -62,6 +62,17 @@ SELECT
     WHERE
       hold_status = 'active'
       AND expires_at <= now()
+      AND NOT EXISTS (
+        SELECT
+          1
+        FROM
+          payments p
+        WHERE
+          p.hold_id = holds.hold_id
+          AND p.payment_status = 'pending'
+          AND p.checkout_url IS NOT NULL
+          AND p.session_expires_at > now() - $1::bigint * interval '1 millisecond'
+      )
   )::bigint AS holds_past_expiry,
   (
     SELECT
@@ -92,7 +103,7 @@ SELECT
       refund_due_at IS NOT NULL
       AND payment_status IN ('succeeded', 'failed')
       AND refund_failed_at IS NULL
-      AND refund_due_at <= now() - $1::bigint * interval '1 millisecond'
+      AND refund_due_at <= now() - $2::bigint * interval '1 millisecond'
   )::bigint AS refunds_overdue,
   (
     SELECT
@@ -106,6 +117,11 @@ SELECT
   )::bigint AS refunds_given_up
 `
 
+type CheckoutTotalsParams struct {
+	GraceMs      int64
+	AlertAfterMs int64
+}
+
 type CheckoutTotalsRow struct {
 	ActiveHolds        int64
 	HoldsPastExpiry    int64
@@ -117,15 +133,17 @@ type CheckoutTotalsRow struct {
 
 // CheckoutTotals counts what exists right now, for the worker's metrics
 // (Phase 2 step 3b, read at the scrape): holds active and not yet past
-// their expiry, holds still active past it (the expiry job is behind or
-// stuck), payments in progress (pending with a checkout page whose session
+// their expiry, holds still active past it that the expiry job would
+// expire now (it is behind or stuck: a hold whose payment is in progress
+// isn't due until its session ended grace_ms ago, the same condition as
+// ListExpiredHolds; 3c fixes), payments in progress (pending with a checkout page whose session
 // hasn't ended), refunds owed and not given up, those owed for longer than
 // alert_after_ms (REFUND_ALERT_AFTER), and refunds given up on
 // (refund_failed_at). Each count reads a partial index:
 // holds_active_expires_at_idx, payments_pending_expiry_idx,
 // payments_refunds_owed_idx.
-func (q *Queries) CheckoutTotals(ctx context.Context, alertAfterMs int64) (CheckoutTotalsRow, error) {
-	row := q.db.QueryRow(ctx, checkoutTotals, alertAfterMs)
+func (q *Queries) CheckoutTotals(ctx context.Context, arg CheckoutTotalsParams) (CheckoutTotalsRow, error) {
+	row := q.db.QueryRow(ctx, checkoutTotals, arg.GraceMs, arg.AlertAfterMs)
 	var i CheckoutTotalsRow
 	err := row.Scan(
 		&i.ActiveHolds,

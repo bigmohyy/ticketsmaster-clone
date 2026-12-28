@@ -132,9 +132,13 @@ type outcomeSlot struct {
 }
 
 // WithOutcomeSlot returns a copy of ctx with an empty outcome slot, which
-// SetErrorCode and SetLimitRule fill and Outcome reads. The metrics
-// middleware creates it, first, so every later layer can fill it.
+// SetErrorCode and SetLimitRule fill and Outcome reads, or ctx itself when
+// it has one already: the tracing middleware creates it, else the metrics
+// middleware, before every layer that fills it, and both read the same one.
 func WithOutcomeSlot(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot); ok {
+		return ctx
+	}
 	return context.WithValue(ctx, outcomeSlotKey, &outcomeSlot{})
 }
 

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/trace/noop"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/fakepay"
 )
 
@@ -195,7 +197,7 @@ func TestHTTPProviderAgainstFakepay(t *testing.T) {
 		t.Fatalf("fakepay's schema (its migrations applied?): %v", err)
 	}
 	apiKey := strings.Repeat("k", 32)
-	srv := httptest.NewServer(fakepay.NewRouter(fakepay.NewService(tx, endpointID, "http://fakepay.test", 10*time.Minute), apiKey, noPing{}))
+	srv := httptest.NewServer(fakepay.NewRouter(fakepay.NewService(tx, endpointID, "http://fakepay.test", 10*time.Minute), apiKey, noPing{}, noop.NewTracerProvider()))
 	defer srv.Close()
 
 	expires := time.Now().Add(5 * time.Minute).Truncate(time.Microsecond)

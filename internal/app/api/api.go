@@ -30,6 +30,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/metrics"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/redisx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/tracing"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/server"
 )
 
@@ -71,12 +72,22 @@ func Run(ctx context.Context, env app.Env) error {
 	)
 	env.UseLogger(logger)
 
+	// Traces (step 3c): set up first, so its stop, deferred first, runs
+	// last, once nothing records any more.
+	tp, stopTracing, err := env.Tracing(ctx, logger, cfg.Tracing, "ticketsmaster-api", cfg.Env)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
+
 	// Resources are closed by defer, in reverse order of opening. They close
 	// only after the HTTP server has stopped, so no request is still using
 	// them. Each new resource gets its defer right after it is opened.
 	// DB_MAX_CONNS: the same number WEBHOOK_MAX_CONCURRENT was checked
 	// against.
-	pool, err := database.NewPool(ctx, cfg.DatabaseURL, cfg.PoolOptions())
+	poolOptions := cfg.PoolOptions()
+	poolOptions.Tracer = tracing.NewDBTracer(tp)
+	pool, err := database.NewPool(ctx, cfg.DatabaseURL, poolOptions)
 	if err != nil {
 		return err
 	}
@@ -148,6 +159,7 @@ func Run(ctx context.Context, env app.Env) error {
 		if err != nil {
 			return err
 		}
+		limitsClient.AddHook(tracing.NewRedisHook(tp, "limits"))
 		defer func() {
 			_ = limitsClient.Close()
 			logger.Info("rate limit redis connections closed")
@@ -240,6 +252,7 @@ func Run(ctx context.Context, env app.Env) error {
 		if err != nil {
 			return err
 		}
+		redisCache.AddHook(tracing.NewRedisHook(tp, "cache"))
 		defer func() {
 			_ = redisCache.Close()
 			logger.Info("redis connections closed")
@@ -299,7 +312,8 @@ func Run(ctx context.Context, env app.Env) error {
 	// webhook sells or frees a hold's tickets, so both clear the seat
 	// cache like the holds do.
 	payments, err := checkout.NewPayments(checkout.NewRepository(pool),
-		checkout.NewHTTPProvider("fakepay", cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, cfg.Payments.ProviderTimeout),
+		checkout.NewHTTPProvider("fakepay", cfg.Payments.ProviderURL, cfg.Payments.ProviderAPIKey, cfg.Payments.ProviderTimeout).
+			WithTransport(tracing.Transport(tp, "fakepay", nil)),
 		seatCache,
 		checkout.PaymentPolicy{
 			HoldExtension: cfg.Payments.HoldExtension, HoldMaxLifetime: cfg.Payments.HoldMaxLifetime,
@@ -367,6 +381,7 @@ func Run(ctx context.Context, env app.Env) error {
 	srv := &http.Server{
 		Handler: server.New(server.Deps{
 			Metrics:        metrics.NewHTTP(registry),
+			Tracing:        tp,
 			DB:             pool,
 			Cache:          cachePinger,
 			RateLimitStore: rateLimitStore,

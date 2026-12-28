@@ -79,6 +79,14 @@ func TestReadConfig(t *testing.T) {
 		{name: "grpc scheme", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "grpc://localhost:4317"}, wantErrs: []string{"OTEL_EXPORTER_OTLP_ENDPOINT must be an http"}},
 		{name: "a query", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318/?a=b"}, wantErrs: []string{"OTEL_EXPORTER_OTLP_ENDPOINT must be an http"}},
 		{name: "credentials", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://user:s3cret@localhost:4318"}, wantErrs: []string{"must not hold credentials"}},
+		{name: "production, http and credentials together", production: true, env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://user:s3cret@jaeger:4318"},
+			wantErrs: []string{"must be https in production", "must not hold credentials"}},
+		{name: "the full traces URL", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318/v1/traces"},
+			wantErrs: []string{"base URL, like http://localhost:4318, without /v1/traces"}},
+		{name: "the full traces URL with a slash", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.example.test/collector/v1/traces/"},
+			wantErrs: []string{"without /v1/traces"}},
+		{name: "a path only like the traces one", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318/v1/tracesx"},
+			want: Config{Endpoint: "http://localhost:4318/v1/tracesx", SampleRatio: 1}},
 		{name: "ratio above 1 and a bad URL together", env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "nope", "TRACE_SAMPLE_RATIO": "1.5"},
 			wantErrs: []string{"OTEL_EXPORTER_OTLP_ENDPOINT", `TRACE_SAMPLE_RATIO must be a number from 0 to 1, got "1.5"`}},
 		{name: "negative ratio", env: map[string]string{"TRACE_SAMPLE_RATIO": "-0.1"}, wantErrs: []string{"TRACE_SAMPLE_RATIO"}},
@@ -590,6 +598,24 @@ func TestDBTracer(t *testing.T) {
 		cp := named(rec.Ended(), "COPY seats")
 		if v, _ := attrOf(cp, "db.rows"); cp == nil || v.AsInt64() != 5 {
 			t.Errorf("COPY span %+v", cp)
+		}
+	})
+
+	// pgx gives a batch no row count: a batch that succeeds carries no
+	// db.rows (an empty tag would read as 0 rows).
+	t.Run("a batch has no db.rows", func(t *testing.T) {
+		tp, rec := recording(t)
+		tr := NewDBTracer(tp)
+		ctx, parent := inSpan(tp)
+		bctx := tr.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: &pgx.Batch{}})
+		tr.TraceBatchEnd(bctx, nil, pgx.TraceBatchEndData{})
+		parent.End()
+		batch := named(rec.Ended(), "batch")
+		if batch == nil || batch.Status().Code != codes.Unset {
+			t.Fatalf("batch span %+v", batch)
+		}
+		if _, ok := attrOf(batch, "db.rows"); ok {
+			t.Errorf("a batch span carries db.rows")
 		}
 	})
 }

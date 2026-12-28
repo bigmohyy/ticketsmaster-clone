@@ -39,19 +39,24 @@ var (
 // end call finds it (and never ends the caller's span instead).
 type dbSpanKey struct{}
 
-// start starts a span named name under ctx's span, when that one is
-// recorded.
+// recorded reports whether ctx's span is recorded: the start functions
+// check it before working out a name, so a query outside a recorded span
+// costs nothing.
+func recorded(ctx context.Context) bool {
+	return trace.SpanFromContext(ctx).IsRecording()
+}
+
+// start starts a span named name under ctx's span (the caller has checked
+// recorded).
 func (t *DBTracer) start(ctx context.Context, name string, attrs ...attribute.KeyValue) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	attrs = append(attrs, attribute.String("db.system.name", "postgresql"))
 	ctx, span := t.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
 	return context.WithValue(ctx, dbSpanKey{}, span)
 }
 
-// end ends the span start put in ctx, if any, with the result.
-func end(ctx context.Context, tag pgconn.CommandTag, err error) {
+// end ends the span start put in ctx, if any, with the result; db.rows
+// only when withRows (a batch's tag is empty, not a count).
+func end(ctx context.Context, tag pgconn.CommandTag, err error, withRows bool) {
 	span, ok := ctx.Value(dbSpanKey{}).(trace.Span)
 	if !ok {
 		return
@@ -67,21 +72,29 @@ func end(ctx context.Context, tag pgconn.CommandTag, err error) {
 		span.SetStatus(codes.Error, errorClass(err))
 		return
 	}
-	span.SetAttributes(attribute.Int64("db.rows", tag.RowsAffected()))
+	if withRows {
+		span.SetAttributes(attribute.Int64("db.rows", tag.RowsAffected()))
+	}
 }
 
 // TraceQueryStart starts a query's span.
 func (t *DBTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if !recorded(ctx) {
+		return ctx
+	}
 	return t.start(ctx, QueryName(data.SQL))
 }
 
 // TraceQueryEnd ends it.
 func (t *DBTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
-	end(ctx, data.CommandTag, data.Err)
+	end(ctx, data.CommandTag, data.Err, true)
 }
 
 // TraceBatchStart starts a batch's span, "batch".
 func (t *DBTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	if !recorded(ctx) {
+		return ctx
+	}
 	n := 0
 	if data.Batch != nil {
 		n = data.Batch.Len()
@@ -96,19 +109,23 @@ func (t *DBTracer) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	}
 }
 
-// TraceBatchEnd ends the batch's span.
+// TraceBatchEnd ends the batch's span, without db.rows (pgx gives a batch
+// no count).
 func (t *DBTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {
-	end(ctx, pgconn.CommandTag{}, data.Err)
+	end(ctx, pgconn.CommandTag{}, data.Err, false)
 }
 
 // TraceCopyFromStart starts a COPY's span, "COPY table".
 func (t *DBTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
+	if !recorded(ctx) {
+		return ctx
+	}
 	return t.start(ctx, "COPY "+strings.Join(data.TableName, "."))
 }
 
 // TraceCopyFromEnd ends it.
 func (t *DBTracer) TraceCopyFromEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	end(ctx, data.CommandTag, data.Err)
+	end(ctx, data.CommandTag, data.Err, true)
 }
 
 // QueryName is a query's span name: the sqlc name from its first line

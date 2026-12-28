@@ -42,7 +42,8 @@ type Pinger interface {
 
 // merchantRoutes are the routes behind the API key, which only our API
 // (and tests) call: "METHOD pattern". NewRouter puts the key check on
-// exactly these, and only these continue a caller's trace (3c fixes, T1).
+// exactly these, and only these continue a caller's trace, and only when
+// the request carries the key (3c fixes, T1).
 var merchantRoutes = []string{
 	"POST /sessions",
 	"POST /sessions/{id}/refund",
@@ -64,10 +65,11 @@ var merchantRoutes = []string{
 func NewRouter(service *Service, apiKey string, db Pinger, tp trace.TracerProvider) http.Handler {
 	r := chi.NewRouter()
 	// The span after RequestID, so it carries the ID, and around the log
-	// line, so the line carries the trace. The open routes link a caller's
-	// trace (anyone can call them); the merchant routes continue ours.
+	// line, so the line carries the trace. A caller's trace is continued
+	// only on a merchant route with the API key (our API); every other
+	// request, which anyone can send, only links it.
 	r.Use(httpx.RequestID,
-		tracing.Middleware(tp, traceIncoming(r), "/healthz", "/readyz"),
+		tracing.Middleware(tp, traceIncoming(r, apiKey), "/healthz", "/readyz"),
 		httpx.LogRequests("/healthz", "/readyz"), httpx.Recover)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
@@ -102,34 +104,47 @@ func NewRouter(service *Service, apiKey string, db Pinger, tp trace.TracerProvid
 	return r
 }
 
-// traceIncoming continues a caller's trace on the merchant routes and
-// links it on every other route, looked up in router before routing.
-func traceIncoming(router chi.Routes) tracing.IncomingPolicy {
+// traceIncoming continues a caller's trace only on a merchant route (looked
+// up in router before routing) whose request carries the API key: the
+// tracing middleware runs before requireAPIKey, so without this check
+// anyone could pick fakepay's trace IDs and its sampling through a request
+// the key check then refuses. Every other request links the caller's trace.
+func traceIncoming(router chi.Routes, apiKey string) tracing.IncomingPolicy {
+	hasKey := apiKeyChecker(apiKey)
 	return func(r *http.Request) tracing.Incoming {
-		if slices.Contains(merchantRoutes, routing.Method(r.Method)+" "+routing.Find(router, r)) {
+		if slices.Contains(merchantRoutes, routing.Method(r.Method)+" "+routing.Find(router, r)) && hasKey(r) {
 			return tracing.ContinueIncoming
 		}
 		return tracing.LinkIncoming
 	}
 }
 
-// requireAPIKey lets through only requests with "Authorization: Bearer
-// <key>" (the scheme in any case, as RFC 9110 has it), the key compared in
-// constant time (both sides hashed first, so the lengths don't show
-// either).
+// requireAPIKey lets through only requests with the API key
+// (apiKeyChecker).
 func requireAPIKey(key string) func(http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(key))
+	hasKey := apiKeyChecker(key)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			scheme, given, found := strings.Cut(r.Header.Get("Authorization"), " ")
-			ok := found && strings.EqualFold(scheme, "Bearer")
-			sum := sha256.Sum256([]byte(given))
-			if !ok || subtle.ConstantTimeCompare(sum[:], want[:]) != 1 {
+			if !hasKey(r) {
 				httpx.WriteError(w, r, errInvalidAPIKey)
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// apiKeyChecker reports whether a request carries "Authorization: Bearer
+// <key>" (the scheme in any case, as RFC 9110 has it), the key compared in
+// constant time (both sides hashed first, so the lengths don't show
+// either).
+func apiKeyChecker(key string) func(*http.Request) bool {
+	want := sha256.Sum256([]byte(key))
+	return func(r *http.Request) bool {
+		scheme, given, found := strings.Cut(r.Header.Get("Authorization"), " ")
+		ok := found && strings.EqualFold(scheme, "Bearer")
+		sum := sha256.Sum256([]byte(given))
+		return subtle.ConstantTimeCompare(sum[:], want[:]) == 1 && ok
 	}
 }
 

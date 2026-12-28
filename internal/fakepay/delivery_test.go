@@ -30,6 +30,9 @@ type merchant struct {
 	body     []byte
 	delay    time.Duration
 	received []received
+	// arrived, when set, is signalled (without blocking) as each send
+	// arrives, before the delay: a test cuts a send off at that moment.
+	arrived chan struct{}
 }
 
 type received struct {
@@ -45,8 +48,14 @@ func (m *merchant) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &ev)
 	m.mu.Lock()
 	m.received = append(m.received, received{r.Header.Get(webhooksig.Header), body, ev.ID, ev.Type})
-	status, delay, answer := m.status, m.delay, m.body
+	status, delay, answer, arrived := m.status, m.delay, m.body, m.arrived
 	m.mu.Unlock()
+	if arrived != nil {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+	}
 	time.Sleep(delay)
 	if status == 0 {
 		status = http.StatusOK
@@ -544,7 +553,21 @@ func TestDeliveryCutOffByShutdownRecordsNothing(t *testing.T) {
 	session := paidSession(t, s, "pay_shutdown", Knobs{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	time.AfterFunc(100*time.Millisecond, cancel)
+	// Cancelled once the send has reached the merchant, never during a
+	// query (a fixed timer could fire while the claim is still being
+	// written, under -race load, and pgx then closes the test's
+	// connection).
+	arrived := make(chan struct{}, 1)
+	m.mu.Lock()
+	m.arrived = arrived
+	m.mu.Unlock()
+	go func() {
+		select {
+		case <-arrived:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	if _, err := d.DeliverDue(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("DeliverDue cut off: %v; want context.Canceled", err)
 	}

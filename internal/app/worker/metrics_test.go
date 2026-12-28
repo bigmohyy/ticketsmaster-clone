@@ -17,6 +17,7 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/catalog"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
 
@@ -426,5 +427,16 @@ func TestTotalsCollectorOneReadInFlight(t *testing.T) {
 	}
 	if n := repo.calls.Load(); n != 1 {
 		t.Errorf("%d reads for %d concurrent scrapes, want 1", n, scrapes)
+	}
+}
+
+// The worker judges its totals by its own settings: the grace the
+// hold-expiry job waits and the age the overdue check alerts at, read
+// from the configuration (not defaults).
+func TestTotalsPolicyFromTheConfig(t *testing.T) {
+	cfg := config.WorkerConfig{RefundAlertAfter: 7 * time.Hour, PaymentExpiryGrace: 3*time.Minute + 5*time.Second}
+	want := checkout.TotalsPolicy{RefundAlertAfter: 7 * time.Hour, PaymentExpiryGrace: 3*time.Minute + 5*time.Second}
+	if got := totalsPolicy(cfg); got != want {
+		t.Errorf("totalsPolicy = %+v, want %+v", got, want)
 	}
 }

@@ -50,8 +50,11 @@ var propagator = propagation.TraceContext{}
 // routing still gets its route), with the method, route, status, request ID
 // and API error code. A 5xx marks it failed; so does a panic nothing below
 // recovered, recorded as the 500 it becomes and raised again. Put it after
-// RequestID and before LogRequests and the metrics middleware: it creates
-// the outcome slot the metrics read too.
+// RequestID (so its spans carry the ID) and before LogRequests (so the log
+// line carries the trace). Its order with the metrics middleware doesn't
+// matter: whichever runs first creates the outcome slot
+// (reqctx.WithOutcomeSlot) and the other reuses it, so both read the same
+// error code.
 func Middleware(tp trace.TracerProvider, policy IncomingPolicy, skip ...string) func(http.Handler) http.Handler {
 	tracer := tp.Tracer(instrumentation)
 	return func(next http.Handler) http.Handler {

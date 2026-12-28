@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
@@ -178,23 +179,35 @@ func TestSiblingGroupedLoggersAreIndependent(t *testing.T) {
 // A line logged inside a recorded span carries its trace and span IDs
 // (step 3c); inside one not sampled, or none, neither.
 func TestAddsTraceIDsFromContext(t *testing.T) {
-	sc := func(flags trace.TraceFlags) context.Context {
-		return trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    trace.TraceID{0x4b, 0xf9, 1},
-			SpanID:     trace.SpanID{0x0a, 2},
-			TraceFlags: flags,
-		}))
-	}
-	line := logLine(t, func(l *slog.Logger) { l.InfoContext(sc(trace.FlagsSampled), "hello") })
-	if line["trace_id"] != "4bf90100000000000000000000000000" || line["span_id"] != "0a02000000000000" {
-		t.Errorf("trace_id %v, span_id %v", line["trace_id"], line["span_id"])
+	recorded := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	ctx, span := recorded.Tracer("test").Start(context.Background(), "op")
+	defer span.End()
+	sc := span.SpanContext()
+	line := logLine(t, func(l *slog.Logger) { l.InfoContext(ctx, "hello") })
+	if line["trace_id"] != sc.TraceID().String() || line["span_id"] != sc.SpanID().String() {
+		t.Errorf("trace_id %v, span_id %v, want %v %v", line["trace_id"], line["span_id"], sc.TraceID(), sc.SpanID())
 	}
 	// Inside a group, still at the top level.
-	line = logLine(t, func(l *slog.Logger) { l.WithGroup("g").InfoContext(sc(trace.FlagsSampled), "hello", "a", 1) })
+	line = logLine(t, func(l *slog.Logger) { l.WithGroup("g").InfoContext(ctx, "hello", "a", 1) })
 	if line["trace_id"] == nil {
 		t.Errorf("trace_id missing at the top level inside a group: %v", line)
 	}
-	for name, ctx := range map[string]context.Context{"not sampled": sc(0), "no span": context.Background()} {
+
+	// No IDs unless the span is being recorded here: a caller's sampled
+	// span this program only carries, an unsampled span, an ended one.
+	remote := trace.ContextWithRemoteSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{0x4b, 0xf9, 1}, SpanID: trace.SpanID{0x0a, 2}, TraceFlags: trace.FlagsSampled, Remote: true,
+	}))
+	unsampledCtx, unsampled := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample())).Tracer("test").Start(context.Background(), "op")
+	defer unsampled.End()
+	endedCtx, ended := recorded.Tracer("test").Start(context.Background(), "op")
+	ended.End()
+	for name, ctx := range map[string]context.Context{
+		"a caller's sampled span": remote,
+		"not sampled":             unsampledCtx,
+		"ended":                   endedCtx,
+		"no span":                 context.Background(),
+	} {
 		line := logLine(t, func(l *slog.Logger) { l.InfoContext(ctx, "hello") })
 		if _, ok := line["trace_id"]; ok {
 			t.Errorf("%s: trace_id %v", name, line["trace_id"])

@@ -10,6 +10,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/checkout"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/jobs"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 )
@@ -290,6 +291,14 @@ type totalsCollector struct {
 	totals   checkout.Totals
 	err      error
 	failures uint64
+}
+
+// totalsPolicy is the worker's settings the totals are judged by: the same
+// REFUND_ALERT_AFTER as the overdue check and the same
+// PAYMENT_EXPIRY_GRACE as the hold-expiry job, so a hold the job may not
+// expire yet is never counted past its expiry.
+func totalsPolicy(cfg config.WorkerConfig) checkout.TotalsPolicy {
+	return checkout.TotalsPolicy{RefundAlertAfter: cfg.RefundAlertAfter, PaymentExpiryGrace: cfg.PaymentExpiryGrace}
 }
 
 // newTotalsCollector returns the collector, judging by policy

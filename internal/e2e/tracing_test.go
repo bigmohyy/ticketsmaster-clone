@@ -42,6 +42,18 @@ func TestPurchaseIsTraced(t *testing.T) {
 	p := startPaying(t, env)
 	env.Fakepay.Complete(t, p.payment.SessionID(), e2e.Pay{})
 	paid := p.fan.WaitForPayment(t, p.payment.PaymentID, "succeeded")
+	// One request carries a caller's trace with a tracestate: the API's
+	// span links it, but nothing of the tracestate may be kept.
+	const stateMarker = "callerstate7q"
+	read, err := http.NewRequest(http.MethodGet, env.APIURL+fmt.Sprintf("/api/v1/payments/%d", p.payment.PaymentID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	read.Header.Set("tracestate", "vendor="+stateMarker+",other=x")
+	if r, err := p.fan.Do(read); err != nil || r.Status != http.StatusOK {
+		t.Fatalf("read the payment with a tracestate: %v %v", r, err)
+	}
 	resp, err := http.Get(env.APIURL + "/healthz")
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +76,9 @@ func TestPurchaseIsTraced(t *testing.T) {
 	}, "the webhook's span and fakepay's delivery span")
 	api := env.Spans("api")
 	fakepay := env.Spans("fakepay")
+	if read := findSpan(api, "GET /api/v1/payments/{payment_id}", func(s sdktrace.ReadOnlySpan) bool { return len(s.Links()) == 1 }); read == nil {
+		t.Errorf("no span linking the caller's trace for GET /api/v1/payments/{payment_id} among %v", spanNames(api))
+	}
 
 	// The hold: a server span named by its route, the claim inside it.
 	hold := findSpan(api, "POST /api/v1/holds", nil)
@@ -151,10 +166,11 @@ func TestPurchaseIsTraced(t *testing.T) {
 	// Nothing a span carries (its name, attributes, status, events, links)
 	// is private: no SQL, no query string, no raw path or ID, no email; no
 	// health check is traced. Text that only this purchase has is searched
-	// for anywhere; its numeric IDs as a whole text value (a status code or
-	// a row count can share their digits).
+	// for anywhere; its numeric IDs as a whole value, text or number (a
+	// status code or a row count can share their digits, and only those
+	// count attributes may equal an ID by chance).
 	sessionID := p.payment.SessionID()
-	private := []string{"?", p.fan.Email, sessionID, "healthz",
+	private := []string{"?", p.fan.Email, sessionID, "healthz", stateMarker,
 		fmt.Sprintf("/holds/%d", p.hold.HoldID), fmt.Sprintf("/payments/%d", p.payment.PaymentID),
 		fmt.Sprintf("/orders/%d", *paid.OrderID), fmt.Sprintf("/tickets/%d", p.ticket)}
 	ids := []string{strconv.FormatInt(p.hold.HoldID, 10), strconv.FormatInt(p.payment.PaymentID, 10),
@@ -162,7 +178,9 @@ func TestPurchaseIsTraced(t *testing.T) {
 	// Names (of spans, of a batch's events) may be a query's first keyword
 	// ("SELECT" for a hand-written one); values never hold SQL.
 	sql := []string{"SELECT", "select ", "UPDATE ", "INSERT ", "DELETE "}
-	check := func(program, span, where, text string, isText bool) {
+	// counts are the numeric attributes that are never IDs.
+	counts := []attribute.Key{"http.response.status_code", "db.rows", "db.operation.batch.size"}
+	check := func(program, span, where, text string, isWhole bool) {
 		bads := private
 		if where != "name" && where != "event" {
 			bads = append(slices.Clone(private), sql...)
@@ -172,7 +190,7 @@ func TestPurchaseIsTraced(t *testing.T) {
 				t.Errorf("%s: span %q: %s %q contains %q", program, span, where, text, bad)
 			}
 		}
-		if isText && slices.Contains(ids, text) {
+		if isWhole && slices.Contains(ids, text) {
 			t.Errorf("%s: span %q: %s is an ID (%q)", program, span, where, text)
 		}
 	}
@@ -181,7 +199,9 @@ func TestPurchaseIsTraced(t *testing.T) {
 			if kv.Key == "db.query.text" || kv.Key == "db.statement" || kv.Key == "url.full" || kv.Key == "url.path" || kv.Key == "url.query" {
 				t.Errorf("%s: span %q carries %s", program, span, kv.Key)
 			}
-			check(program, span, where+" "+string(kv.Key), kv.Value.String(), kv.Value.Type() == attribute.STRING)
+			whole := kv.Value.Type() == attribute.STRING ||
+				((kv.Value.Type() == attribute.INT64 || kv.Value.Type() == attribute.FLOAT64) && !slices.Contains(counts, kv.Key))
+			check(program, span, where+" "+string(kv.Key), kv.Value.String(), whole)
 		}
 	}
 	for program, spans := range map[string][]sdktrace.ReadOnlySpan{"api": api, "fakepay": fakepay, "worker": env.Spans("worker")} {

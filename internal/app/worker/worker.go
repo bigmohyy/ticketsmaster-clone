@@ -206,9 +206,7 @@ func Run(ctx context.Context, env app.Env) error {
 	}
 	m := newWorkerMetrics(registry, jobNames...)
 	w := jobWrappers{m: m, tp: tp}
-	registry.MustRegister(newTotalsCollector(checkout.NewRepository(pool), checkout.TotalsPolicy{
-		RefundAlertAfter: cfg.RefundAlertAfter, PaymentExpiryGrace: cfg.PaymentExpiryGrace,
-	}))
+	registry.MustRegister(newTotalsCollector(checkout.NewRepository(pool), totalsPolicy(cfg)))
 	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
 	if err != nil {
 		return err

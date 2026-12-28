@@ -79,9 +79,12 @@ func (h contextHandler) Handle(ctx context.Context, rec slog.Record) error {
 	if id := reqctx.RequestID(ctx); id != "" {
 		top = append(top, slog.String("request_id", id))
 	}
-	// The trace the line belongs to (step 3c), when it is recorded: an ID
-	// of a trace that was not sampled would lead nowhere.
-	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+	// The trace the line belongs to (step 3c), only while its span is being
+	// recorded here: the ID of a trace that was not sampled, or of a
+	// caller's span this program only carries (never recorded by us),
+	// would lead nowhere.
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		sc := span.SpanContext()
 		top = append(top, slog.String("trace_id", sc.TraceID().String()), slog.String("span_id", sc.SpanID().String()))
 	}
 	// The user first: without one (most log calls outside a logged-in

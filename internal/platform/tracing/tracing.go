@@ -55,16 +55,24 @@ func ReadConfig(getenv func(string) string, production bool) (Config, []error) {
 	cfg := Config{Endpoint: strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_ENDPOINT")), SampleRatio: 1}
 	if cfg.Endpoint != "" {
 		u, err := url.Parse(cfg.Endpoint)
-		switch {
-		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "":
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 			errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must be an http:// or https:// base URL without a query, like http://localhost:4318"))
-		case production && u.Scheme != "https":
-			errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must be https in production"))
-		case u.User != nil:
-			// Credentials go in OTEL_EXPORTER_OTLP_HEADERS (read by the
-			// exporter itself), so the URL, which the exporter's errors
-			// quote, is never a secret.
-			errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must not hold credentials: put them in OTEL_EXPORTER_OTLP_HEADERS"))
+		} else {
+			// Every problem of a well-formed URL, reported together.
+			if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1/traces") {
+				// New adds /v1/traces itself: the full URL would send to
+				// /v1/traces/v1/traces and lose every span.
+				errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must be the collector's base URL, like http://localhost:4318, without /v1/traces (added by the program)"))
+			}
+			if production && u.Scheme != "https" {
+				errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must be https in production"))
+			}
+			if u.User != nil {
+				// Credentials go in OTEL_EXPORTER_OTLP_HEADERS (read by the
+				// exporter itself), so the URL, which the exporter's errors
+				// quote, is never a secret.
+				errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must not hold credentials: put them in OTEL_EXPORTER_OTLP_HEADERS"))
+			}
 		}
 	}
 	if raw := strings.TrimSpace(getenv("TRACE_SAMPLE_RATIO")); raw != "" {

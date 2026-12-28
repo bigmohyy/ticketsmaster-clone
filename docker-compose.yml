@@ -70,6 +70,96 @@ services:
     volumes:
       - redis-limits-data:/data
 
+  # The observability stack (docs/api-design.md 7.3, build step 3d), in a
+  # profile of its own: plain `docker compose up -d` doesn't start it;
+  # `docker compose --profile observability up -d` starts it with the rest.
+  # Every port is published on 127.0.0.1 only. Versions pinned.
+  #
+  # Prometheus (http://localhost:9090): scrapes the three programs, which
+  # run on this machine (go run), through host.docker.internal, and the two
+  # Redis exporters; evaluates the alert rules. 7 days kept in a volume.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [observability]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    # host.docker.internal exists on Docker Desktop; this line adds it on
+    # Linux too (there the programs need METRICS_ADDR=0.0.0.0).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # One exporter per Redis (S3 A): their memory, for the redis-limits alert
+  # and the dashboards. Prometheus reaches them on the compose network.
+  redis-exporter-cache:
+    image: oliver006/redis_exporter:v1.100.0
+    profiles: [observability]
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on: [redis]
+  redis-exporter-limits:
+    image: oliver006/redis_exporter:v1.100.0
+    profiles: [observability]
+    environment:
+      REDIS_ADDR: redis://redis-limits:6379
+    depends_on: [redis-limits]
+
+  # Jaeger (http://localhost:16686): the programs send spans to
+  # http://localhost:4318 when OTEL_EXPORTER_OTLP_ENDPOINT is set to it.
+  # In memory only (observability/jaeger/config.yaml). Pinned at 2.20.0:
+  # 2.21 removed the HTTP API Grafana's Jaeger datasource reads
+  # (/api/services, /api/traces); move up once Grafana reads Jaeger's v3
+  # API (open-items).
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    profiles: [observability]
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    volumes:
+      - ./observability/jaeger/config.yaml:/etc/jaeger/config.yaml:ro
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
+
+  # Grafana (http://localhost:3000): the Prometheus and Jaeger datasources
+  # and the dashboards are loaded from observability/grafana. Anyone on
+  # this machine can view and use Explore without logging in; saving needs
+  # the admin login (GRAFANA_ADMIN_PASSWORD in .env, "admin" if unset:
+  # development only, and the port is on 127.0.0.1). Grafana stores the
+  # admin password in the grafana-data volume when it first creates it:
+  # changing GRAFANA_ADMIN_PASSWORD later has no effect until that volume
+  # is removed (docker volume rm ticketsmaster_grafana-data).
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [observability]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      # Explore (and unsaved panel edits) for viewers. Deprecated in Grafana
+      # 13 (a WARN at start), still working in the pinned 13.4.1; when it's
+      # removed, use the admin login or Jaeger's own UI (open-items).
+      GF_USERS_VIEWERS_CAN_EDIT: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/api.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [prometheus, jaeger]
+
 volumes:
   pgdata:
   redis-limits-data:
+  prometheus-data:
+  grafana-data:

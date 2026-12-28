@@ -86,3 +86,42 @@ func TestTotals(t *testing.T) {
 		t.Errorf("after giving up: %+v (was %+v); want one fewer owed and overdue, one more given up", last, after)
 	}
 }
+
+// The oldest due hold's age (3d fixes, item 1): how long it has been due,
+// from its expiry, or from the end of its payment's grace when a payment
+// was in progress (it wasn't due before). Ages of 300 days, so no other
+// row in the database is older. In a transaction now() stays the same, so
+// the ages are exact.
+func TestTotalsOldestHoldPastExpiry(t *testing.T) {
+	tx := testTx(t)
+	ctx := context.Background()
+	repo := NewRepository(tx)
+	f := newFixture(t, tx, 1)
+	p := newTestPayments(t, tx, &fakeProvider{})
+	policy := TotalsPolicy{RefundAlertAfter: time.Hour, PaymentExpiryGrace: 2 * time.Minute}
+	const days300 = 300 * 24 * time.Hour
+
+	_, hold, payment, _ := paying(t, tx, p, f, "oldest", f.tickets[0])
+	exec(t, tx, `UPDATE holds SET expires_at = now() - interval '300 days' WHERE hold_id = $1`, hold.ID)
+	exec(t, tx, `UPDATE payments SET session_expires_at = now() - interval '300 days' WHERE payment_id = $1`, payment.ID)
+	got, err := repo.Totals(ctx, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := days300 - 2*time.Minute; got.OldestPastExpiry != want {
+		t.Errorf("a hold whose payment's session ended with it: oldest %v, want %v (due since its grace ended)", got.OldestPastExpiry, want)
+	}
+
+	// No payment in progress any more: due since its expiry.
+	exec(t, tx, `UPDATE payments SET payment_status = 'failed' WHERE payment_id = $1`, payment.ID)
+	if got, err := repo.Totals(ctx, policy); err != nil || got.OldestPastExpiry != days300 {
+		t.Errorf("without a payment in progress: oldest %v, %v; want %v", got.OldestPastExpiry, err, days300)
+	}
+
+	// Expired by the worker: no longer counted (another, younger hold may
+	// now be the oldest, never this one).
+	exec(t, tx, `UPDATE holds SET hold_status = 'expired', ended_at = now() WHERE hold_id = $1`, hold.ID)
+	if got, err := repo.Totals(ctx, policy); err != nil || got.OldestPastExpiry >= days300-2*time.Minute {
+		t.Errorf("after it expired: oldest %v, %v; want it gone", got.OldestPastExpiry, err)
+	}
+}

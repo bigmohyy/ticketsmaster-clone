@@ -1,0 +1,20 @@
+# Grafana's datasources (build step 3d), loaded at start: Prometheus for
+# the dashboards, Jaeger for traces (Explore → Jaeger). Their uids are
+# what the dashboards refer to.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false

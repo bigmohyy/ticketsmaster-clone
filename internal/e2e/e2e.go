@@ -160,23 +160,53 @@ func Start(t *testing.T, overrides ...Settings) *Env {
 // returned. The test fails if the API starts.
 func StartAPIErr(t *testing.T, overrides Settings) error {
 	t.Helper()
+	return startAloneErr(t, "api", overrides, true)
+}
+
+// StartOwnMetricsErr starts only the named program ("api", "worker" or
+// "fakepay") with the harness's settings and the overrides, but without
+// the harness's metrics socket, so it opens its own from its metrics
+// address and port settings; it expects the program to refuse to start
+// and returns the error its Run returned. The overrides must make that
+// socket fail (an address not on this machine), or a development program
+// holding the default port could be in the way.
+func StartOwnMetricsErr(t *testing.T, program string, overrides Settings) error {
+	t.Helper()
+	return startAloneErr(t, program, overrides, false)
+}
+
+// startAloneErr is StartAPIErr and StartOwnMetricsErr.
+func startAloneErr(t *testing.T, name string, overrides Settings, metricsSocket bool) error {
+	t.Helper()
+	runs := map[string]func(context.Context, app.Env) error{"api": api.Run, "worker": worker.Run, "fakepay": fakepay.Run}
+	run, ok := runs[name]
+	if !ok {
+		t.Fatalf("no program %q", name)
+	}
 	env := newEnv(t, []Settings{overrides})
 	// The refusal is returned to the test, which judges it: the cleanup
 	// doesn't report it again as an unclean stop.
 	env.stopByTest.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	env.cancel = cancel
-	apiLn := env.listen(t)
+	// The public sockets are the harness's, so a program never tries the
+	// default port (a development API or fakepay may hold it); the worker
+	// has none.
+	apiLn, fakepayLn := env.listen(t), env.listen(t)
 	env.APIURL = "http://" + apiLn.Addr().String()
-	// Its own metrics socket too, so it never tries the default port (a
-	// development API may hold it).
-	metricsLn := env.listenMetrics(t, "api")
-	// fakepay isn't started: the API only calls it when a fan pays.
-	env.FakepayURL = "http://127.0.0.1:9"
+	env.FakepayURL = "http://" + fakepayLn.Addr().String()
+	ln := map[string]net.Listener{"api": apiLn, "fakepay": fakepayLn}[name]
+	// Its own metrics socket too, unless the test is about the program's.
+	var metricsLn net.Listener
+	if metricsSocket {
+		metricsLn = env.listenMetrics(t, name)
+	}
+	// Nothing else is started: the API only calls fakepay when a fan pays,
+	// and fakepay the API when it delivers an event.
 	env.fillSettings([]Settings{overrides})
-	err := env.startProgram(ctx, "api", api.Run, apiLn, metricsLn)
+	err := env.startProgram(ctx, name, run, ln, metricsLn)
 	if err == nil {
-		t.Fatal("the API started; the test expected it to refuse")
+		t.Fatalf("%s started; the test expected it to refuse", name)
 	}
 	var refused *startRefusedError
 	if !errors.As(err, &refused) {

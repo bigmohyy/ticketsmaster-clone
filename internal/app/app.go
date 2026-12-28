@@ -79,18 +79,10 @@ func (env Env) Listen(port string) (net.Listener, error) {
 }
 
 // ListenMetrics returns env.MetricsListener when set, otherwise a new
-// listener on port, for the metrics server.
-//
-// It listens on every interface, like the public port: a decision of step
-// 3 (7.3), so a Prometheus in Docker can reach it; METRICS_ADDR, to choose
-// the interface, is checked in build step 3d (open-items).
-func (env Env) ListenMetrics(port string) (net.Listener, error) {
-	return env.listenMetricsOn("", port)
-}
-
-// listenMetricsOn is ListenMetrics on one host ("" for every interface);
-// tests pass 127.0.0.1, which needs no firewall permission.
-func (env Env) listenMetricsOn(host, port string) (net.Listener, error) {
+// listener on host:port, for the metrics server. host is the program's
+// METRICS_ADDR (FAKEPAY_METRICS_ADDR): 127.0.0.1 unless set, so a metrics
+// port is never open to the network by default (step 3d, S2 B).
+func (env Env) ListenMetrics(host, port string) (net.Listener, error) {
 	if env.MetricsListener != nil {
 		return env.MetricsListener, nil
 	}

@@ -32,6 +32,12 @@ type Config struct {
 	// MetricsPort is the port of the metrics server, /metrics only (step
 	// 3, M2 A): never the public API's. (METRICS_PORT, default 9091)
 	MetricsPort int
+	// MetricsAddr is the interface the metrics server listens on, an IP
+	// address (METRICS_ADDR, default 127.0.0.1: never open to the network
+	// unless asked; 0.0.0.0 for every interface, as a container or a
+	// Prometheus on another machine needs; step 3d, S2 B). The worker
+	// reads it too.
+	MetricsAddr string
 	DatabaseURL string     // Postgres connection string
 	LogLevel    slog.Level // lowest level that is logged
 	// Tracing is where spans go and how many traces are kept (step 3c:
@@ -394,6 +400,9 @@ type WorkerConfig struct {
 	// Only the worker reads it; Load leaves it 0 (the API's is
 	// Config.MetricsPort).
 	MetricsPort int
+	// MetricsAddr is the interface the metrics server listens on
+	// (METRICS_ADDR, shared with the API: Config.MetricsAddr).
+	MetricsAddr string
 }
 
 // The bounds of SESSION_CLEANUP_INTERVAL. Each run's deadline is one
@@ -407,11 +416,12 @@ const (
 
 // LoadWorker reads the worker's configuration through getenv (as Load does):
 // ENV, DATABASE_URL, REDIS_URL and LOG_LEVEL, PAYMENT_PROVIDER_URL and
-// PAYMENT_PROVIDER_API_KEY, and PAYMENT_EXPIRY_GRACE, checked as Load
-// checks them, and the worker's own SESSION_CLEANUP_INTERVAL, REFUND_*
-// and WORKER_METRICS_PORT settings (the last compared with the API's PORT
-// and METRICS_PORT, which it reads for that only). Every problem is
-// reported together.
+// PAYMENT_PROVIDER_API_KEY, PAYMENT_EXPIRY_GRACE and METRICS_ADDR (the
+// address its metrics server listens on, shared with the API), checked as
+// Load checks them, and the worker's own SESSION_CLEANUP_INTERVAL,
+// REFUND_* and WORKER_METRICS_PORT settings (the last compared with the
+// API's PORT and METRICS_PORT, which it reads for that only). Every
+// problem is reported together.
 func LoadWorker(getenv func(string) string) (WorkerConfig, error) {
 	src := source(getenv)
 	var errs []error
@@ -497,8 +507,21 @@ func loadShared(src source, errs *[]error) WorkerConfig {
 	tracingCfg, tracingErrs := tracing.ReadConfig(src, cfg.Env == "production")
 	cfg.Tracing = tracingCfg
 	*errs = append(*errs, tracingErrs...)
+
+	// METRICS_ADDR (step 3d, S2 B): the metrics servers' interface, the
+	// API's and the worker's (they share .env).
+	cfg.MetricsAddr = src.env("METRICS_ADDR", DefaultMetricsAddr)
+	if net.ParseIP(cfg.MetricsAddr) == nil {
+		*errs = append(*errs, fmt.Errorf("METRICS_ADDR must be an IP address (127.0.0.1 for this machine only, 0.0.0.0 for every interface), got %q", cfg.MetricsAddr))
+	}
 	return cfg
 }
+
+// DefaultMetricsAddr is the metrics servers' interface unless METRICS_ADDR
+// says otherwise: this machine only. A Prometheus in Docker Desktop still
+// reaches it through host.docker.internal; on Linux, or from another
+// machine or container, set 0.0.0.0 (step 3d, S2 B).
+const DefaultMetricsAddr = "127.0.0.1"
 
 // Load reads the API's configuration through getenv (os.Getenv in main;
 // a map in tests, so each server a test starts has its own settings).
@@ -511,6 +534,7 @@ func Load(getenv func(string) string) (Config, error) {
 	shared := loadShared(src, &errs)
 	cfg := Config{
 		Env:         shared.Env,
+		MetricsAddr: shared.MetricsAddr,
 		DatabaseURL: shared.DatabaseURL,
 		RedisURL:    shared.RedisURL,
 		LogLevel:    shared.LogLevel,

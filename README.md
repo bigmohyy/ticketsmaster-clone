@@ -40,7 +40,7 @@ The dev seed comes with one: **`owner@organizer.dev.test`**, an owner of Live Na
 
 ## Stack
 
-Go, chi, PostgreSQL 17 (pgx, sqlc, goose), Redis 7.4 (a cache, and a second instance for rate limits), `log/slog`, Docker Compose, Postman for API checks.
+Go, chi, PostgreSQL 17 (pgx, sqlc, goose), Redis 7.4 (a cache, and a second instance for rate limits), `log/slog`, Prometheus metrics and OpenTelemetry traces (Prometheus, Grafana and Jaeger locally), Docker Compose, Postman for API checks.
 
 ```
 cmd/api        the HTTP API (port 8081)
@@ -49,6 +49,7 @@ cmd/fakepay    the fake payment provider (port 8090)
 cmd/orgadmin   creates organizations, their owners, and teams
 internal/      one package per feature (catalog, auth, checkout, orders, organizer) plus platform/ (shared infrastructure)
 db/            migrations, sqlc queries, the dev seed
+observability/ Prometheus (scrape config, alert rules and their tests), Grafana (datasources, dashboards), Jaeger
 docs/          the design and the open items
 ```
 
@@ -75,6 +76,22 @@ You need Go (see `go.mod`), Docker, [goose](https://github.com/pressly/goose), a
    go run ./cmd/fakepay
    go run ./cmd/worker
    ```
+
+## Observability
+
+Each program serves Prometheus metrics on a port of its own (the API 9091, the worker 9092, fakepay 9093; on 127.0.0.1 unless `METRICS_ADDR` / `FAKEPAY_METRICS_ADDR` say otherwise) and sends OpenTelemetry traces when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. A compose profile runs the rest locally:
+
+```sh
+docker compose --profile observability up -d   # Prometheus, Grafana, Jaeger, a Redis exporter per Redis
+```
+
+Then set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` in `.env` and start the three programs.
+
+- **Grafana**, <http://localhost:3000>: three dashboards in the Ticketsmaster folder. **API** (requests by route, errors by code, latency, rate limits, the pool, the breakers, fakepay's requests), **Checkout** (holds, payments, webhook events, orders, refunds), **Worker and dependencies** (job runs, every pool, both Redis servers, scrape health). Viewing and Explore need no login (Explore → Jaeger searches traces; Jaeger's own UI below does the same). Saving needs the admin login: `GRAFANA_ADMIN_PASSWORD` (`admin` if unset), read only when the `grafana-data` volume is first created, so changing it later means `docker volume rm ticketsmaster_grafana-data`.
+- **Jaeger**, <http://localhost:16686>: every request, query, Redis call and provider call. A purchase is two traces: the payment's (the API's `POST /api/v1/payments` continuing into fakepay's `POST /sessions`) and the webhook's, which links to fakepay's delivery. Log lines carry `trace_id`, which Jaeger looks up directly. Its Service list holds only the programs that have sent spans: the API and the worker from their start, fakepay from its first call (its own jobs aren't traced), so reload the page after the first payment.
+- **Prometheus**, <http://localhost:9090>: the raw metrics and the alert rules (`observability/prometheus/alerts.yml`, each tested in `alerts_test.yml`) on its Alerts page. Nothing sends alerts yet.
+
+On Linux, set `METRICS_ADDR=0.0.0.0` and `FAKEPAY_METRICS_ADDR=0.0.0.0`: a container there can't reach the host's 127.0.0.1.
 
 ## Tests
 
@@ -104,7 +121,7 @@ The collection's description lists what to reset before each run.
 
 GitHub Actions runs three jobs on every push and every night ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
-- **Checks:** gofmt, build, `go vet`, [staticcheck](https://staticcheck.dev) (settings in `staticcheck.conf`), [govulncheck](https://go.dev/doc/security/vuln/) (known security holes our code can reach), the sqlc code up to date, no file named for one operating system, and the tests that need no database.
+- **Checks:** gofmt, build, `go vet`, [staticcheck](https://staticcheck.dev) (settings in `staticcheck.conf`), [govulncheck](https://go.dev/doc/security/vuln/) (known security holes our code can reach), the sqlc code up to date, no file named for one operating system, the tests that need no database, and the observability files (`promtool` checks Prometheus's config and runs the alert rules' tests; the compose file and the dashboards are validated).
 - **Tests:** Postgres and both Redis servers from `docker-compose.yml`, every migration up, down to an empty database and up again, the seed, then the whole suite under `-race`.
 - **Postman:** the API and fakepay built and started with throwaway secrets, the whole collection run with the Postman CLI, and no ERROR allowed in either server's log.
 
@@ -120,6 +137,6 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ## Roadmap
 
 1. **Phase 1:** the core loop and the organizer side (above).
-2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers, metrics and tracing, a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
+2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing and dashboards, a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

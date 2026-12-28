@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,6 +23,10 @@ type Config struct {
 	// MetricsPort is the metrics server's port, /metrics only (Phase 2
 	// step 3) (FAKEPAY_METRICS_PORT, default 9093).
 	MetricsPort string
+	// MetricsAddr is the interface the metrics server listens on, an IP
+	// address (FAKEPAY_METRICS_ADDR, default 127.0.0.1, this machine only;
+	// 0.0.0.0 for every interface; step 3d, S2 B).
+	MetricsAddr string
 	// DatabaseURL is FAKEPAY_DATABASE_URL, else DATABASE_URL (the same
 	// Postgres in development; fakepay's tables are in its own schema).
 	DatabaseURL string
@@ -105,6 +110,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 				errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_PORT must differ from %s (both %d)", key, p))
 			}
 		}
+	}
+	cfg.MetricsAddr = get("FAKEPAY_METRICS_ADDR", "127.0.0.1")
+	if net.ParseIP(cfg.MetricsAddr) == nil {
+		errs = append(errs, fmt.Errorf("FAKEPAY_METRICS_ADDR must be an IP address (127.0.0.1 for this machine only, 0.0.0.0 for every interface), got %q", cfg.MetricsAddr))
 	}
 	cfg.DatabaseURL = get("FAKEPAY_DATABASE_URL", get("DATABASE_URL", ""))
 	if cfg.DatabaseURL == "" {

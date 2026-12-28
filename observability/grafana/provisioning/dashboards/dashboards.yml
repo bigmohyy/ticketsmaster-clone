@@ -1,0 +1,13 @@
+# Grafana loads every dashboard in observability/grafana/dashboards at
+# start, into the "Ticketsmaster" folder (build step 3d). They are files in
+# the repo: a change made in Grafana's editor isn't saved back; export the
+# JSON and commit it instead.
+apiVersion: 1
+providers:
+  - name: ticketsmaster
+    folder: Ticketsmaster
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

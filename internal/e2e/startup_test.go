@@ -103,3 +103,25 @@ func TestSameRedisUnderTwoNames(t *testing.T) {
 		t.Errorf("error %q, want the same-server refusal", err)
 	}
 }
+
+// TestMetricsAddressIsTheSetting: each program is started alone without
+// the harness's metrics socket, its metrics address set to 192.0.2.1 (a
+// documentation address no machine has). Checks that each refuses to
+// start because it can't listen there: each program opens its metrics
+// socket on the address its settings give (METRICS_ADDR, and
+// FAKEPAY_METRICS_ADDR for fakepay), not on a fixed one (3d's fixes,
+// item 7).
+func TestMetricsAddressIsTheSetting(t *testing.T) {
+	for program, key := range map[string]string{
+		"api":     "METRICS_ADDR",
+		"worker":  "METRICS_ADDR",
+		"fakepay": "FAKEPAY_METRICS_ADDR",
+	} {
+		t.Run(program, func(t *testing.T) {
+			err := e2e.StartOwnMetricsErr(t, program, e2e.Settings{key: "192.0.2.1"})
+			if msg := err.Error(); !strings.Contains(msg, "listen for metrics") || !strings.Contains(msg, "192.0.2.1") {
+				t.Errorf("%s: error %q, want it to fail listening for metrics on 192.0.2.1", program, msg)
+			}
+		})
+	}
+}

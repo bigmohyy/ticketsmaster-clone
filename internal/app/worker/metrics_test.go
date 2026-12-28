@@ -340,7 +340,8 @@ func (f *fakeTotals) Totals(ctx context.Context, policy checkout.TotalsPolicy) (
 // warning; the next read after the database is back shows them again.
 func TestTotalsCollector(t *testing.T) {
 	logs := captureLogs(t)
-	repo := &fakeTotals{totals: checkout.Totals{ActiveHolds: 4, HoldsPastExpiry: 6, PaymentsInProgress: 2, RefundsOwed: 3, RefundsOverdue: 1, RefundsGivenUp: 5}}
+	repo := &fakeTotals{totals: checkout.Totals{ActiveHolds: 4, HoldsPastExpiry: 6, OldestPastExpiry: 90500 * time.Millisecond,
+		PaymentsInProgress: 2, RefundsOwed: 3, RefundsOverdue: 1, RefundsGivenUp: 5}}
 	clock := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	c := newTotalsCollector(repo, checkout.TotalsPolicy{RefundAlertAfter: 6 * time.Hour, PaymentExpiryGrace: 2 * time.Minute})
 	c.now = func() time.Time { return clock }
@@ -348,7 +349,7 @@ func TestTotalsCollector(t *testing.T) {
 	reg.MustRegister(c)
 
 	want := map[string]float64{
-		"checkout_active_holds": 4, "checkout_holds_past_expiry": 6, "checkout_payments_in_progress": 2,
+		"checkout_active_holds": 4, "checkout_holds_past_expiry": 6, "checkout_oldest_hold_past_expiry_seconds": 90.5, "checkout_payments_in_progress": 2,
 		"checkout_refunds_owed": 3, "checkout_refunds_overdue": 1, "checkout_refunds_given_up": 5,
 		"checkout_totals_read_failures_total": 0,
 	}
@@ -438,5 +439,46 @@ func TestTotalsPolicyFromTheConfig(t *testing.T) {
 	want := checkout.TotalsPolicy{RefundAlertAfter: 7 * time.Hour, PaymentExpiryGrace: 3*time.Minute + 5*time.Second}
 	if got := totalsPolicy(cfg); got != want {
 		t.Errorf("totalsPolicy = %+v, want %+v", got, want)
+	}
+}
+
+// Each job's interval (3d fixes, item 4): the periodic jobs' own, the
+// scheduled ones' longest wait plus their run's limit; exported per job
+// for the WorkerJobNotSucceeding alert. A job with no interval is a bug.
+func TestJobIntervals(t *testing.T) {
+	cfg := config.WorkerConfig{SessionCleanupInterval: 2 * time.Hour}
+	all := []string{"hold-expiry", "session-cleanup", "org-session-cleanup", "warm-cache", "refunds"}
+	got := jobIntervals(cfg, all)
+	want := map[string]time.Duration{
+		"hold-expiry": 90 * time.Second, "refunds": 90 * time.Second, "warm-cache": time.Minute,
+		"session-cleanup": 2 * time.Hour, "org-session-cleanup": 2 * time.Hour,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("intervals %v, want %v", got, want)
+	}
+	for job, d := range want {
+		if got[job] != d {
+			t.Errorf("%s: %v, want %v", job, got[job], d)
+		}
+	}
+	if got := jobIntervals(cfg, []string{"hold-expiry"}); len(got) != 1 {
+		t.Errorf("only the jobs asked for: %v", got)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Errorf("a job with no interval didn't panic")
+		}
+	}()
+	jobIntervals(cfg, []string{"new-job"})
+}
+
+func TestWorkerMetricsIntervals(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := newWorkerMetrics(reg, "hold-expiry", "warm-cache")
+	m.setIntervals(map[string]time.Duration{"hold-expiry": 90 * time.Second, "warm-cache": time.Minute})
+	for job, want := range map[string]float64{"hold-expiry": 90, "warm-cache": 60} {
+		if got, ok := value(t, reg, "worker_job_interval_seconds", map[string]string{"job_name": job}); !ok || got != want {
+			t.Errorf("%s interval = %v (exists %v), want %v", job, got, ok, want)
+		}
 	}
 }

@@ -171,25 +171,45 @@ func TestStartMetrics(t *testing.T) {
 }
 
 // ListenMetrics returns the socket a test passed in, else listens on the
-// port. On 127.0.0.1 here (listenMetricsOn), which needs no firewall
-// permission; the program's own call listens on every interface.
+// host and port (127.0.0.1 here, the default METRICS_ADDR).
 func TestListenMetrics(t *testing.T) {
 	given, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = given.Close() }()
-	got, err := Env{MetricsListener: given}.ListenMetrics("1")
+	got, err := Env{MetricsListener: given}.ListenMetrics("127.0.0.1", "1")
 	if err != nil || got != given {
 		t.Errorf("ListenMetrics with a listener = %v, %v; want the one given", got, err)
 	}
-	ln, err := Env{}.listenMetricsOn("127.0.0.1", "0")
+	ln, err := Env{}.ListenMetrics("127.0.0.1", "0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if host, _, _ := net.SplitHostPort(ln.Addr().String()); host != "127.0.0.1" {
+		t.Errorf("listening on %s, want 127.0.0.1", ln.Addr())
+	}
 	_ = ln.Close()
-	if _, err := (Env{}).listenMetricsOn("127.0.0.1", "not-a-port"); err == nil || !strings.Contains(err.Error(), "listen for metrics") {
+	if _, err := (Env{}).ListenMetrics("127.0.0.1", "not-a-port"); err == nil || !strings.Contains(err.Error(), "listen for metrics") {
 		t.Errorf("a bad port: %v, want a listen for metrics error", err)
+	}
+}
+
+// An IPv6 METRICS_ADDR is joined with its port in brackets ([::1]:port):
+// a plain host + ":" + port would be "::1:0", which doesn't parse.
+func TestListenMetricsIPv6(t *testing.T) {
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	_ = probe.Close()
+	ln, err := Env{}.ListenMetrics("::1", "0")
+	if err != nil {
+		t.Fatalf("ListenMetrics(::1): %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	if host, _, _ := net.SplitHostPort(ln.Addr().String()); host != "::1" {
+		t.Errorf("listening on %s, want ::1", ln.Addr())
 	}
 }
 

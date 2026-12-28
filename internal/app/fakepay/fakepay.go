@@ -98,7 +98,7 @@ func Run(ctx context.Context, env app.Env) error {
 		return err
 	}
 	defer func() { _ = ln.Close() }() // closed already by Shutdown, unless setup failed
-	metricsLn, err := env.ListenMetrics(cfg.MetricsPort)
+	metricsLn, err := env.ListenMetrics(cfg.MetricsAddr, cfg.MetricsPort)
 	if err != nil {
 		return err
 	}

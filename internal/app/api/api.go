@@ -440,7 +440,7 @@ func Run(ctx context.Context, env app.Env) error {
 	if err != nil {
 		return err
 	}
-	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
+	metricsLn, err := env.ListenMetrics(cfg.MetricsAddr, strconv.Itoa(cfg.MetricsPort))
 	if err != nil {
 		_ = ln.Close()
 		return err

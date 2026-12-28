@@ -1,0 +1,154 @@
+# Alert rules (docs/api-design.md 7.3, M7 and build step 3d, S6 A). Visible
+# on Prometheus's Alerts page (http://localhost:9090/alerts); nothing sends
+# them yet: a deploy adds an Alertmanager. Each rule has a test in
+# alerts_test.yml (`promtool test rules`, run by CI).
+#
+# Per-instance counters (the API's) are added up with sum(); the checkout
+# totals are read by the worker, so two workers would report the same
+# numbers twice: those take max().
+groups:
+  - name: api
+    rules:
+      - alert: APIHighErrorRate
+        # Only above half a request a second: at a trickle, one failed
+        # request is several percent (3d's fixes, item 5).
+        expr: |
+          sum(rate(http_requests_total{job="api", status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="api"}[5m])) > 0.01
+          and on () sum(rate(http_requests_total{job="api"}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 1% of the API's requests answer 5xx"
+          description: "{{ $value | humanizePercentage }} of requests failed with a 5xx over the last 5 minutes. The Grafana API dashboard's errors by code panel shows which."
+
+      # Only while the breaker is skipping calls: a breaker that opened in an
+      # idle program (no calls since) costs nothing (3d's fixes, item 2).
+      - alert: DependencyBreakerOpen
+        expr: |
+          max by (job, breaker) (dependency_breaker_open) > 0
+          and on (job, breaker)
+          sum by (job, breaker) (increase(dependency_breaker_skipped_calls_total[2m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The {{ $labels.breaker }} breaker in {{ $labels.job }} is open"
+          description: "Calls to that Redis are skipped (the cache: reads go to Postgres; a rate limit store: limits are kept in memory). Is the Redis up?"
+
+      - alert: DatabasePoolWaiting
+        expr: sum by (job) (rate(db_pool_empty_acquire_wait_seconds_total[5m])) > 0.1
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }}'s requests wait for a database connection"
+          description: 'Waits for a free pool connection add up to {{ $value | printf "%.2f" }} s per second: the pool (DB_MAX_CONNS) is too small for the load, or queries are slow.'
+
+  - name: checkout
+    rules:
+      # The oldest due hold's age, not the count: the job wakes at the next
+      # expiry (1 to 30 s), so a hold due for a minute means it is behind or
+      # stuck, however many there are (3d's fixes, item 1). The age already
+      # measures how long, so no for:.
+      - alert: HoldsPastExpiry
+        expr: max(checkout_oldest_hold_past_expiry_seconds) > 60
+        labels:
+          severity: critical
+        annotations:
+          summary: "Holds are still active past their expiry"
+          description: "The oldest has been due for {{ $value | humanizeDuration }} (past its expiry, and its payment's grace): the hold-expiry job is behind or stuck, and those seats can't be sold."
+
+      - alert: RefundsOverdue
+        expr: max(checkout_refunds_overdue) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Refunds owed for longer than REFUND_ALERT_AFTER"
+          description: "{{ $value }} refunds are overdue: fans are waiting for their money. The worker's refunds job logs why."
+
+      - alert: RefundsGivenUp
+        expr: max(checkout_refunds_given_up) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Refunds the worker gave up on"
+          description: "{{ $value }} refunds were refused by the provider for good: they need a person."
+
+      - alert: WebhookEventErrors
+        expr: sum(increase(payment_webhook_events_total{result="error"}[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Payment webhook events failed"
+          description: "The API failed to handle a provider event in the last 10 minutes; the provider retries it. The API's log has the ERROR line."
+
+      - alert: CheckoutTotalsReadFailing
+        expr: sum(increase(checkout_totals_read_failures_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The worker can't read the checkout totals"
+          description: "The holds, payments and refunds totals are missing from some scrapes, so the alerts on them see no data. The worker logs a WARN."
+
+  - name: worker
+    rules:
+      # error and timeout together (owner's decision (b), 3b's review).
+      - alert: WorkerJobFailing
+        expr: sum by (job_name) (increase(worker_job_runs_total{result=~"error|timeout"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The worker's {{ $labels.job_name }} job is failing"
+          description: '{{ $value | printf "%.0f" }} failed or timed-out runs in the last 15 minutes. The worker''s log has the ERROR lines.'
+
+      # No success for three times the job's interval, which the worker
+      # exports (worker_job_interval_seconds: its longest wait plus its run's
+      # deadline for the scheduled jobs, SESSION_CLEANUP_INTERVAL for the
+      # cleanups), so one rule fits every job and follows the settings (3d's
+      # fixes, item 4). A job that never succeeded has no series:
+      # WorkerJobFailing covers it, and TargetDown a worker that is down.
+      # warm-cache only makes reads faster: a warning.
+      - alert: WorkerJobNotSucceeding
+        expr: |
+          time() - max by (job_name) (worker_job_last_success_timestamp_seconds)
+            > 3 * max by (job_name) (worker_job_interval_seconds)
+        labels:
+          severity: '{{ if eq $labels.job_name "warm-cache" }}warning{{ else }}critical{{ end }}'
+        annotations:
+          summary: "The worker's {{ $labels.job_name }} job hasn't succeeded for {{ $value | humanizeDuration }}"
+          description: "Its last run without an error ended that long ago."
+
+  - name: infrastructure
+    rules:
+      - alert: RedisLimitsMemoryHigh
+        expr: |
+          redis_memory_used_bytes{job="redis-limits"}
+            / (redis_memory_max_bytes{job="redis-limits"} > 0) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "redis-limits is above 80% of its maxmemory"
+          description: "It is at {{ $value | humanizePercentage }}. At 100% it refuses writes (noeviction) and the API falls back to its in-memory limits: raise RATE_LIMIT_REDIS_MAXMEMORY."
+
+      # The exporter answers but its Redis doesn't (TargetDown covers the
+      # exporter). The programs go on without it: reads from Postgres, limits
+      # in memory (3d's fixes, item 5).
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }}'s Redis isn't answering"
+          description: "redis_exporter can't reach it: the cache reads go to Postgres, or the rate limits are kept in each server's memory. Is its container up?"
+
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus can't scrape {{ $labels.job }}"
+          description: "{{ $labels.instance }} hasn't answered for 2 minutes: the program is down, or its metrics port isn't reachable (METRICS_ADDR on Linux)."

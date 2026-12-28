@@ -12,8 +12,12 @@ import (
 // (Phase 2 step 3b): read at each scrape, so they show the real numbers
 // even after a restart.
 type Totals struct {
-	ActiveHolds        int64 // active and not yet past their expiry
-	HoldsPastExpiry    int64 // still active past it and due (not within a payment's grace): the expiry job is behind or stuck
+	ActiveHolds     int64 // active and not yet past their expiry
+	HoldsPastExpiry int64 // still active past it and due (not within a payment's grace): the expiry job is behind or stuck
+	// OldestPastExpiry is how long the oldest of those has been due: since
+	// its expiry, or since its payment's grace ended when a payment was in
+	// progress (0 when there is none; 3d fixes, item 1).
+	OldestPastExpiry   time.Duration
 	PaymentsInProgress int64 // pending with a checkout page whose session hasn't ended: a fan may be paying
 	RefundsOwed        int64 // money to give back, not given up on
 	RefundsOverdue     int64 // of those, owed for longer than alertAfter
@@ -44,6 +48,7 @@ func (r *Repository) Totals(ctx context.Context, policy TotalsPolicy) (Totals, e
 	return Totals{
 		ActiveHolds:        row.ActiveHolds,
 		HoldsPastExpiry:    row.HoldsPastExpiry,
+		OldestPastExpiry:   time.Duration(row.OldestPastExpirySeconds * float64(time.Second)),
 		PaymentsInProgress: row.PaymentsInProgress,
 		RefundsOwed:        row.RefundsOwed,
 		RefundsOverdue:     row.RefundsOverdue,

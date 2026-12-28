@@ -1,0 +1,40 @@
+# Jaeger v2 for the local observability stack (docs/api-design.md 7.3,
+# build step 3d): receives the programs' spans over OTLP/HTTP (4318; set
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318) and shows them at
+# http://localhost:16686. Traces are kept in memory only, at most
+# max_traces of them (the oldest dropped first), and are gone when the
+# container stops.
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:13133
+  jaeger_query:
+    storage:
+      traces: memstore
+  jaeger_storage:
+    backends:
+      memstore:
+        memory:
+          max_traces: 50000
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: memstore

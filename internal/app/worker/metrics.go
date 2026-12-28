@@ -49,6 +49,7 @@ type workerMetrics struct {
 	runs     *prometheus.CounterVec   // worker_job_runs_total{job_name,result}
 	duration *prometheus.HistogramVec // worker_job_run_duration_seconds{job_name}
 	lastOK   *prometheus.GaugeVec     // worker_job_last_success_timestamp_seconds{job_name}
+	interval *prometheus.GaugeVec     // worker_job_interval_seconds{job_name}
 	holds    *prometheus.CounterVec   // hold_expiry_holds_total{result}
 	tickets  prometheus.Counter       // hold_expiry_tickets_freed_total
 	refunds  *prometheus.CounterVec   // refund_attempts_total{result}
@@ -78,6 +79,10 @@ func newWorkerMetrics(reg prometheus.Registerer, jobNames ...string) *workerMetr
 			Name: "worker_job_last_success_timestamp_seconds",
 			Help: "When each job's latest run without an error ended (Unix time); absent until its first.",
 		}, []string{"job_name"}),
+		interval: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "worker_job_interval_seconds",
+			Help: "The longest expected time between two of a job's runs ending: its interval for the periodic jobs, its longest wait plus its run's time limit for the scheduled ones. The WorkerJobNotSucceeding alert fires when the last success is older than three of these.",
+		}, []string{"job_name"}),
 		holds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "hold_expiry_holds_total",
 			Help: "Holds the expiry job handled: expired, failed (left for the next run), skipped (locked).",
@@ -99,7 +104,7 @@ func newWorkerMetrics(reg prometheus.Registerer, jobNames ...string) *workerMetr
 			Help: "Cache entries the warm-cache job refreshed (refreshed), found still fresh (fresh), or failed to refresh (failed).",
 		}, []string{"result"}),
 	}
-	reg.MustRegister(m.runs, m.duration, m.lastOK, m.holds, m.tickets, m.refunds, m.sessions, m.warm)
+	reg.MustRegister(m.runs, m.duration, m.lastOK, m.interval, m.holds, m.tickets, m.refunds, m.sessions, m.warm)
 	for _, job := range jobNames {
 		for _, result := range runResults {
 			m.runs.WithLabelValues(job, result)
@@ -119,6 +124,15 @@ func newWorkerMetrics(reg prometheus.Registerer, jobNames ...string) *workerMetr
 		m.warm.WithLabelValues(r)
 	}
 	return m
+}
+
+// setIntervals exports each job's longest expected gap between two runs
+// ending (jobIntervals), for the WorkerJobNotSucceeding alert (3d fixes,
+// item 4).
+func (m *workerMetrics) setIntervals(intervals map[string]time.Duration) {
+	for job, d := range intervals {
+		m.interval.WithLabelValues(job).Set(d.Seconds())
+	}
 }
 
 // every wraps a RunEvery job's function to count its runs.
@@ -258,6 +272,8 @@ var (
 		"Holds active now and not yet past their expiry.", nil, nil)
 	holdsPastExpiryDesc = prometheus.NewDesc("checkout_holds_past_expiry",
 		"Holds still active past their expiry and due (a hold whose payment is in progress isn't, until PAYMENT_EXPIRY_GRACE after its session ended): the hold-expiry job is behind or stuck (a few for seconds is normal).", nil, nil)
+	oldestPastExpiryDesc = prometheus.NewDesc("checkout_oldest_hold_past_expiry_seconds",
+		"How long the oldest of checkout_holds_past_expiry has been due, in seconds: since its expiry, or since its payment's grace ended when a payment was in progress; 0 when none. The HoldsPastExpiry alert fires above 60.", nil, nil)
 	paymentsInProgressDesc = prometheus.NewDesc("checkout_payments_in_progress",
 		"Payments pending with a checkout page whose session hasn't ended: fans who may be paying now.", nil, nil)
 	refundsOwedDesc = prometheus.NewDesc("checkout_refunds_owed",
@@ -310,7 +326,7 @@ func newTotalsCollector(repo totalsReader, policy checkout.TotalsPolicy) *totals
 
 // Describe sends the totals' descriptions.
 func (c *totalsCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{activeHoldsDesc, holdsPastExpiryDesc, paymentsInProgressDesc,
+	for _, d := range []*prometheus.Desc{activeHoldsDesc, holdsPastExpiryDesc, oldestPastExpiryDesc, paymentsInProgressDesc,
 		refundsOwedDesc, refundsOverdueDesc, refundsGivenUpDesc, totalsFailuresDesc} {
 		ch <- d
 	}
@@ -352,6 +368,7 @@ func (c *totalsCollector) Collect(ch chan<- prometheus.Metric) {
 		} {
 			ch <- prometheus.MustNewConstMetric(g.desc, prometheus.GaugeValue, float64(g.value))
 		}
+		ch <- prometheus.MustNewConstMetric(oldestPastExpiryDesc, prometheus.GaugeValue, t.OldestPastExpiry.Seconds())
 	}
 	ch <- prometheus.MustNewConstMetric(totalsFailuresDesc, prometheus.CounterValue, float64(failures))
 }

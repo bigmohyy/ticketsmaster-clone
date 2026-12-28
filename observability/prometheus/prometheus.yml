@@ -1,0 +1,42 @@
+# Prometheus for the local observability stack (docs/api-design.md 7.3,
+# build step 3d): `docker compose --profile observability up -d`.
+#
+# The three programs run on this machine (go run), not in Docker, so they
+# are scraped through host.docker.internal (S1 A). Their metrics servers
+# listen on 127.0.0.1 unless METRICS_ADDR / FAKEPAY_METRICS_ADDR say
+# otherwise (S2 B): Docker Desktop (Windows, macOS) reaches that; on Linux
+# set both to 0.0.0.0, since a container can't reach the host's loopback.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# The alert rules (M7): shown on Prometheus's Alerts page; nothing sends
+# them until a deploy. Their tests: alerts_test.yml (promtool test rules).
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  # The API: METRICS_PORT (9091).
+  - job_name: api
+    static_configs:
+      - targets: ["host.docker.internal:9091"]
+  # The worker: WORKER_METRICS_PORT (9092). A second worker on this machine
+  # needs a port and a target of its own.
+  - job_name: worker
+    static_configs:
+      - targets: ["host.docker.internal:9092"]
+  # fakepay: FAKEPAY_METRICS_PORT (9093).
+  - job_name: fakepay
+    static_configs:
+      - targets: ["host.docker.internal:9093"]
+  # The two Redis servers, through an exporter each (S3 A): memory, keys,
+  # clients. Their job names are what the alerts and dashboards select.
+  - job_name: redis-cache
+    static_configs:
+      - targets: ["redis-exporter-cache:9121"]
+  - job_name: redis-limits
+    static_configs:
+      - targets: ["redis-exporter-limits:9121"]
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

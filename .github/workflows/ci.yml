@@ -107,6 +107,26 @@ jobs:
       - name: Unit tests
         run: go test -count=1 ./...
 
+      # The observability stack's files (Phase 2 step 3, build step 3d, S7 A):
+      # Prometheus's config and alert rules parse, every alert passes its
+      # tests (each fires on data that should trigger it and stays quiet
+      # on data that shouldn't), the compose file is valid with and without
+      # the profile, and the dashboards are valid JSON. The stack itself
+      # isn't run here (3e's end-to-end test reads the metrics).
+      - name: Observability config (promtool, compose, dashboards)
+        run: |
+          promtool() {
+            docker run --rm -v "$PWD/observability/prometheus:/p" -w /p \
+              --entrypoint promtool prom/prometheus:v3.17.0 "$@"
+          }
+          promtool check config prometheus.yml
+          promtool test rules alerts_test.yml
+          docker compose config -q
+          docker compose --profile observability config -q
+          for f in observability/grafana/dashboards/*.json; do
+            jq -e '.uid and .title and (.panels | length > 0)' "$f" >/dev/null || { echo "$f: not a dashboard"; exit 1; }
+          done
+
   # The full suite (C2): Postgres and both Redis servers, then every test
   # under the race detector. The services come from docker-compose.yml, the
   # same file as on a development machine: GitHub's own "service

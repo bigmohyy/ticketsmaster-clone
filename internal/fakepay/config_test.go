@@ -31,7 +31,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != "8090" || cfg.MetricsPort != "9093" || cfg.Delivery != defaultPolicy || cfg.PollInterval != 500*time.Millisecond ||
+	if cfg.Port != "8090" || cfg.MetricsPort != "9093" || cfg.MetricsAddr != "127.0.0.1" || cfg.Delivery != defaultPolicy || cfg.PollInterval != 500*time.Millisecond ||
 		cfg.DatabaseURL != "postgres://u:p@localhost:5433/db" || cfg.PublicURL != "http://localhost:8090" ||
 		cfg.Env != "development" || cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("defaults: %+v", cfg)
@@ -166,6 +166,25 @@ func TestLoadConfigTracing(t *testing.T) {
 	for _, want := range []string{"TRACE_SAMPLE_RATIO", "FAKEPAY_API_KEY"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v, want %s reported", err, want)
+		}
+	}
+}
+
+// FAKEPAY_METRICS_ADDR (step 3d, S2 B): an IP address, 127.0.0.1 unless
+// set.
+func TestLoadConfigMetricsAddr(t *testing.T) {
+	for _, raw := range []string{"0.0.0.0", "::1"} {
+		e := validEnv()
+		e["FAKEPAY_METRICS_ADDR"] = raw
+		if cfg, err := LoadConfig(env(e)); err != nil || cfg.MetricsAddr != raw {
+			t.Errorf("FAKEPAY_METRICS_ADDR=%s: %q, %v", raw, cfg.MetricsAddr, err)
+		}
+	}
+	for _, raw := range []string{"localhost", "0.0.0.0:9093", "x"} {
+		e := validEnv()
+		e["FAKEPAY_METRICS_ADDR"] = raw
+		if _, err := LoadConfig(env(e)); err == nil || !strings.Contains(err.Error(), "FAKEPAY_METRICS_ADDR must be an IP address") {
+			t.Errorf("FAKEPAY_METRICS_ADDR=%s: %v, want refused", raw, err)
 		}
 	}
 }

@@ -32,7 +32,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 		"PAYMENT_PROVIDER_URL", "PAYMENT_PROVIDER_API_KEY", "PAYMENT_WEBHOOK_SECRET", "HOLD_PAYMENT_EXTENSION", "HOLD_MAX_LIFETIME", "PAYMENT_MAX_ATTEMPTS_PER_HOLD",
 		"PAYMENT_MAX_ROWS_PER_HOLD", "WEBHOOK_MAX_CONCURRENT", "DB_MAX_CONNS",
 		"PAYMENT_EXPIRY_GRACE", "REFUND_RETRY_MIN", "REFUND_RETRY_MAX", "REFUND_ALERT_AFTER",
-		"METRICS_PORT", "WORKER_METRICS_PORT", "OTEL_EXPORTER_OTLP_ENDPOINT", "TRACE_SAMPLE_RATIO",
+		"METRICS_PORT", "WORKER_METRICS_PORT", "METRICS_ADDR", "OTEL_EXPORTER_OTLP_ENDPOINT", "TRACE_SAMPLE_RATIO",
 	} {
 		t.Setenv(key, vars[key])
 	}
@@ -1047,6 +1047,36 @@ func TestLoadTracing(t *testing.T) {
 	} {
 		if err := load(); err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_ENDPOINT must be https in production") {
 			t.Errorf("%s in production with an http endpoint: %v", name, err)
+		}
+	}
+}
+
+// METRICS_ADDR (step 3d, S2 B): this machine only unless set, an IP
+// address, the API's and the worker's alike.
+func TestLoadMetricsAddr(t *testing.T) {
+	setEnv(t, map[string]string{"DATABASE_URL": validURL})
+	if cfg, err := Load(os.Getenv); err != nil || cfg.MetricsAddr != "127.0.0.1" {
+		t.Errorf("default METRICS_ADDR: %q, %v; want 127.0.0.1", cfg.MetricsAddr, err)
+	}
+	if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.MetricsAddr != "127.0.0.1" {
+		t.Errorf("the worker's default METRICS_ADDR: %q, %v; want 127.0.0.1", cfg.MetricsAddr, err)
+	}
+	for _, raw := range []string{"0.0.0.0", "::", "::1", "10.0.0.5"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "METRICS_ADDR": raw})
+		if cfg, err := Load(os.Getenv); err != nil || cfg.MetricsAddr != raw {
+			t.Errorf("METRICS_ADDR=%s: %q, %v", raw, cfg.MetricsAddr, err)
+		}
+		if cfg, err := LoadWorker(os.Getenv); err != nil || cfg.MetricsAddr != raw {
+			t.Errorf("the worker's METRICS_ADDR=%s: %q, %v", raw, cfg.MetricsAddr, err)
+		}
+	}
+	for _, raw := range []string{"localhost", "127.0.0.1:9091", "every", "[::1]"} {
+		setEnv(t, map[string]string{"DATABASE_URL": validURL, "METRICS_ADDR": raw})
+		if _, err := Load(os.Getenv); err == nil || !strings.Contains(err.Error(), "METRICS_ADDR must be an IP address") {
+			t.Errorf("METRICS_ADDR=%s: %v, want refused", raw, err)
+		}
+		if _, err := LoadWorker(os.Getenv); err == nil || !strings.Contains(err.Error(), "METRICS_ADDR must be an IP address") {
+			t.Errorf("the worker's METRICS_ADDR=%s: %v, want refused", raw, err)
 		}
 	}
 }

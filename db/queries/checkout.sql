@@ -1327,7 +1327,8 @@ LIMIT
 -- ListExpiredHolds; 3c fixes), payments in progress (pending with a checkout page whose session
 -- hasn't ended), refunds owed and not given up, those owed for longer than
 -- alert_after_ms (REFUND_ALERT_AFTER), and refunds given up on
--- (refund_failed_at). Each count reads a partial index:
+-- (refund_failed_at); and how long the oldest due hold has been due. Each
+-- count reads a partial index:
 -- holds_active_expires_at_idx, payments_pending_expiry_idx,
 -- payments_refunds_owed_idx.
 SELECT
@@ -1360,6 +1361,36 @@ SELECT
           AND p.session_expires_at > now() - sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
       )
   )::bigint AS holds_past_expiry,
+  (
+    -- How long the oldest of those holds has been due, in seconds (0 when
+    -- none): from its expiry, or from the end of its payment's grace when a
+    -- payment was in progress (it wasn't due before; 3d fixes, item 1).
+    SELECT
+      COALESCE(EXTRACT(EPOCH FROM now() - min(GREATEST(h.expires_at, (
+                SELECT
+                  max(p.session_expires_at) + sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
+                FROM payments p
+                WHERE
+                  p.hold_id = h.hold_id
+                  AND p.payment_status = 'pending'
+                  AND p.checkout_url IS NOT NULL)))), 0)
+    FROM
+      holds h
+    WHERE
+      h.hold_status = 'active'
+      AND h.expires_at <= now()
+      AND NOT EXISTS (
+        SELECT
+          1
+        FROM
+          payments p
+        WHERE
+          p.hold_id = h.hold_id
+          AND p.payment_status = 'pending'
+          AND p.checkout_url IS NOT NULL
+          AND p.session_expires_at > now() - sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
+      )
+  )::double precision AS oldest_past_expiry_seconds,
   (
     SELECT
       count(*)

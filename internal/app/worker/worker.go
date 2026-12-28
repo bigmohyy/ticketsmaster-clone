@@ -83,6 +83,31 @@ const (
 	refundsRetry   = 5 * time.Second
 )
 
+// jobIntervals is, for each of jobNames, the longest expected time between
+// two of its runs ending (worker_job_interval_seconds, 3d fixes, item 4):
+// the interval for a RunEvery job (each run's deadline is its interval
+// too, so its runs end at most two intervals apart); the longest wait plus
+// the run's time limit for a RunScheduled one (a run can take its whole
+// limit and still succeed, a hold-expiry backlog).
+func jobIntervals(cfg config.WorkerConfig, jobNames []string) map[string]time.Duration {
+	all := map[string]time.Duration{
+		"hold-expiry":         checkout.ExpiryMaxWait + holdExpiryTimeout,
+		"refunds":             refundsMaxWait + refundsTimeout,
+		"warm-cache":          warmInterval,
+		"session-cleanup":     cfg.SessionCleanupInterval,
+		"org-session-cleanup": cfg.SessionCleanupInterval,
+	}
+	out := make(map[string]time.Duration, len(jobNames))
+	for _, job := range jobNames {
+		d, ok := all[job]
+		if !ok {
+			panic("worker: no interval for job " + job) // a bug in this file
+		}
+		out[job] = d
+	}
+	return out
+}
+
 // Run starts every job and runs until ctx is cancelled: a job's run in
 // progress is cancelled too (it is not allowed to finish; see
 // jobs.RunEvery), and Run returns once every job has. env.Ready is called
@@ -205,9 +230,10 @@ func Run(ctx context.Context, env app.Env) error {
 		jobNames = append(jobNames, "refunds")
 	}
 	m := newWorkerMetrics(registry, jobNames...)
+	m.setIntervals(jobIntervals(cfg, jobNames))
 	w := jobWrappers{m: m, tp: tp}
 	registry.MustRegister(newTotalsCollector(checkout.NewRepository(pool), totalsPolicy(cfg)))
-	metricsLn, err := env.ListenMetrics(strconv.Itoa(cfg.MetricsPort))
+	metricsLn, err := env.ListenMetrics(cfg.MetricsAddr, strconv.Itoa(cfg.MetricsPort))
 	if err != nil {
 		return err
 	}

@@ -235,6 +235,11 @@ func TestBusinessAndDependencyMetrics(t *testing.T) {
 		e2e.Eventually(t, 10*time.Second, func() bool {
 			return env.Metric(t, "worker", "worker_job_runs_total", "job_name", job, "result", "ok") > 0
 		}, "a successful "+job+" run to be counted")
+		// WorkerJobNotSucceeding compares the last success with the job's
+		// interval: every job must export one (3d's fixes, item 4).
+		if got, ok := env.MetricFound(t, "worker", "worker_job_interval_seconds", "job_name", job); !ok || got <= 0 {
+			t.Errorf("worker: worker_job_interval_seconds{job_name=%q} = %v (found %v), want > 0", job, got, ok)
+		}
 	}
 	for _, result := range []string{"error", "timeout"} {
 		if got := env.Metric(t, "worker", "worker_job_runs_total", "result", result); got != 0 {

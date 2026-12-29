@@ -10,6 +10,8 @@ The places to look:
 
 Nothing sends these alerts anywhere yet: they show on Prometheus's Alerts page and on the Worker dashboard's **Alerts firing** panel. A deploy will add an Alertmanager.
 
+Prometheus reads `alerts.yml` only when it starts: after editing the rules, restart it (`docker compose --profile observability restart prometheus`), then check its Alerts page shows the change. A program started before a change to its metrics serves the old ones until it is restarted too.
+
 The SQL below is for `psql` on the program's database (`docker exec -it ticketsmaster-db-1 psql -U mohy -d ticketing` in development). Every query is read-only, except the one marked as a write.
 
 ## APIHighErrorRate
@@ -76,7 +78,9 @@ ORDER BY running DESC;
 
 ## HoldsPastExpiry
 
-**Means:** an active hold has been due for more than 60 s: past its expiry, or past the end of its payment's grace when a fan was paying. The hold-expiry job normally ends a hold within 30 s of its expiry, so it is behind or stuck. Until the hold ends, its seats can't be sold to anyone else.
+**Means:** an active hold has been due for more than 60 s. It became due at its expiry, or later if a payment held it: when the payment's grace ended, or when the payment failed (a late failure webhook makes a hold due when it arrives). The hold-expiry job normally ends a hold within 30 s of becoming due, so it is behind or stuck. Until the hold ends, its seats can't be sold to anyone else.
+
+It is critical even while the job drains a large burst of expiries, which it does by itself: the seats really can't be sold until then (decided 2026-12-29).
 
 **Look at:**
 - The **Checkout** dashboard: **Holds past expiry**, **Oldest past expiry** and **Hold expiry**.
@@ -89,7 +93,7 @@ ORDER BY running DESC;
 **Usual causes:**
 - The worker is down ([TargetDown](#targetdown)).
 - The job is failing ([WorkerJobFailing](#workerjobfailing)).
-- A backlog after a burst: this one clears by itself, so watch **Oldest past expiry** go down.
+- A backlog after a burst: this one clears by itself, so watch **Oldest past expiry** go down. The job lists the due holds 1,000 at a time, expires each in a transaction of its own, and runs again 1 s after a run that reached its time limit.
 - A transaction holding a hold's or its tickets' locks.
 
 **Do:**
@@ -146,11 +150,17 @@ WHERE refund_failed_at IS NOT NULL AND payment_status <> 'refunded';
 
 **Do:** find out why the provider refused, then take one of two routes:
 - Refund it at the provider: with fakepay, `POST /sessions/{id}/refund` with the API key. The provider's `payment.refunded` event closes it.
-- Once the cause is fixed, hand it back to the job. **This is a write:**
+- Once the cause is fixed, hand it back to the job. First confirm at the provider that nothing was refunded for this payment: our refunds carry no idempotency key, so a refund the provider made without telling us would be made twice. (fakepay can't refund a session twice, a real provider could.) Then, with the payment's ID in place of `1234`. **This is a write:**
 
 ```sql
-UPDATE payments SET refund_failed_at = NULL, refund_next_at = now() WHERE payment_id = $1;
+UPDATE payments
+SET refund_failed_at = NULL, refund_next_at = now()
+WHERE payment_id = 1234
+  AND refund_failed_at IS NOT NULL
+  AND payment_status IN ('succeeded', 'failed');
 ```
+
+It must say `UPDATE 1`. `UPDATE 0` means the payment isn't a given-up refund (already refunded, or the wrong ID): nothing changed.
 
 ## WebhookEventErrors
 
@@ -175,19 +185,19 @@ UPDATE payments SET refund_failed_at = NULL, refund_next_at = now() WHERE paymen
 - The worker's WARN: `metrics: reading the checkout totals failed; left out of the scrapes`, with the error.
 - The **Totals read failures** panel on the Worker dashboard.
 
-**Usual causes:** Postgres down or slow. The read has a short time limit, so a busy database can fail it while the jobs still run.
+**Usual causes:** Postgres down or slow. The read has a 1 s time limit, so a busy database can fail it while the jobs still run. A very large hold backlog makes the read slower too (60,000 due holds read in about 0.1 s, checked by `TestTotalsInALargeBacklog`), so look at **Holds past expiry** in the same minutes.
 
 **Do:** treat it as a database problem ([DatabasePoolWaiting](#databasepoolwaiting)). Until it's fixed, check the totals by hand with the queries in the sections above.
 
 ## WorkerJobFailing
 
-**Means:** a worker job had a run end in an error, or reach its own time limit, in the last 15 minutes. The `job_name` label says which job. Runs stopped by a shutdown don't count.
+**Means:** a worker job had a run end in an error, reach its own time limit, or panic, in the last 15 minutes. The `job_name` label says which job. Runs stopped by a shutdown don't count.
 
 **Look at:**
-- The worker's log: `job run failed` with `job=<name>` and the error.
+- The worker's log: `job run failed` with `job=<name>` and the error (a panic's error starts with `panic:` and carries the stack).
 - The Worker dashboard: **Job runs by result** and **Run time, p95**.
 
-**Usual causes:** Postgres (every job), the cache Redis (warm-cache), the provider (refunds), or a run with more work than its time limit allows.
+**Usual causes:** Postgres (every job), the cache Redis (warm-cache), the provider (refunds), a run with more work than its time limit allows, or a bug (a panic).
 
 **Do:** read the error. Each run is one root trace in Jaeger (service `ticketsmaster-worker`, operation `job <name>`, such as `job hold-expiry`), with its queries under it.
 
@@ -204,7 +214,7 @@ Unlike [WorkerJobFailing](#workerjobfailing), this also catches a job that hangs
 - The Worker dashboard's **Time since each job's last success**.
 - The worker's log for that job: `job run failed`, or no lines at all.
 
-**Usual causes:** the job keeps failing (WorkerJobFailing fires too), its runs keep reaching their time limit, or it is stuck. A job that has never succeeded since the worker started has no series, so WorkerJobFailing covers that case.
+**Usual causes:** the job keeps failing (WorkerJobFailing fires too), its runs keep reaching their time limit, or it is stuck. A job that has never succeeded since the worker started has no series, so WorkerJobFailing covers that case: its failed, timed-out and panicked runs.
 
 **Do:** as for WorkerJobFailing. If the log shows nothing for that job, the worker may be stuck: capture its goroutines (send `SIGQUIT`, or run it under a debugger), then restart it.
 

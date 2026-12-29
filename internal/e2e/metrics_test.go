@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -280,23 +281,61 @@ func TestRulesAndDashboardsReadServedMetrics(t *testing.T) {
 		return env.Metric(t, "api", "orders_created_total") >= 1
 	}, "the order to be counted")
 
+	// The names the rules and dashboards read, but those no program serves
+	// by design (Prometheus's own, the exporters', not run here).
+	wanted := map[string][]string{} // name -> where
+	for _, e := range exprs {
+		for _, name := range e2e.MetricNames(e.Expr) {
+			if name == "up" || name == "ALERTS" || strings.HasPrefix(name, "redis_") {
+				continue
+			}
+			wanted[name] = append(wanted[name], e.Source+": "+e.Expr)
+		}
+	}
+	// Some families appear only after a job's first run or success (the
+	// worker's), so the programs are read until they serve every name, for
+	// a few seconds, rather than once.
+	var missing []string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		served := servedNames(t, env)
+		missing = missing[:0]
+		for name := range wanted {
+			if !served[name] {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	slices.Sort(missing)
+	for _, name := range missing {
+		t.Errorf("%s is read by, and no program serves it:\n  %s", name, strings.Join(wanted[name], "\n  "))
+	}
+}
+
+// servedNames is every series name the three programs serve now: each
+// family's name, and for a histogram or a summary the names of its
+// series (_bucket, _count, _sum), which is what PromQL reads.
+func servedNames(t *testing.T, env *e2e.Env) map[string]bool {
+	t.Helper()
 	served := map[string]bool{}
 	for _, program := range []string{"api", "worker", "fakepay"} {
 		for name, family := range env.Metrics(t, program) {
 			served[name] = true
-			if family.GetType() == dto.MetricType_HISTOGRAM {
-				for _, suffix := range []string{"_bucket", "_count", "_sum"} {
-					served[name+suffix] = true
-				}
+			var suffixes []string
+			switch family.GetType() {
+			case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
+				suffixes = []string{"_bucket", "_count", "_sum"}
+			case dto.MetricType_SUMMARY:
+				suffixes = []string{"_count", "_sum"}
+			}
+			for _, suffix := range suffixes {
+				served[name+suffix] = true
 			}
 		}
 	}
-	for _, e := range exprs {
-		for _, name := range e2e.MetricNames(e.Expr) {
-			if name == "up" || name == "ALERTS" || strings.HasPrefix(name, "redis_") || served[name] {
-				continue
-			}
-			t.Errorf("%s reads %s, which no program serves:\n  %s", e.Source, name, e.Expr)
-		}
-	}
+	return served
 }

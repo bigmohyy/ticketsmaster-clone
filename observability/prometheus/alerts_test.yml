@@ -51,6 +51,17 @@ tests:
       - eval_time: 15m
         alertname: APIHighErrorRate
         exp_alerts: []
+  # Exactly 1% (1 in 100, 1.7 req/s): not above, quiet.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api", method="POST", route="/api/v1/holds", status="500", code="internal_error"}'
+        values: '0+1x20'
+      - series: 'http_requests_total{job="api", method="GET", route="/api/v1/events/{event_id}", status="200", code=""}'
+        values: '0+99x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: APIHighErrorRate
+        exp_alerts: []
   # Every request failing, but at 29 a minute (0.48 req/s, just under the
   # floor): quiet.
   - interval: 1m
@@ -116,10 +127,29 @@ tests:
         alertname: DependencyBreakerOpen
         exp_alerts: []
 
+  # The same breaker name in two programs, matched by both labels: the
+  # API's cache breaker is open but skips nothing, the worker's skips calls
+  # but is closed (its last skips before it closed). Neither fires.
+  - interval: 1m
+    input_series:
+      - series: 'dependency_breaker_open{job="api", breaker="cache_redis"}'
+        values: '1x10'
+      - series: 'dependency_breaker_skipped_calls_total{job="api", breaker="cache_redis"}'
+        values: '5x10'
+      - series: 'dependency_breaker_open{job="worker", breaker="cache_redis"}'
+        values: '0x10'
+      - series: 'dependency_breaker_skipped_calls_total{job="worker", breaker="cache_redis"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DependencyBreakerOpen
+        exp_alerts: []
+
   # ---- DatabasePoolWaiting: > 0.1 s of waiting per second, [5m].
 
-  # The API waits 12 s a minute (0.2 s/s) until 10m: firing at once,
-  # resolved at 14m, when 9m's sample leaves the window. The worker waits 6 s a minute (0.1 s/s, not above):
+  # The API waits 12 s a minute (0.2 s/s) until 10m: rate() divides by
+  # the whole 5m window, so it passes 0.1 s/s at 2m45s and fires then (no
+  # for:), resolved at 14m, when 9m's sample leaves the window. The worker waits 6 s a minute (0.1 s/s, not above):
   # quiet.
   - interval: 1m
     input_series:
@@ -128,6 +158,17 @@ tests:
       - series: 'db_pool_empty_acquire_wait_seconds_total{job="worker"}'
         values: '0+6x20'
     alert_rule_test:
+      - eval_time: 2m30s
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: DatabasePoolWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, job: api}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#databasepoolwaiting"
+              description: "Waits for a free pool connection add up to 0.11 s per second: the pool (DB_MAX_CONNS) is too small for the load, or queries are slow."
+              summary: "api's requests wait for a database connection"
       - eval_time: 6m
         alertname: DatabasePoolWaiting
         exp_alerts:
@@ -139,6 +180,24 @@ tests:
       - eval_time: 14m
         alertname: DatabasePoolWaiting
         exp_alerts: []
+
+  # Two API servers each wait 0.06 s/s: 0.12 s/s for the API, which fires
+  # (the pool's waits are added up per program).
+  - interval: 1m
+    input_series:
+      - series: 'db_pool_empty_acquire_wait_seconds_total{job="api", instance="a"}'
+        values: '0+3.6x10'
+      - series: 'db_pool_empty_acquire_wait_seconds_total{job="api", instance="b"}'
+        values: '0+3.6x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DatabasePoolWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, job: api}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#databasepoolwaiting"
+              description: "Waits for a free pool connection add up to 0.12 s per second: the pool (DB_MAX_CONNS) is too small for the load, or queries are slow."
+              summary: "api's requests wait for a database connection"
 
   # ---- HoldsPastExpiry: the oldest due hold > 60 s.
 
@@ -168,18 +227,31 @@ tests:
 
   # ---- RefundsOverdue, RefundsGivenUp: any.
 
-  # Zero is quiet, one overdue and two given up fire at once, both resolve
-  # when back to zero.
+  # Zero is quiet, one overdue and two given up fire at once (no for:),
+  # both resolve when back to zero. Two workers report the same totals:
+  # the value is one worker's (max), not their sum.
   - interval: 1m
     input_series:
-      - series: 'checkout_refunds_overdue{job="worker"}'
+      - series: 'checkout_refunds_overdue{job="worker", instance="a"}'
         values: '0 1 1 0'
-      - series: 'checkout_refunds_given_up{job="worker"}'
+      - series: 'checkout_refunds_overdue{job="worker", instance="b"}'
+        values: '0 1 1 0'
+      - series: 'checkout_refunds_given_up{job="worker", instance="a"}'
+        values: '0 0 2 0'
+      - series: 'checkout_refunds_given_up{job="worker", instance="b"}'
         values: '0 0 2 0'
     alert_rule_test:
       - eval_time: 0m
         alertname: RefundsOverdue
         exp_alerts: []
+      - eval_time: 1m
+        alertname: RefundsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#refundsoverdue"
+              description: "Overdue refunds: 1. Fans are waiting for their money; the worker's refunds job logs why."
+              summary: "Refunds owed for longer than REFUND_ALERT_AFTER"
       - eval_time: 1m
         alertname: RefundsGivenUp
         exp_alerts: []
@@ -189,7 +261,7 @@ tests:
           - exp_labels: {severity: critical}
             exp_annotations:
               runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#refundsoverdue"
-              description: "1 refunds are overdue: fans are waiting for their money. The worker's refunds job logs why."
+              description: "Overdue refunds: 1. Fans are waiting for their money; the worker's refunds job logs why."
               summary: "Refunds owed for longer than REFUND_ALERT_AFTER"
       - eval_time: 2m
         alertname: RefundsGivenUp
@@ -197,7 +269,7 @@ tests:
           - exp_labels: {severity: critical}
             exp_annotations:
               runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#refundsgivenup"
-              description: "2 refunds were refused by the provider for good: they need a person."
+              description: "Refunds given up on: 2. The provider refused them for good: they need a person."
               summary: "Refunds the worker gave up on"
       - eval_time: 3m
         alertname: RefundsOverdue
@@ -210,13 +282,20 @@ tests:
 
   # One error between 1m and 2m (an increase of exactly 1 at 2m): quiet at
   # 1m, firing from 2m until 10m45s (1m's sample still in the window),
-  # resolved at 11m. Processed events alone never fire.
+  # resolved at 11m. Processed, duplicate, ignored and parked events never
+  # fire.
   - interval: 1m
     input_series:
       - series: 'payment_webhook_events_total{job="api", type="payment.succeeded", result="error"}'
         values: '0 0 1x15'
       - series: 'payment_webhook_events_total{job="api", type="payment.succeeded", result="processed"}'
         values: '0+5x17'
+      - series: 'payment_webhook_events_total{job="api", type="payment.succeeded", result="duplicate"}'
+        values: '0+1x17'
+      - series: 'payment_webhook_events_total{job="api", type="payment.succeeded", result="ignored"}'
+        values: '0+1x17'
+      - series: 'payment_webhook_events_total{job="api", type="payment.refunded", result="parked"}'
+        values: '0+1x17'
     alert_rule_test:
       - eval_time: 1m
         alertname: WebhookEventErrors
@@ -272,7 +351,7 @@ tests:
         alertname: CheckoutTotalsReadFailing
         exp_alerts: []
 
-  # ---- WorkerJobFailing: any error or timeout in [15m].
+  # ---- WorkerJobFailing: any error, timeout or panic in [15m].
 
   # One hold-expiry error between 1m and 2m: firing until 15m45s, resolved
   # at 16m. A stopped run (the shutdown) and ok runs never fire, nor a
@@ -297,7 +376,7 @@ tests:
           - exp_labels: {severity: warning, job_name: hold-expiry}
             exp_annotations:
               runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobfailing"
-              description: "1 failed or timed-out runs in the last 15 minutes. The worker's log has the ERROR lines."
+              description: "Failed, timed-out or panicked runs in the last 15 minutes: 1. The worker's log has the ERROR lines."
               summary: "The worker's hold-expiry job is failing"
       - eval_time: 15m45s
         alertname: WorkerJobFailing
@@ -305,11 +384,34 @@ tests:
           - exp_labels: {severity: warning, job_name: hold-expiry}
             exp_annotations:
               runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobfailing"
-              description: "1 failed or timed-out runs in the last 15 minutes. The worker's log has the ERROR lines."
+              description: "Failed, timed-out or panicked runs in the last 15 minutes: 1. The worker's log has the ERROR lines."
               summary: "The worker's hold-expiry job is failing"
       - eval_time: 16m
         alertname: WorkerJobFailing
         exp_alerts: []
+
+  # A job that panics on every run (session-cleanup, never succeeded, so
+  # no last-success series) and one that times out: both fire at once.
+  - interval: 1m
+    input_series:
+      - series: 'worker_job_runs_total{job="worker", job_name="session-cleanup", result="panic"}'
+        values: '0 0 1x5'
+      - series: 'worker_job_runs_total{job="worker", job_name="refunds", result="timeout"}'
+        values: '0 0 2x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WorkerJobFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, job_name: session-cleanup}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobfailing"
+              description: "Failed, timed-out or panicked runs in the last 15 minutes: 1. The worker's log has the ERROR lines."
+              summary: "The worker's session-cleanup job is failing"
+          - exp_labels: {severity: warning, job_name: refunds}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobfailing"
+              description: "Failed, timed-out or panicked runs in the last 15 minutes: 2. The worker's log has the ERROR lines."
+              summary: "The worker's refunds job is failing"
 
   # ---- WorkerJobNotSucceeding: no success for > 3 x the job's interval.
 
@@ -401,6 +503,48 @@ tests:
               runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobnotsucceeding"
               description: "Its last run without an error ended that long ago."
               summary: "The worker's session-cleanup job hasn't succeeded for 3h 0m 15s"
+  # Every job but warm-cache is critical: refunds (90 s) and
+  # org-session-cleanup (1 h) stuck, past 3 x their intervals.
+  - interval: 1m
+    input_series:
+      - series: 'worker_job_last_success_timestamp_seconds{job="worker", job_name="refunds"}'
+        values: '0x200'
+      - series: 'worker_job_interval_seconds{job="worker", job_name="refunds"}'
+        values: '90x200'
+      - series: 'worker_job_last_success_timestamp_seconds{job="worker", job_name="org-session-cleanup"}'
+        values: '0x200'
+      - series: 'worker_job_interval_seconds{job="worker", job_name="org-session-cleanup"}'
+        values: '3600x200'
+    alert_rule_test:
+      - eval_time: 180m15s
+        alertname: WorkerJobNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: critical, job_name: refunds}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobnotsucceeding"
+              description: "Its last run without an error ended that long ago."
+              summary: "The worker's refunds job hasn't succeeded for 3h 0m 15s"
+          - exp_labels: {severity: critical, job_name: org-session-cleanup}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobnotsucceeding"
+              description: "Its last run without an error ended that long ago."
+              summary: "The worker's org-session-cleanup job hasn't succeeded for 3h 0m 15s"
+  # Two workers: one's hold-expiry is stuck, the other's succeeds every
+  # minute. The work gets done (max of the last successes): quiet.
+  - interval: 1m
+    input_series:
+      - series: 'worker_job_last_success_timestamp_seconds{job="worker", instance="a", job_name="hold-expiry"}'
+        values: '0x20'
+      - series: 'worker_job_last_success_timestamp_seconds{job="worker", instance="b", job_name="hold-expiry"}'
+        values: '0+60x20'
+      - series: 'worker_job_interval_seconds{job="worker", instance="a", job_name="hold-expiry"}'
+        values: '90x20'
+      - series: 'worker_job_interval_seconds{job="worker", instance="b", job_name="hold-expiry"}'
+        values: '90x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: WorkerJobNotSucceeding
+        exp_alerts: []
   # hold-expiry succeeds again at 10m: firing at 9m45s, resolved at 10m.
   - interval: 1m
     input_series:
@@ -450,8 +594,8 @@ tests:
       - eval_time: 10m
         alertname: RedisLimitsMemoryHigh
         exp_alerts: []
-  # Exactly 80%: quiet. No maxmemory (0) doesn't divide by zero into an
-  # alert.
+  # Exactly 80%: quiet; 81% fires. No maxmemory (0) doesn't divide by
+  # zero into an alert.
   - interval: 1m
     input_series:
       - series: 'redis_memory_used_bytes{job="redis-limits", instance="a"}'
@@ -462,10 +606,19 @@ tests:
         values: '900x10'
       - series: 'redis_memory_max_bytes{job="redis-limits", instance="b"}'
         values: '0x10'
+      - series: 'redis_memory_used_bytes{job="redis-limits", instance="c"}'
+        values: '810x10'
+      - series: 'redis_memory_max_bytes{job="redis-limits", instance="c"}'
+        values: '1000x10'
     alert_rule_test:
       - eval_time: 10m
         alertname: RedisLimitsMemoryHigh
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels: {severity: warning, job: redis-limits, instance: c}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#redislimitsmemoryhigh"
+              description: "It is at 81%. At 100% it refuses writes (noeviction) and the API falls back to its in-memory limits: raise RATE_LIMIT_REDIS_MAXMEMORY."
+              summary: "redis-limits is above 80% of its maxmemory"
 
   # ---- RedisDown: redis_up == 0, for 1m.
 
@@ -518,3 +671,17 @@ tests:
       - eval_time: 6m
         alertname: TargetDown
         exp_alerts: []
+  # Any target counts, a Redis exporter too.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="redis-limits", instance="redis-exporter-limits:9121"}'
+        values: '1 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: redis-limits, instance: "redis-exporter-limits:9121"}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#targetdown"
+              description: "redis-exporter-limits:9121 hasn't answered for 2 minutes: the program is down, or its metrics port isn't reachable (METRICS_ADDR on Linux)."
+              summary: "Prometheus can't scrape redis-limits"

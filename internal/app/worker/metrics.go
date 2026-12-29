@@ -273,7 +273,7 @@ var (
 	holdsPastExpiryDesc = prometheus.NewDesc("checkout_holds_past_expiry",
 		"Holds still active past their expiry and due (a hold whose payment is in progress isn't, until PAYMENT_EXPIRY_GRACE after its session ended): the hold-expiry job is behind or stuck (a few for seconds is normal).", nil, nil)
 	oldestPastExpiryDesc = prometheus.NewDesc("checkout_oldest_hold_past_expiry_seconds",
-		"How long the oldest of checkout_holds_past_expiry has been due, in seconds: since its expiry, or since its payment's grace ended when a payment was in progress; 0 when none. The HoldsPastExpiry alert fires above 60.", nil, nil)
+		"How long the oldest of checkout_holds_past_expiry has been due, in seconds: since its expiry, or since a payment stopped holding it (its grace ended, or it failed) if later; 0 when none. The HoldsPastExpiry alert fires above 60.", nil, nil)
 	paymentsInProgressDesc = prometheus.NewDesc("checkout_payments_in_progress",
 		"Payments pending with a checkout page whose session hasn't ended: fans who may be paying now.", nil, nil)
 	refundsOwedDesc = prometheus.NewDesc("checkout_refunds_owed",

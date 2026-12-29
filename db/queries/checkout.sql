@@ -1327,7 +1327,8 @@ LIMIT
 -- ListExpiredHolds; 3c fixes), payments in progress (pending with a checkout page whose session
 -- hasn't ended), refunds owed and not given up, those owed for longer than
 -- alert_after_ms (REFUND_ALERT_AFTER), and refunds given up on
--- (refund_failed_at); and how long the oldest due hold has been due. Each
+-- (refund_failed_at); and how long the oldest due hold has been due. The
+-- worker runs it in a read-only snapshot with JIT off (TurnOffJIT). Each
 -- count reads a partial index:
 -- holds_active_expires_at_idx, payments_pending_expiry_idx,
 -- payments_refunds_owed_idx.
@@ -1363,33 +1364,61 @@ SELECT
   )::bigint AS holds_past_expiry,
   (
     -- How long the oldest of those holds has been due, in seconds (0 when
-    -- none): from its expiry, or from the end of its payment's grace when a
-    -- payment was in progress (it wasn't due before; 3d fixes, item 1).
+    -- none). A hold becomes due at the latest of its expiry and the end of
+    -- what its payments with a page held it for: a pending one until its
+    -- session ended grace_ms ago, a failed (or later refunded) one until it
+    -- failed, at most that same end (3d fixes, item 1; review of 3d's fixes,
+    -- call 2: a late failure webhook makes a hold due when it arrives, not
+    -- since its expiry). Two lookups, neither run once per due hold (call
+    -- 1: a backlog of 50,000 due holds must still read in well under the
+    -- worker's 1 s): the first due hold without such a payment, in
+    -- holds_active_expires_at_idx's order, and the due holds that had one,
+    -- joined and grouped (a hold has at most one pending payment).
     SELECT
-      COALESCE(EXTRACT(EPOCH FROM now() - min(GREATEST(h.expires_at, (
+      COALESCE(EXTRACT(EPOCH FROM now() - LEAST((
+              SELECT
+                h.expires_at
+              FROM
+                holds h
+              WHERE
+                h.hold_status = 'active'
+                AND h.expires_at <= now()
+                AND NOT EXISTS (
+                  SELECT
+                    1
+                  FROM
+                    payments p
+                  WHERE
+                    p.hold_id = h.hold_id
+                    AND p.checkout_url IS NOT NULL
+                    AND p.payment_status IN ('pending', 'failed', 'refunded'))
+              ORDER BY
+                h.expires_at
+              LIMIT 1), (
+              SELECT
+                min(paid.due_at)
+              FROM (
                 SELECT
-                  max(p.session_expires_at) + sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
-                FROM payments p
+                  GREATEST(h.expires_at, max(
+                      CASE WHEN p.payment_status = 'pending' THEN
+                        p.session_expires_at + sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
+                      ELSE
+                        LEAST(p.updated_at, p.session_expires_at + sqlc.arg (grace_ms)::bigint * interval '1 millisecond')
+                      END)) AS due_at
+                FROM
+                  holds h
+                  JOIN payments p ON p.hold_id = h.hold_id
+                    AND p.checkout_url IS NOT NULL
+                    AND p.payment_status IN ('pending', 'failed', 'refunded')
                 WHERE
-                  p.hold_id = h.hold_id
-                  AND p.payment_status = 'pending'
-                  AND p.checkout_url IS NOT NULL)))), 0)
-    FROM
-      holds h
-    WHERE
-      h.hold_status = 'active'
-      AND h.expires_at <= now()
-      AND NOT EXISTS (
-        SELECT
-          1
-        FROM
-          payments p
-        WHERE
-          p.hold_id = h.hold_id
-          AND p.payment_status = 'pending'
-          AND p.checkout_url IS NOT NULL
-          AND p.session_expires_at > now() - sqlc.arg (grace_ms)::bigint * interval '1 millisecond'
-      )
+                  h.hold_status = 'active'
+                  AND h.expires_at <= now()
+                GROUP BY
+                  h.hold_id,
+                  h.expires_at
+                HAVING
+                  NOT bool_or(COALESCE(p.payment_status = 'pending'
+                      AND p.session_expires_at > now() - sqlc.arg (grace_ms)::bigint * interval '1 millisecond', FALSE))) paid))), 0)
   )::double precision AS oldest_past_expiry_seconds,
   (
     SELECT
@@ -1432,3 +1461,11 @@ SELECT
       AND payment_status IN ('succeeded', 'failed')
       AND refund_failed_at IS NOT NULL
   )::bigint AS refunds_given_up;
+
+-- name: TurnOffJIT :exec
+-- TurnOffJIT turns Postgres's JIT compilation off until the transaction
+-- ends. CheckoutTotals' cost estimate grows with the due holds and passed
+-- the JIT thresholds in a 70,000-hold backlog, where compiling took 3 s
+-- of a read the worker gives 1 s (review of 3d's fixes, call 1).
+SELECT
+  set_config('jit', 'off', TRUE);

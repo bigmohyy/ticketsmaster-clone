@@ -87,41 +87,135 @@ func TestTotals(t *testing.T) {
 	}
 }
 
-// The oldest due hold's age (3d fixes, item 1): how long it has been due,
-// from its expiry, or from the end of its payment's grace when a payment
-// was in progress (it wasn't due before). Ages of 300 days, so no other
-// row in the database is older. In a transaction now() stays the same, so
-// the ages are exact.
+// The oldest due hold's age (3d fixes, item 1, and their review's calls
+// 1 and 2): how long it has been due, from its expiry, or from when what
+// its payments held it for ended (a pending payment's grace, a failed
+// one's failure, at most that grace). Ages of about 300 days, so no other
+// row in the database is older; a second, younger hold checks that the
+// oldest is the one reported, to the millisecond. In a transaction now()
+// stays the same, so the ages are exact.
 func TestTotalsOldestHoldPastExpiry(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
 	repo := NewRepository(tx)
-	f := newFixture(t, tx, 1)
+	f := newFixture(t, tx, 2)
 	p := newTestPayments(t, tx, &fakeProvider{})
 	policy := TotalsPolicy{RefundAlertAfter: time.Hour, PaymentExpiryGrace: 2 * time.Minute}
 	const days300 = 300 * 24 * time.Hour
+	oldest := func(what string, want time.Duration) {
+		t.Helper()
+		got, err := repo.Totals(ctx, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.OldestPastExpiry != want {
+			t.Errorf("%s: oldest %v, want %v", what, got.OldestPastExpiry, want)
+		}
+	}
+
+	// A younger due hold without a payment, due 299 days and 1.5 s ago.
+	_, younger := heldFor(t, tx, f, "younger", f.tickets[1])
+	exec(t, tx, `UPDATE holds SET expires_at = now() - interval '299 days 1.5 seconds' WHERE hold_id = $1`, younger.ID)
+	youngerAge := days300 - 24*time.Hour + 1500*time.Millisecond
+	oldest("only the younger hold", youngerAge)
 
 	_, hold, payment, _ := paying(t, tx, p, f, "oldest", f.tickets[0])
 	exec(t, tx, `UPDATE holds SET expires_at = now() - interval '300 days' WHERE hold_id = $1`, hold.ID)
 	exec(t, tx, `UPDATE payments SET session_expires_at = now() - interval '300 days' WHERE payment_id = $1`, payment.ID)
-	got, err := repo.Totals(ctx, policy)
+	oldest("a hold whose payment's session ended with it (due since its grace ended)", days300-2*time.Minute)
+
+	// The payment failed long after its grace ended: the hold was due from
+	// the grace's end anyway.
+	exec(t, tx, `UPDATE payments SET payment_status = 'failed', updated_at = now() WHERE payment_id = $1`, payment.ID)
+	oldest("a payment failed after its grace", days300-2*time.Minute)
+
+	// A failure webhook 90 s after the session ended, within the grace:
+	// due from the failure (call 2), not from the hold's expiry.
+	exec(t, tx, `UPDATE payments SET updated_at = session_expires_at + interval '90 seconds' WHERE payment_id = $1`, payment.ID)
+	oldest("a late failure webhook", days300-90*time.Second)
+
+	// Failed before the hold expired: due since its expiry.
+	exec(t, tx, `UPDATE payments SET updated_at = now() - interval '301 days' WHERE payment_id = $1`, payment.ID)
+	oldest("a payment failed before the expiry", days300)
+
+	// Refunded later (money that arrived after the failure): still judged
+	// by the failure's time, capped at the grace's end.
+	exec(t, tx, `UPDATE payments SET payment_status = 'refunded', updated_at = now() WHERE payment_id = $1`, payment.ID)
+	oldest("a failed payment refunded since", days300-2*time.Minute)
+
+	// A payment without a page never held the hold: due since its expiry.
+	exec(t, tx, `UPDATE payments SET checkout_url = NULL WHERE payment_id = $1`, payment.ID)
+	oldest("a payment without a page", days300)
+
+	// A payment in progress within its grace: the hold isn't due, the
+	// younger one is the oldest.
+	exec(t, tx, `UPDATE payments SET payment_status = 'pending', checkout_url = 'https://pay.test/x', session_expires_at = now() - interval '1 minute' WHERE payment_id = $1`, payment.ID)
+	oldest("the oldest within its payment's grace", youngerAge)
+
+	// Expired by the worker: no longer counted.
+	exec(t, tx, `UPDATE payments SET payment_status = 'failed' WHERE payment_id = $1`, payment.ID)
+	exec(t, tx, `UPDATE holds SET hold_status = 'expired', ended_at = now() WHERE hold_id = $1`, hold.ID)
+	oldest("after it expired", youngerAge)
+}
+
+// totalsBudget is the worker's totalsReadTimeout (app/worker): the totals
+// must read well within it.
+const totalsBudget = time.Second
+
+// A backlog of 60,000 due holds, 20,000 of them with a payment that had a
+// page (review of 3d's fixes, call 1: the age query had a subquery per due
+// hold, and JIT compiled it for seconds past the worker's 1 s): the totals
+// still read in well under the budget, with JIT off, and right. In the
+// test's transaction, ANALYZEd so the planner sees the rows as a real
+// backlog would; all of it is rolled back.
+func TestTotalsInALargeBacklog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("inserts 60,000 holds")
+	}
+	tx := testTx(t)
+	ctx := context.Background()
+	repo := NewRepository(tx)
+	f := newFixture(t, tx, 1)
+	policy := TotalsPolicy{RefundAlertAfter: time.Hour, PaymentExpiryGrace: 2 * time.Minute}
+	before, err := repo.Totals(ctx, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := days300 - 2*time.Minute; got.OldestPastExpiry != want {
-		t.Errorf("a hold whose payment's session ended with it: oldest %v, want %v (due since its grace ended)", got.OldestPastExpiry, want)
-	}
+	const holds, paid = 60000, 20000
+	exec(t, tx, `INSERT INTO users (email, password_hash, first_name, last_name)
+		SELECT $1 || '-backlog-' || n || '@test.invalid', 'x', 'Test', 'Backlog' FROM generate_series(1, $2::int) n`, f.tag, holds)
+	// Due from 300 days ago, one second apart: the oldest is 300 days.
+	exec(t, tx, `INSERT INTO holds (user_id, event_id, expires_at)
+		SELECT user_id, $2, now() - interval '300 days' + (row_number() OVER (ORDER BY user_id) - 1) * interval '1 second'
+		FROM users WHERE email LIKE $1 || '-backlog-%'`, f.tag, f.eventID)
+	// The oldest holds' payments failed 90 s after their sessions ended
+	// with them (late webhooks), so the oldest is due 300 days - 90 s ago.
+	exec(t, tx, `INSERT INTO payments (user_id, hold_id, provider_id, provider_payment_id, amount, currency,
+			payment_status, checkout_url, session_expires_at, updated_at)
+		SELECT h.user_id, h.hold_id, (SELECT provider_id FROM payment_providers ORDER BY provider_id LIMIT 1),
+			$1 || '-backlog-' || h.hold_id, 50, 'USD', 'failed', 'https://pay.test/x', h.expires_at, h.expires_at + interval '90 seconds'
+		FROM holds h WHERE h.event_id = $2 ORDER BY h.expires_at LIMIT $3`, f.tag, f.eventID, paid)
+	exec(t, tx, `ANALYZE holds`)
+	exec(t, tx, `ANALYZE payments`)
 
-	// No payment in progress any more: due since its expiry.
-	exec(t, tx, `UPDATE payments SET payment_status = 'failed' WHERE payment_id = $1`, payment.ID)
-	if got, err := repo.Totals(ctx, policy); err != nil || got.OldestPastExpiry != days300 {
-		t.Errorf("without a payment in progress: oldest %v, %v; want %v", got.OldestPastExpiry, err, days300)
+	start := time.Now()
+	got, err := repo.Totals(ctx, policy)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Expired by the worker: no longer counted (another, younger hold may
-	// now be the oldest, never this one).
-	exec(t, tx, `UPDATE holds SET hold_status = 'expired', ended_at = now() WHERE hold_id = $1`, hold.ID)
-	if got, err := repo.Totals(ctx, policy); err != nil || got.OldestPastExpiry >= days300-2*time.Minute {
-		t.Errorf("after it expired: oldest %v, %v; want it gone", got.OldestPastExpiry, err)
+	if took > totalsBudget/2 {
+		t.Errorf("the totals took %v in a backlog of %d due holds; want under %v (the worker gives them %v)", took, holds, totalsBudget/2, totalsBudget)
 	}
+	if n := got.HoldsPastExpiry - before.HoldsPastExpiry; n != holds {
+		t.Errorf("%d more holds past their expiry, want %d", n, holds)
+	}
+	if want := 300*24*time.Hour - 90*time.Second; got.OldestPastExpiry != want {
+		t.Errorf("oldest %v, want %v (the oldest hold, due from its late failure)", got.OldestPastExpiry, want)
+	}
+	var jit string
+	if err := tx.QueryRow(ctx, `SHOW jit`).Scan(&jit); err != nil || jit != "off" {
+		t.Errorf("jit after the read: %q, %v; want off (TurnOffJIT)", jit, err)
+	}
+	t.Logf("the totals took %v with %d due holds", took, holds)
 }

@@ -3,7 +3,9 @@
 # them yet: a deploy adds an Alertmanager. Each rule has a test in
 # alerts_test.yml (`promtool test rules`, run by CI), and a section in
 # docs/runbook.md (what it means, where to look, what to do) that its
-# runbook_url points to (3e, X2 A).
+# runbook_url points to (3e, X2 A). Prometheus reads this file only at
+# start: `docker compose --profile observability restart prometheus` after
+# a change.
 #
 # Per-instance counters (the API's) are added up with sum(); the checkout
 # totals are read by the worker, so two workers would report the same
@@ -55,7 +57,10 @@ groups:
       # The oldest due hold's age, not the count: the job wakes at the next
       # expiry (1 to 30 s), so a hold due for a minute means it is behind or
       # stuck, however many there are (3d's fixes, item 1). The age already
-      # measures how long, so no for:.
+      # measures how long, so no for:. It counts from when a hold became
+      # due (a late failure webhook makes it due on arrival; their review,
+      # call 2). Critical even while the job is draining a large burst: the
+      # seats really can't be sold then (owner's decision, 2026-12-29).
       - alert: HoldsPastExpiry
         expr: max(checkout_oldest_hold_past_expiry_seconds) > 60
         labels:
@@ -72,7 +77,7 @@ groups:
         annotations:
           runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#refundsoverdue"
           summary: "Refunds owed for longer than REFUND_ALERT_AFTER"
-          description: "{{ $value }} refunds are overdue: fans are waiting for their money. The worker's refunds job logs why."
+          description: "Overdue refunds: {{ $value }}. Fans are waiting for their money; the worker's refunds job logs why."
 
       - alert: RefundsGivenUp
         expr: max(checkout_refunds_given_up) > 0
@@ -81,7 +86,7 @@ groups:
         annotations:
           runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#refundsgivenup"
           summary: "Refunds the worker gave up on"
-          description: "{{ $value }} refunds were refused by the provider for good: they need a person."
+          description: "Refunds given up on: {{ $value }}. The provider refused them for good: they need a person."
 
       - alert: WebhookEventErrors
         expr: sum(increase(payment_webhook_events_total{result="error"}[10m])) > 0
@@ -103,22 +108,26 @@ groups:
 
   - name: worker
     rules:
-      # error and timeout together (owner's decision (b), 3b's review).
+      # error and timeout together (owner's decision (b), 3b's review), and
+      # panic (review of 3d's fixes, call 3): a job that panics on every run
+      # never succeeds, so WorkerJobNotSucceeding has no series for it.
       - alert: WorkerJobFailing
-        expr: sum by (job_name) (increase(worker_job_runs_total{result=~"error|timeout"}[15m])) > 0
+        expr: sum by (job_name) (increase(worker_job_runs_total{result=~"error|timeout|panic"}[15m])) > 0
         labels:
           severity: warning
         annotations:
           runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#workerjobfailing"
           summary: "The worker's {{ $labels.job_name }} job is failing"
-          description: '{{ $value | printf "%.0f" }} failed or timed-out runs in the last 15 minutes. The worker''s log has the ERROR lines.'
+          description: 'Failed, timed-out or panicked runs in the last 15 minutes: {{ $value | printf "%.0f" }}. The worker''s log has the ERROR lines.'
 
       # No success for three times the job's interval, which the worker
       # exports (worker_job_interval_seconds: its longest wait plus its run's
       # deadline for the scheduled jobs, SESSION_CLEANUP_INTERVAL for the
       # cleanups), so one rule fits every job and follows the settings (3d's
       # fixes, item 4). A job that never succeeded has no series:
-      # WorkerJobFailing covers it, and TargetDown a worker that is down.
+      # WorkerJobFailing covers it (panics included), and TargetDown a
+      # worker that is down. max: with several workers, one succeeding is
+      # enough (each runs every job).
       # warm-cache only makes reads faster: a warning.
       - alert: WorkerJobNotSucceeding
         expr: |

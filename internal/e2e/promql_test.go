@@ -108,6 +108,12 @@ func TestAlertExprsRefusesAnotherLayout(t *testing.T) {
 		"kept.yml":      "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: |+\n          max(x) > 0\n",
 		"indented.yml":  "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: |2\n            max(x) > 0\n",
 		"continued.yml": "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: max(x)\n          > 0\n",
+		// A rule whose first key isn't alert, other spacing, a flow map: the
+		// rule would be skipped (review of 3d's fixes).
+		"exprfirst.yml": "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: up\n      - expr: missed > 0\n        alert: B\n",
+		"spaced.yml":    "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: up\n      -   alert: B\n        expr: missed\n",
+		"quotedkey.yml": "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: up\n      - \"alert\": B\n        expr: missed\n",
+		"flow.yml":      "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: up\n      - {alert: B, expr: missed > 0}\n",
 	} {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -116,6 +122,40 @@ func TestAlertExprsRefusesAnotherLayout(t *testing.T) {
 		if exprs, err := alertExprs(path); err == nil {
 			t.Errorf("%s: read %v, want an error", name, exprs)
 		}
+	}
+}
+
+// Expressions MetricNames would misread are refused: a __name__ matcher
+// (its name is in a string, so it would be missed next to another name)
+// and a # comment (an apostrophe in it swallows what follows).
+func TestObservabilityExprsRefusesWhatItCantRead(t *testing.T) {
+	for name, expr := range map[string]string{
+		"name matcher":   `a_total and ignoring(instance) {__name__="b_total"}`,
+		"comment":        "|\n          sum(a_total) # don't\n          / sum(b_total)",
+		"inline comment": `up # it's fine`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			for path, content := range map[string]string{
+				alertRulesFile:                         "groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: " + expr + "\n",
+				filepath.Join(dashboardsDir, "d.json"): `{"panels": [{"targets": [{"expr": "up"}]}]}`,
+			} {
+				full := filepath.Join(root, path)
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if exprs, err := ObservabilityExprs(root); err == nil {
+				t.Errorf("read %v, want an error", exprs)
+			}
+		})
+	}
+	// A # or __name__ inside a string is a label value: read.
+	if why := unreadable(`a_total{route="/x#y", n="__name__"}`); why != "" {
+		t.Errorf("a # and __name__ in strings refused: %s", why)
 	}
 }
 

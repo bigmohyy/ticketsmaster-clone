@@ -46,8 +46,11 @@ func identChar(c byte) bool {
 // ranges and grouping lists, then keeps every identifier that isn't a
 // function (followed by "(") or one of PromQL's words. That is enough for
 // the expressions in our rules and dashboards, which a test checks
-// against what the programs serve; an expression it misreads makes that
-// test fail, never pass.
+// against what the programs serve. Two forms it would misread are refused
+// by ObservabilityExprs (a name in a __name__ matcher, a # comment, which
+// can swallow what follows an apostrophe; review of 3d's fixes), and every
+// expression must yield a name (TestObservabilityExprs), so a misread one
+// makes that test fail rather than pass.
 func MetricNames(expr string) []string {
 	s := promqlString.ReplaceAllString(expr, " ")
 	s = promqlSelector.ReplaceAllString(s, " ")
@@ -79,16 +82,43 @@ type ObservabilityExpr struct {
 	Expr   string
 }
 
+// unreadable says why MetricNames can't be trusted with expr, or "".
+func unreadable(expr string) string {
+	s := promqlString.ReplaceAllString(expr, " ")
+	switch {
+	case strings.Contains(s, "__name__"):
+		return "a __name__ matcher (write the metric's name before its braces)"
+	case strings.Contains(s, "#"):
+		return "a # comment"
+	}
+	return ""
+}
+
 // ObservabilityExprs reads every expression in the alert rules and the
-// dashboards. root is the repository's root.
+// dashboards. root is the repository's root. An expression MetricNames
+// would misread is an error (unreadable).
 func ObservabilityExprs(root string) ([]ObservabilityExpr, error) {
+	exprs, err := readObservabilityExprs(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range exprs {
+		if why := unreadable(e.Expr); why != "" {
+			return nil, fmt.Errorf("%s: an expression with %s, which the metric names test can't read: %q", e.Source, why, e.Expr)
+		}
+	}
+	return exprs, nil
+}
+
+// readObservabilityExprs is ObservabilityExprs without the check.
+func readObservabilityExprs(root string) ([]ObservabilityExpr, error) {
 	rules, err := alertExprs(filepath.Join(root, alertRulesFile))
 	if err != nil {
 		return nil, err
 	}
 	dashboards, err := filepath.Glob(filepath.Join(root, dashboardsDir, "*.json"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list the dashboards: %w", err)
 	}
 	if len(dashboards) == 0 {
 		return nil, fmt.Errorf("no dashboards in %s", dashboardsDir)
@@ -97,7 +127,7 @@ func ObservabilityExprs(root string) ([]ObservabilityExpr, error) {
 	for _, path := range dashboards {
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read a dashboard: %w", err)
 		}
 		var doc any
 		if err := json.Unmarshal(raw, &doc); err != nil {
@@ -134,22 +164,27 @@ func collectExprs(v any, source string, exprs []ObservabilityExpr) []Observabili
 }
 
 // alertExprs reads the rules' expressions from alerts.yml without a YAML
-// library: each rule is "- alert: Name" followed by "expr: <expression>"
-// on one line or "expr: |" (or "|-") and the indented lines under it,
-// which is how the file is written. Any other form (quoted, folded, a
-// plain value continued on the next line) is refused, and it fails unless
-// it found exactly one expression per rule, so a change of layout can't
-// make rules go unchecked.
+// library: each rule is "- alert: Name" (its first key) followed by
+// "expr: <expression>" on one line or "expr: |" (or "|-") and the indented
+// lines under it, which is how the file is written. Any other form
+// (quoted, folded, a plain value continued on the next line, a rule whose
+// first key isn't alert, a flow map) is refused, and it fails unless it
+// found exactly one expression per rule, so a change of layout can't make
+// rules go unchecked. TestEveryRuleHasARunbookSection relies on the same
+// layout.
 func alertExprs(path string) ([]ObservabilityExpr, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the alert rules: %w", err)
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	var exprs []ObservabilityExpr
 	rules, alert := 0, ""
 	for i := 0; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
+		if why := otherRuleLayout(trimmed); why != "" {
+			return nil, fmt.Errorf("%s:%d: %s: write each rule as \"- alert: Name\" then its keys, one per line", path, i+1, why)
+		}
 		if name, ok := strings.CutPrefix(trimmed, "- alert:"); ok {
 			rules++
 			alert = strings.TrimSpace(name)
@@ -198,4 +233,29 @@ func alertExprs(path string) ([]ObservabilityExpr, error) {
 		return nil, fmt.Errorf("%s: %d rules but %d expressions read", path, rules, len(exprs))
 	}
 	return exprs, nil
+}
+
+// A rule's alert key written any way but "- alert: Name", and a list item
+// opening a flow map.
+var (
+	promqlOtherAlertKey = regexp.MustCompile(`^(?:-\s*)?(?:alert|"alert"|'alert')\s*:`)
+	promqlFlowItem      = regexp.MustCompile(`^-\s*[{\[]`)
+)
+
+// otherRuleLayout says why a trimmed line of alerts.yml is in a layout
+// alertExprs can't read, or "": a rule whose first key isn't alert ("- expr:
+// …" then "alert: B" would be skipped), an alert key not starting its rule
+// or with other spacing, a flow map.
+func otherRuleLayout(trimmed string) string {
+	switch {
+	case strings.HasPrefix(trimmed, "- alert: "):
+		return ""
+	case promqlOtherAlertKey.MatchString(trimmed):
+		return "an alert key that doesn't start its rule as \"- alert: \""
+	case promqlFlowItem.MatchString(trimmed):
+		return "a flow-style list item"
+	case strings.HasPrefix(trimmed, "- ") && strings.Contains(trimmed, "alert:"):
+		return "a list item with an alert key inside"
+	}
+	return ""
 }

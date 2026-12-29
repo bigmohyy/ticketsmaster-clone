@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/db"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 )
 
 // Totals is what exists right now in checkout, for the worker's metrics
@@ -15,8 +18,9 @@ type Totals struct {
 	ActiveHolds     int64 // active and not yet past their expiry
 	HoldsPastExpiry int64 // still active past it and due (not within a payment's grace): the expiry job is behind or stuck
 	// OldestPastExpiry is how long the oldest of those has been due: since
-	// its expiry, or since its payment's grace ended when a payment was in
-	// progress (0 when there is none; 3d fixes, item 1).
+	// its expiry, or since what its payments held it for ended (a pending
+	// one's grace, a failed one's failure, if later; 0 when there is none;
+	// 3d fixes, item 1, and their review's call 2).
 	OldestPastExpiry   time.Duration
 	PaymentsInProgress int64 // pending with a checkout page whose session hasn't ended: a fan may be paying
 	RefundsOwed        int64 // money to give back, not given up on
@@ -36,11 +40,22 @@ type TotalsPolicy struct {
 	PaymentExpiryGrace time.Duration
 }
 
-// Totals counts them.
+// Totals counts them, in one read-only snapshot with Postgres's JIT off
+// (review of 3d's fixes, call 1: compiling the query cost seconds in a large
+// backlog, the moment these numbers matter most).
 func (r *Repository) Totals(ctx context.Context, policy TotalsPolicy) (Totals, error) {
-	row, err := r.q.CheckoutTotals(ctx, db.CheckoutTotalsParams{
-		AlertAfterMs: policy.RefundAlertAfter.Milliseconds(),
-		GraceMs:      policy.PaymentExpiryGrace.Milliseconds(),
+	var row db.CheckoutTotalsRow
+	err := database.WithSnapshot(ctx, r.conn, func(tx pgx.Tx) error {
+		q := db.New(tx)
+		if err := q.TurnOffJIT(ctx); err != nil {
+			return fmt.Errorf("turn off jit: %w", err)
+		}
+		var err error
+		row, err = q.CheckoutTotals(ctx, db.CheckoutTotalsParams{
+			AlertAfterMs: policy.RefundAlertAfter.Milliseconds(),
+			GraceMs:      policy.PaymentExpiryGrace.Milliseconds(),
+		})
+		return err
 	})
 	if err != nil {
 		return Totals{}, fmt.Errorf("checkout totals: %w", err)

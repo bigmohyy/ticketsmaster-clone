@@ -1646,6 +1646,17 @@ What was built:
 - **3d:** the compose profile (Prometheus, Grafana, Jaeger, a Redis exporter per Redis), three dashboards, and thirteen alert rules tested at their edges.
 - **3e:** the check that the rules and dashboards read served metrics, the runbook, and the route on log lines.
 
+**Review of 3d's fixes and 3e (2026-12-29):** nothing critical. The owner's calls: 1 (a), 2 (a), 3 (a), every minor, and `HoldsPastExpiry` stays critical during a healthy drain of a large burst (the seats really can't be sold).
+- **Call 1 (a), the age read in a backlog:** the age had a subquery per due hold. In a 70,000-hold backlog that pushed the plan over Postgres's JIT thresholds: 2 to 7 s, against the worker's 1 s read limit, so every checkout gauge dropped out of the scrapes just when they mattered.
+  - It is now two lookups: the first due hold without a payment that had a page (in `holds_active_expires_at_idx`'s order, `LIMIT 1`), and the due holds that had one, joined and grouped.
+  - The totals are read in one read-only snapshot with JIT off (`TurnOffJIT`, `set_config('jit', 'off', true)`).
+  - `TestTotalsInALargeBacklog`: 60,000 due holds, 20,000 of them with a failed payment, ANALYZEd in the test's transaction. It reads in about 0.1 s (the test allows half the budget, 0.5 s), right, with JIT off.
+- **Call 2 (a), a late failure webhook:** a hold becomes due at the latest of its expiry and the end of what its payments held it for: a pending payment until its grace ended, a failed (or later refunded) one until it failed (`updated_at`), never later than that same grace end. A failure webhook arriving 90 s after the session ended now makes the hold due at that moment, so the alert no longer fires at once. `TestTotalsOldestHoldPastExpiry` covers each case, with a second, younger hold so the oldest is the one reported.
+- **Call 3 (a), panics:** `WorkerJobFailing` counts `error|timeout|panic`. A job panicking on every run never succeeds, so `WorkerJobNotSucceeding` has no series for it.
+- **The alert tests:** a case for each rule change the reviewer's mutations showed uncaught (exactly 1% of errors, the same breaker name in two programs, two API servers' pool waits added, the first evaluation of rules without `for:`, two workers' totals taken by max, ignored, duplicate and parked webhook events, both cleanups and refunds critical, two workers' last successes, 81% of maxmemory, an exporter's target down). 19 of 19 rule changes caught.
+- **The extractor and the reader:** an expression with a `__name__` matcher or a `#` comment is refused (`TestObservabilityExprsRefusesWhatItCantRead`), as is a rule whose first key isn't `alert`, other spacing or a flow map. The served set counts a summary's `_count` and `_sum`. The test reads the programs until they serve every name (10 s at most), since some of the worker's families appear only after a job's first run. File errors are wrapped.
+- **The runbook:** the given-up refund's write uses a literal ID and is guarded (`refund_failed_at IS NOT NULL AND payment_status IN ('succeeded', 'failed')`, expecting `UPDATE 1`), after confirming at the provider that nothing was refunded. It now says Prometheus must be restarted after a rule change, names a large backlog as a cause of `CheckoutTotalsReadFailing`, and includes panics under `WorkerJobFailing`.
+
 Next: end-to-end test group 7 (failure modes, written by the owner), then step 4 (k6).
 
 # Decided: seat map and availability (2026-11-19)

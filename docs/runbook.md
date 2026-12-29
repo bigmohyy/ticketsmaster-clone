@@ -61,11 +61,13 @@ The program keeps working either way. A breaker that is open but skips nothing (
 - What Postgres is busy with:
 
 ```sql
-SELECT pid, now() - query_start AS running, state, wait_event_type, wait_event, left(query, 120)
+SELECT pid, application_name, now() - query_start AS running, state, wait_event_type, wait_event, left(query, 120)
 FROM pg_stat_activity
 WHERE datname = current_database() AND state <> 'idle'
 ORDER BY running DESC;
 ```
+
+`application_name` says which program owns each connection: `ticketsmaster-api`, `ticketsmaster-worker` or `ticketsmaster-fakepay` (`cmd/orgadmin`: `ticketsmaster`).
 
 **Usual causes:**
 - More load than `DB_MAX_CONNS` (10 by default) can serve.

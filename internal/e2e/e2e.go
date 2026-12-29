@@ -105,8 +105,8 @@ type Env struct {
 
 	mu       sync.Mutex
 	allowed  []*regexp.Regexp
-	programs []*program
-	cancel   context.CancelFunc
+	programs []*program       // the latest run of each, in start order
+	links    map[string]*Link // nil unless WithLinks
 
 	stopOnce   sync.Once
 	stopErr    error
@@ -115,41 +115,77 @@ type Env struct {
 	fanCounter atomic.Int64
 }
 
-// program is one running Run.
+// program is one run of a program's Run.
 type program struct {
-	name     string
-	finished chan struct{} // closed when Run has returned
-	err      error         // Run's result, read after finished is closed
+	name string
+	// run, ln and metricsLn start it again (StartProgram): the same
+	// sockets, so its URLs stay the same.
+	run           func(context.Context, app.Env) error
+	ln, metricsLn *sharedListener // nil: none (the worker's public one)
+	cancel        context.CancelFunc
+	finished      chan struct{} // closed when Run has returned
+	err           error         // Run's result, read after finished is closed
+	// stoppedByTest is set by StopProgram, which hands the result to the
+	// test: the cleanup doesn't judge this run again.
+	stoppedByTest bool
 }
+
+// Option is something Start takes: Settings, or WithLinks.
+type Option interface{ apply(*startOptions) }
+
+// startOptions is what Start's options add up to.
+type startOptions struct {
+	settings []Settings
+	links    bool
+}
+
+func (s Settings) apply(o *startOptions) { o.settings = append(o.settings, s) }
+
+// withLinks is WithLinks's option.
+type withLinks struct{}
+
+func (withLinks) apply(o *startOptions) { o.links = true }
+
+// WithLinks puts a proxy on every connection a test may break (Link,
+// group 7): Postgres, the cache Redis, the limits Redis, the API's calls
+// to fakepay and fakepay's webhooks. Without it the programs connect
+// directly, as in every other test.
+func WithLinks() Option { return withLinks{} }
 
 // Start starts the API, fakepay and the worker on a new copy of the seed
 // data, with the harness's settings and the overrides. They stop when the
 // test ends; the test then also fails if any didn't stop cleanly or logged
 // an ERROR line it didn't allow (AllowErrors).
-func Start(t *testing.T, overrides ...Settings) *Env {
+func Start(t *testing.T, opts ...Option) *Env {
 	t.Helper()
+	var o startOptions
+	for _, opt := range opts {
+		opt.apply(&o)
+	}
+	overrides := o.settings
 	env := newEnv(t, overrides)
-	ctx, cancel := context.WithCancel(context.Background())
-	env.cancel = cancel
 
 	apiLn, fakepayLn := env.listen(t), env.listen(t)
 	env.APIURL = "http://" + apiLn.Addr().String()
 	env.FakepayURL = "http://" + fakepayLn.Addr().String()
-	metricsLns := map[string]net.Listener{}
+	metricsLns := map[string]*sharedListener{}
 	for _, name := range []string{"api", "worker", "fakepay"} {
-		metricsLns[name] = env.listenMetrics(t, name)
+		metricsLns[name] = newSharedListener(env.listenMetrics(t, name))
 	}
 	env.fillSettings(overrides)
+	if o.links {
+		env.startLinks(t, apiLn.Addr().String(), fakepayLn.Addr().String())
+	}
 	env.Fakepay = &Fakepay{client: env.newClient(env.FakepayURL, ""), apiKey: env.settings["FAKEPAY_API_KEY"]}
 
 	// fakepay first: the API calls it, and it only calls the API later.
-	if err := env.startProgram(ctx, "fakepay", fakepay.Run, fakepayLn, metricsLns["fakepay"]); err != nil {
+	if err := env.startProgram("fakepay", fakepay.Run, newSharedListener(fakepayLn), metricsLns["fakepay"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.startProgram(ctx, "api", api.Run, apiLn, metricsLns["api"]); err != nil {
+	if err := env.startProgram("api", api.Run, newSharedListener(apiLn), metricsLns["api"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.startProgram(ctx, "worker", worker.Run, nil, metricsLns["worker"]); err != nil {
+	if err := env.startProgram("worker", worker.Run, nil, metricsLns["worker"]); err != nil {
 		t.Fatal(err)
 	}
 	return env
@@ -187,24 +223,25 @@ func startAloneErr(t *testing.T, name string, overrides Settings, metricsSocket 
 	// The refusal is returned to the test, which judges it: the cleanup
 	// doesn't report it again as an unclean stop.
 	env.stopByTest.Store(true)
-	ctx, cancel := context.WithCancel(context.Background())
-	env.cancel = cancel
 	// The public sockets are the harness's, so a program never tries the
 	// default port (a development API or fakepay may hold it); the worker
 	// has none.
 	apiLn, fakepayLn := env.listen(t), env.listen(t)
 	env.APIURL = "http://" + apiLn.Addr().String()
 	env.FakepayURL = "http://" + fakepayLn.Addr().String()
-	ln := map[string]net.Listener{"api": apiLn, "fakepay": fakepayLn}[name]
+	var ln *sharedListener
+	if public := map[string]net.Listener{"api": apiLn, "fakepay": fakepayLn}[name]; public != nil {
+		ln = newSharedListener(public)
+	}
 	// Its own metrics socket too, unless the test is about the program's.
-	var metricsLn net.Listener
+	var metricsLn *sharedListener
 	if metricsSocket {
-		metricsLn = env.listenMetrics(t, name)
+		metricsLn = newSharedListener(env.listenMetrics(t, name))
 	}
 	// Nothing else is started: the API only calls fakepay when a fan pays,
 	// and fakepay the API when it delivers an event.
 	env.fillSettings([]Settings{overrides})
-	err := env.startProgram(ctx, name, run, ln, metricsLn)
+	err := env.startProgram(name, run, ln, metricsLn)
 	if err == nil {
 		t.Fatalf("%s started; the test expected it to refuse", name)
 	}
@@ -322,12 +359,21 @@ func (e *startRefusedError) Error() string {
 
 // startProgram runs a program's Run in a goroutine and waits until it
 // reports ready, returns (a *startRefusedError), or startTimeout passes.
-func (env *Env) startProgram(ctx context.Context, name string, run func(context.Context, app.Env) error, ln, metricsLn net.Listener) error {
+func (env *Env) startProgram(name string, run func(context.Context, app.Env) error, ln, metricsLn *sharedListener) error {
 	ready := make(chan struct{})
 	var readyOnce sync.Once
-	p := &program{name: name, finished: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &program{name: name, run: run, ln: ln, metricsLn: metricsLn, cancel: cancel, finished: make(chan struct{})}
 	env.mu.Lock()
-	env.programs = append(env.programs, p)
+	replaced := false
+	for i, old := range env.programs {
+		if old.name == name {
+			env.programs[i], replaced = p, true
+		}
+	}
+	if !replaced {
+		env.programs = append(env.programs, p)
+	}
 	env.mu.Unlock()
 
 	settings := env.settings
@@ -337,12 +383,17 @@ func (env *Env) startProgram(ctx context.Context, name string, run func(context.
 	// providers instead, sending to that collector (Spans is then empty).
 	var tp trace.TracerProvider
 	if settings["OTEL_EXPORTER_OTLP_ENDPOINT"] == "" {
-		recorder := tracetest.NewSpanRecorder()
+		// A restarted program (StartProgram) records into the same
+		// recorder, so Spans keeps what its earlier run ended.
 		env.mu.Lock()
 		if env.spans == nil {
 			env.spans = map[string]*tracetest.SpanRecorder{}
 		}
-		env.spans[name] = recorder
+		recorder := env.spans[name]
+		if recorder == nil {
+			recorder = tracetest.NewSpanRecorder()
+			env.spans[name] = recorder
+		}
 		env.mu.Unlock()
 		tp = sdktrace.NewTracerProvider(
 			sdktrace.WithSampler(sdktrace.AlwaysSample()),
@@ -354,8 +405,8 @@ func (env *Env) startProgram(ctx context.Context, name string, run func(context.
 		p.err = run(ctx, app.Env{
 			Getenv:          func(key string) string { return settings[key] },
 			Stdout:          env.logs,
-			Listener:        ln,
-			MetricsListener: metricsLn,
+			Listener:        ln.view(),
+			MetricsListener: metricsLn.view(),
 			Ready:           func(string) { readyOnce.Do(func() { close(ready) }) },
 			TracerProvider:  tp,
 		})
@@ -390,20 +441,20 @@ func (env *Env) StopAsync() <-chan error {
 	return done
 }
 
-// stop cancels the programs' context and waits for each Run to return.
+// stop cancels every program's context and waits for each Run to return.
 func (env *Env) stop() error {
 	env.stopOnce.Do(func() {
-		if env.cancel != nil {
-			env.cancel()
-		}
 		env.mu.Lock()
 		programs := append([]*program(nil), env.programs...)
 		env.mu.Unlock()
+		for _, p := range programs {
+			p.cancel() // all at once, as one stop signal stops every program
+		}
 		var errs []error
 		for _, p := range programs {
 			select {
 			case <-p.finished:
-				if p.err != nil {
+				if p.err != nil && !p.stoppedByTest {
 					errs = append(errs, fmt.Errorf("%s: %w", p.name, p.err))
 				}
 			case <-time.After(stopTimeout):
@@ -421,7 +472,10 @@ func (env *Env) cleanup() {
 	stopErr := env.stop()
 	env.transport.CloseIdleConnections()
 	for _, ln := range env.listeners {
-		_ = ln.Close() // closed already by its server, unless it never started
+		_ = ln.Close() // the real sockets: each server only closed its view
+	}
+	for _, l := range env.links {
+		l.close()
 	}
 	if env.prevLog != nil {
 		slog.SetDefault(env.prevLog)

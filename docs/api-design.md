@@ -1657,7 +1657,55 @@ What was built:
 - **The extractor and the reader:** an expression with a `__name__` matcher or a `#` comment is refused (`TestObservabilityExprsRefusesWhatItCantRead`), as is a rule whose first key isn't `alert`, other spacing or a flow map. The served set counts a summary's `_count` and `_sum`. The test reads the programs until they serve every name (10 s at most), since some of the worker's families appear only after a job's first run. File errors are wrapped.
 - **The runbook:** the given-up refund's write uses a literal ID and is guarded (`refund_failed_at IS NOT NULL AND payment_status IN ('succeeded', 'failed')`, expecting `UPDATE 1`), after confirming at the provider that nothing was refunded. It now says Prometheus must be restarted after a rule change, names a large backlog as a cause of `CheckoutTotalsReadFailing`, and includes panics under `WorkerJobFailing`.
 
-Next: end-to-end test group 7 (failure modes, written by the owner), then step 4 (k6).
+Next: end-to-end test group 7 (failure modes, 7.4), then step 4 (k6).
+
+## 7.4 End-to-end group 7: failure modes (agreed 2026-12-29)
+
+Group 7 breaks one dependency at a time, checks the system degrades as designed, restores it, and checks it recovers by itself. Build order: **7a** the helpers (Claude), **7b** the cases (the owner, starting with 1, 3, 5, 8 and 9; Claude wrote case 1 as the example to copy), **7c** the docs.
+
+**Decisions (owner, 2026-12-29):**
+- **F1 (A): a TCP proxy per link**, controlled by the test: `Cut()` (close every connection, new ones at once), `Stall()` (accept, forward nothing, so callers wait for their own timeouts; `Restore()` delivers what was held) and `Restore()`. Five links: Postgres (the API's and the worker's; fakepay keeps a direct `FAKEPAY_DATABASE_URL`, as another company's database), the cache Redis, the limits Redis, the API's and the worker's calls to fakepay (`PAYMENT_PROVIDER_URL`), fakepay's webhooks to the API (`FAKEPAY_WEBHOOK_URL`). Real network failures, no production code changed. Opt-in: `e2e.Start(t, e2e.WithLinks())`; every other test connects directly. The fans' requests, the checkout page and the test's own checks (`env.DB`, `Count`, `Fakepay`) stay direct. Each link resolves its target once (Windows' resolver timed out on `localhost` under load).
+- **F2 (A): restart one program** on the same sockets: `env.StopProgram(t, name)` returns its Run's result (the test judges it), `env.StartProgram(t, name)` waits until it is ready. The harness owns each real socket and gives every run a view of it; while the program is stopped, a connection is closed at once, as a stopped server's port refuses it.
+- **F3 (A): each program's own `application_name`**: `ticketsmaster-api`, `ticketsmaster-worker`, `ticketsmaster-fakepay` (`cmd/orgadmin` keeps the default `ticketsmaster`); `env.KillDBConnections(t, program)` ends that program's connections (`pg_terminate_backend`). The runbook's `pg_stat_activity` query shows it.
+- **F4: out of scope**, anything needing a hook in production code: a panic inside a handler, a crash halfway through a transaction, clock skew, a full disk.
+
+**The helpers (7a, built 2026-12-29):** `WithLinks`, `env.Link(t, name)` (`LinkPostgres`, `LinkCacheRedis`, `LinkLimitsRedis`, `LinkProvider`, `LinkWebhook`; the Redis ones skip without their URL), `StopProgram`/`StartProgram`, `AppName`, `KillDBConnections`, `env.LockRows(t, query, args...) release` (a transaction kept open, released by the cleanup too), `env.Readyz(t)` (status and `checks`: `database`, `redis`, `redis_limits`; reused for 1 s, so poll it), `env.Fakepay.EnableEndpoint(t)`, `env.Fakepay.Resend(t, eventID)`, `env.FakepayEvents(t)` (fakepay's outbox, oldest first). Their own tests: `TestLinkCutAndRestore`, `TestLinkStallAndRestore`, `TestLinkCutEndsAStall`, `TestViaLink`, `TestSharedListenerAcrossRestarts` (no database), `TestPurchaseThroughLinks`, `TestRestartOneProgram`, `TestKillDBConnections`, `TestLockRowsAndReadyz`, `TestResendAndEnableEndpoint`.
+- **Seen while building:** pgx's pool hands out an idle connection without checking it, so each connection killed while idle fails one request (`begin transaction: conn closed`, a 500 at ERROR) before the pool drops it. Case 5 should measure how many requests that costs, and whether to check connections on acquire.
+
+**The cases** (what to break, what to check; a case causing ERROR lines on purpose allows them with `env.AllowErrors`):
+
+*Cache Redis*
+1. **Cut mid-run** (`TestCacheRedisCut`, the example): requests keep working from Postgres; the breaker opens once (`dependency_breaker_open{breaker="cache_redis"}` 1, its openings +1, skipped calls rising); WARN, never ERROR; `/readyz` 200 with the cache `down`; after the restore the breaker closes by itself.
+2. **Stalled:** a burst of event-page and hold requests all finish quickly (each Redis call gives up at 200 ms, then the breaker skips Redis); holds succeed; seat-cache clears are skipped (the 60 s staleness is accepted).
+
+*Limits Redis*
+
+3. **Cut:** limits still enforced from memory (with `RATE_LIMIT_HOLDS=2/1h`, the third hold attempt is still a 429); the login lockout still works from memory; the `ratelimit_*` breakers open; after the restore, limits use Redis again.
+4. **Both Redis servers unreachable at start:** every program starts; `/readyz` 200 listing both down; a whole purchase works.
+
+*Postgres*
+
+5. **Connections killed mid-run:** after at most a few failures requests succeed again (the pool reconnects); the worker's next run succeeds, `worker_job_runs_total` showing the failed run, then `ok`.
+6. **Down for a few seconds (the link cut):** meanwhile `/readyz` 503, requests 5xx counted under their `code`, `checkout_totals_read_failures_total` rising; after the restore nothing is stuck, a hold made before the outage still expires.
+7. **A due hold whose row is locked** (`LockRows`): the expiry job skips it (`hold_expiry_holds_total{result="skipped"}`), `checkout_oldest_hold_past_expiry_seconds` above 0; released, the hold expires and the gauge returns to 0.
+
+*The provider (fakepay)*
+
+8. **Down at `POST /payments`:** 503 `payment_provider_unavailable` with Retry-After; the hold still active, no attempt counted; after the restore the purchase completes with exactly one order.
+9. **Slower than the 5 s provider timeout** (stalled): a 503 within `REQUEST_TIMEOUT`; retried after the restore: one live payment, the fan pays once, one order (payment idempotency when a call times out: the most important of these).
+10. **Webhooks can't reach the API:** fakepay retries; back within the retry window, the order is created exactly once.
+11. **The endpoint disabled** (a small `FAKEPAY_DISABLE_AFTER`): after the restore, `EnableEndpoint` and `Resend`: one order, within the payment's grace (after it is group 5's `TestLatePaymentRefunded`).
+
+*The worker*
+
+12. **Down while holds expire:** after its restart its first scrape shows the oldest-due age above 0 (the gauge is the worker's, unreadable while it's down); its next run frees the seats and the gauge returns to 0.
+13. **A refund owed while the provider is down:** retried with backoff (`refund_attempts_total` rising), succeeds after the restore. Slow: `REFUND_RETRY_MIN` can't go below 7 s.
+
+*The API*
+
+14. **Restarted mid-purchase:** fakepay's webhook retries; the API back, the order is created exactly once.
+
+Order: 1, 3, 5, 8, 9 first, then 6, 10, 12, 14, then the rest.
 
 # Decided: seat map and availability (2026-11-19)
 

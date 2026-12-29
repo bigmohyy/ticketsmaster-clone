@@ -86,6 +86,7 @@ func Run(ctx context.Context, env app.Env) error {
 	// DB_MAX_CONNS: the same number WEBHOOK_MAX_CONCURRENT was checked
 	// against.
 	poolOptions := cfg.PoolOptions()
+	poolOptions.AppName = "ticketsmaster-api" // pg_stat_activity tells the programs apart (F3)
 	poolOptions.Tracer = tracing.NewDBTracer(tp)
 	pool, err := database.NewPool(ctx, cfg.DatabaseURL, poolOptions)
 	if err != nil {

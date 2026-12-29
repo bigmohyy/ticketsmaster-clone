@@ -188,10 +188,12 @@ jobs:
       # The counts go on the run's page as a notice, with the names of the
       # skipped tests: a database test that skips itself here would mean a
       # missing URL, and should be seen.
+      # -p 4: four packages at a time, as locally (the flaky tests' round,
+      # 2026-12-29: every package at once starves a machine under -race).
       - name: go test -race
         shell: bash
         run: |
-          go test -race -count=1 -timeout 20m -v ./... 2>&1 | tee test-output.txt
+          go test -race -p 4 -count=1 -timeout 20m -v ./... 2>&1 | tee test-output.txt
           passed=$(grep -c -- '--- PASS' test-output.txt || true)
           skipped=$(grep -c -- '--- SKIP' test-output.txt || true)
           echo "::notice title=go test -race::$passed passed, $skipped skipped"

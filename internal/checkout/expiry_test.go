@@ -125,10 +125,12 @@ func TestExpirerRechecksUnderTheLock(t *testing.T) {
 // skipped, never waited for (NOWAIT, decided 2026-12-10, replacing SKIP
 // LOCKED): counted in Skipped, the other due holds expired at once, the
 // run ends without an error, and the next run, once the lock is gone,
-// expires it. The test's run has no time limit of its own but 10 s, and
-// must take well under the lock timeout's 500 ms per hold: the hold's row
-// is not waited for at all. Batches of 1: the locked hold, the oldest,
-// isn't listed again in the run (it would come back first forever).
+// expires it. The run's lock timeout is 20 s here, so a run that waited
+// for the hold's row would take that long: it must take under 10 s (a
+// bound of 400 ms against the real 500 ms failed on a machine running the
+// whole suite, the flaky tests' round, 2026-12-29). Batches of 1: the
+// locked hold, the oldest, isn't listed again in the run (it would come
+// back first forever).
 func TestExpirerSkipsALockedHold(t *testing.T) {
 	for _, batch := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("batches of %d", batch), func(t *testing.T) {
@@ -146,11 +148,12 @@ func TestExpirerSkipsALockedHold(t *testing.T) {
 			tx := testTx(t) // the expiry rolls back with it; the fixture's cleanup runs after
 			e := mustExpirer(NewRepository(tx), nil)
 			e.batchSize = batch
-			runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			e.lockTimeout = 20 * time.Second
+			runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			start := time.Now()
 			result, err := e.ExpireDue(runCtx)
-			if took := time.Since(start); err != nil || result.Failed != 0 || result.Skipped < 1 || took > 400*time.Millisecond {
+			if took := time.Since(start); err != nil || result.Failed != 0 || result.Skipped < 1 || took > 10*time.Second {
 				t.Fatalf("ExpireDue with a locked hold: %+v, %v, after %s; want it skipped, no error, no waiting", result, err, took)
 			}
 			if st, _ := holdStatus(t, tx, holds[0]); st != statusActive {
@@ -482,9 +485,13 @@ func TestExpirerSkipsAFailingHold(t *testing.T) {
 
 	tx := testTx(t)
 	// The statement's own timeout (57014), shorter than the worker's lock
-	// timeout, which would only skip the hold.
-	exec(t, tx, `SET LOCAL statement_timeout = '200ms'`)
+	// timeout (10 s here), which would only skip the hold. 2 s, as every
+	// other statement of the run gets it too (200 ms timed out the other
+	// hold's expiry on a machine running the whole suite: the flaky tests'
+	// round, 2026-12-29).
+	exec(t, tx, `SET LOCAL statement_timeout = '2s'`)
 	e := mustExpirer(NewRepository(tx), nil)
+	e.lockTimeout = 10 * time.Second
 	e.skips = map[int64]int{-1: 3} // a hold skipped before, no longer due
 	result, err := e.ExpireDue(ctx)
 	if _, kept := e.skips[-1]; kept {
@@ -504,7 +511,10 @@ func TestExpirerSkipsAFailingHold(t *testing.T) {
 // A run stopped (its deadline here) after a hold failed says so: how many
 // expired and failed, and the first failure, with the stop as the error.
 // Both holds' tickets are locked: the first fails at the statement
-// timeout, the second is still waiting when the run's deadline passes.
+// timeout (2 s, under the run's 10 s lock timeout), the second is still
+// waiting when the run's deadline passes, 1.5 s later (300 ms and 500 ms
+// left too little for the listing on a machine running the whole suite:
+// the flaky tests' round, 2026-12-29).
 func TestExpirerStoppedErrorSaysWhatHappened(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -518,10 +528,12 @@ func TestExpirerStoppedErrorSaysWhatHappened(t *testing.T) {
 	exec(t, blocker, `SELECT 1 FROM tickets WHERE ticket_id = ANY($1) FOR UPDATE`, f.tickets)
 
 	tx := testTx(t)
-	exec(t, tx, `SET LOCAL statement_timeout = '300ms'`)
-	runCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	exec(t, tx, `SET LOCAL statement_timeout = '2s'`)
+	runCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer cancel()
-	result, err := mustExpirer(NewRepository(tx), nil).ExpireDue(runCtx)
+	e := mustExpirer(NewRepository(tx), nil)
+	e.lockTimeout = 10 * time.Second
+	result, err := e.ExpireDue(runCtx)
 	text := fmt.Sprint(err)
 	if !errors.Is(err, context.DeadlineExceeded) || result.Failed != 1 ||
 		!strings.Contains(text, "1 failed") || !strings.Contains(text, fmt.Sprintf("first failure: expire hold %d", holds[0])) {

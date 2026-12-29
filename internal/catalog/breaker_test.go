@@ -7,18 +7,46 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
+
+// sentCounter counts the commands a client sends to Redis (skipped calls
+// never reach a hook).
+type sentCounter struct{ sent atomic.Int64 }
+
+func (h *sentCounter) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *sentCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.sent.Add(1)
+		return next(ctx, cmd)
+	}
+}
+
+func (h *sentCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		h.sent.Add(1)
+		return next(ctx, cmds)
+	}
+}
 
 // breakerOpenRedis returns a real cache client for a Redis that isn't
 // there, whose breaker its first failures have opened: every call returns
 // cache.ErrSkipped at once, for the next 5 s.
 func breakerOpenRedis(t *testing.T) *cache.Redis {
 	t.Helper()
-	c, err := cache.NewRedis("redis://localhost:1/0") // nothing listens on port 1
+	// A frozen breaker clock: the three failures below must land within
+	// its 1 s window, which a loaded machine stretched past (the flaky
+	// tests' round, 2026-12-29); frozen, it also never cools down.
+	frozen := time.Now()
+	c, err := cache.NewRedis("redis://localhost:1/0", // nothing listens on port 1
+		cache.WithBreakerClock(func() time.Time { return frozen }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,10 +120,13 @@ func TestCatalogWithTheCacheBreakerOpen(t *testing.T) {
 	failing := &fakeCache{data: map[string][]byte{}, getErr: down, setErr: down}
 	want := run(t, failing, failingDeleter{down})
 	skipping := breakerOpenRedis(t)
-	start := time.Now()
+	// Skipped means never sent: counted, not timed (a 100 ms bound failed
+	// on a machine running the whole suite, the flaky tests' round).
+	sent := &sentCounter{}
+	skipping.AddHook(sent)
 	got := run(t, skipping, skipping)
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Errorf("the calls with the breaker open took %s; want no waiting", took)
+	if n := sent.sent.Load(); n != 0 {
+		t.Errorf("%d commands sent to Redis with the breaker open; want none", n)
 	}
 
 	if !want.WarnedPerCall || got.WarnedPerCall {

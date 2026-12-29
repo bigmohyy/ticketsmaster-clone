@@ -515,7 +515,9 @@ func TestRushOnRedis(t *testing.T) {
 	if url == "" {
 		t.Skip("REDIS_URL not set")
 	}
-	redisCache, err := cache.NewRedis(url)
+	// 2 s a call: under the whole suite a call can pass the programs' 200 ms,
+	// and a failed count would write no flag (the flaky tests' round).
+	redisCache, err := cache.NewRedis(url, cache.WithCallTimeout(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// requestTimeout bounds one request, above the API's own 10 s.
+// requestTimeout bounds one request, above the API's own budget (14 s
+// in these tests, REQUEST_TIMEOUT).
 const requestTimeout = 30 * time.Second
 
 // Client talks to one server the way a browser app does: it keeps the

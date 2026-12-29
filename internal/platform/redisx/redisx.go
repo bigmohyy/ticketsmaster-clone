@@ -41,19 +41,21 @@ const (
 // Callers should give every call a context with a deadline: with
 // ContextTimeoutEnabled, go-redis applies it to dialing, writing and reading
 // together, so the deadline bounds the whole call.
-func NewClient(url string, minIdleConns int) (*redis.Client, error) {
-	opts, err := redis.ParseURL(url)
+//
+// The options are for tests (WithDialTimeout); the programs pass none.
+func NewClient(url string, minIdleConns int, opts ...Option) (*redis.Client, error) {
+	o, err := redis.ParseURL(url)
 	if err != nil {
 		// The URL can hold a password, so it is not part of the error.
 		return nil, fmt.Errorf("parse redis url: %w", err)
 	}
 	// Without ContextTimeoutEnabled, go-redis ignores the context's deadline
 	// for network reads and writes, and only Read/WriteTimeout count.
-	opts.ContextTimeoutEnabled = true
-	opts.DialTimeout = dialTimeout
-	opts.ReadTimeout = ioTimeout
-	opts.WriteTimeout = ioTimeout
-	opts.PoolTimeout = dialTimeout
+	o.ContextTimeoutEnabled = true
+	o.DialTimeout = dialTimeout
+	o.ReadTimeout = ioTimeout
+	o.WriteTimeout = ioTimeout
+	o.PoolTimeout = dialTimeout
 	// go-redis retries in two places, and either would multiply the wait
 	// when Redis is down:
 	//   - MaxRetries: resending a failed command. -1 means none (0 would mean
@@ -61,11 +63,28 @@ func NewClient(url string, minIdleConns int) (*redis.Client, error) {
 	//   - DialerRetries: opening a connection. 1 means one attempt; 0 or
 	//     less would mean the default, 5 attempts with 100ms pauses, which
 	//     made a request wait seconds for an unreachable Redis.
-	opts.MaxRetries = -1
-	opts.DialerRetries = 1
-	opts.MinIdleConns = minIdleConns
+	o.MaxRetries = -1
+	o.DialerRetries = 1
+	o.MinIdleConns = minIdleConns
+	for _, opt := range opts {
+		opt(o)
+	}
 	routeLogsToSlog()
-	return redis.NewClient(opts), nil
+	return redis.NewClient(o), nil
+}
+
+// Option changes one of NewClient's settings.
+type Option func(*redis.Options)
+
+// WithDialTimeout lets opening a connection, and waiting for one from the
+// pool, take up to d instead of 200 ms. It is for tests that check what
+// a real Redis does, not how fast, while the whole suite loads the machine
+// (decided 2026-12-29, the flaky tests' round); the programs never use it.
+func WithDialTimeout(d time.Duration) Option {
+	return func(o *redis.Options) {
+		o.DialTimeout, o.PoolTimeout = d, d
+		o.ReadTimeout, o.WriteTimeout = max(ioTimeout, d), max(ioTimeout, d)
+	}
 }
 
 // RunID returns the run_id of the Redis server c talks to: a random ID the

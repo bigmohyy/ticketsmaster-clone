@@ -278,7 +278,7 @@ func uniqueLockoutRule(t *testing.T, r *Redis, failures int, window time.Duratio
 
 func newTestRedisLockout(t *testing.T) (*RedisLockout, *Redis) {
 	limiter, _ := newTestRedis(t) // skips without RATE_LIMIT_REDIS_URL
-	l := NewRedisLockout(limiter.client)
+	l := NewRedisLockout(limiter.client, WithCallTimeout(testCallTimeout))
 	if err := l.Prepare(ctx); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}

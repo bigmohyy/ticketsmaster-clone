@@ -124,6 +124,7 @@ func TestSessionsWithTheRealRedisCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	giveRedisTime(s)
 	token, created, err := s.Create(ctx, userID, "stored-hash")
 	if err != nil {
 		t.Fatal(err)
@@ -209,36 +210,32 @@ func expectLoggedOut(t *testing.T, s *Sessions, c *cache.Redis, tokens ...string
 	}
 }
 
-// realRedisCache returns the cache Redis (skipped without REDIS_URL), with
-// its first connection open.
+// realRedisCache returns the cache Redis (skipped without REDIS_URL), its
+// calls given testRedisCallTimeout: these tests check what the cache does,
+// and under the whole suite at once a call can pass the programs' 200 ms
+// (the lookups would then quietly use Postgres and a cache check fail for
+// the wrong reason; the flaky tests' round, 2026-12-29).
 func realRedisCache(t *testing.T) *cache.Redis {
 	t.Helper()
 	url := os.Getenv("REDIS_URL")
 	if url == "" {
 		t.Skip("REDIS_URL not set; skipping test that needs Redis")
 	}
-	redisCache, err := cache.NewRedis(url)
+	redisCache, err := cache.NewRedis(url, cache.WithCallTimeout(testRedisCallTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { redisCache.Close() })
-	// Open the first connection before the test, retrying: under the whole
-	// suite at once, opening it can take longer than one call's 200ms. The
-	// lookups below would then quietly use Postgres and the cache checks
-	// would fail for the wrong reason. Once a Ping works, the connection
-	// stays in the pool.
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		err := redisCache.Ping(ctx)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Redis: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err := redisCache.Ping(ctx); err != nil {
+		t.Fatalf("Redis: %v", err)
 	}
 	return redisCache
 }
+
+// testRedisCallTimeout is what each call to a real Redis gets in the
+// tests that check behaviour, not speed: long enough for a machine running
+// the whole suite under -race.
+const testRedisCallTimeout = 2 * time.Second
 
 // The review's replay against the real Redis and Postgres: a logged-out
 // token whose logout marker has expired, replayed 200 times, reads Postgres
@@ -255,6 +252,7 @@ func TestDeadTokenReplayWithTheRealRedis(t *testing.T) {
 	postgres := &countingStore{sessionStore: NewRepository(tx)}
 	cached := newCachedSessionStore(postgres, redisCache)
 	s.store, s.markDeleted = cached, cached.markDeleted
+	giveRedisTime(s)
 
 	token, _, err := s.Create(ctx, userID, "stored-hash")
 	if err != nil {
@@ -315,5 +313,17 @@ func TestSessionNotMatchingItsTokenAgainstPostgres(t *testing.T) {
 				t.Errorf("after the change: %v, want ErrNoSession", err)
 			}
 		})
+	}
+}
+
+// giveRedisTime gives s's marker writes and slides the tests' Redis budget
+// (testRedisCallTimeout) instead of the program's 200 ms and 500 ms: the
+// bounds are the design, but under the full suite's load a real Redis
+// call can take longer, and these tests check what is written, not how
+// fast.
+func giveRedisTime(s *Sessions) {
+	s.slideTimeout = testRedisCallTimeout
+	if cached, ok := s.store.(*cachedSessionStore); ok {
+		cached.markTimeout = testRedisCallTimeout
 	}
 }

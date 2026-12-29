@@ -19,7 +19,7 @@ import (
 // stuckRedis returns a real cache client for a Redis that accepts
 // connections and never answers: each call waits its full deadline
 // (200 ms) to fail, the slow kind of outage.
-func stuckRedis(t *testing.T) *cache.Redis {
+func stuckRedis(t *testing.T, opts ...cache.Option) *cache.Redis {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -35,7 +35,7 @@ func stuckRedis(t *testing.T) *cache.Redis {
 			go func() { defer conn.Close(); _, _ = io.Copy(io.Discard, conn) }()
 		}
 	}()
-	c, err := cache.NewRedis("redis://" + ln.Addr().String() + "/0")
+	c, err := cache.NewRedis("redis://"+ln.Addr().String()+"/0", opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,11 @@ func stuckRedis(t *testing.T) *cache.Redis {
 // failures: every call returns cache.ErrSkipped at once, for 5 s.
 func breakerOpenRedis(t *testing.T) *cache.Redis {
 	t.Helper()
-	c := stuckRedis(t)
+	// A frozen breaker clock: the three failures below must land within
+	// its 1 s window, which a loaded machine stretched past (the flaky
+	// tests' round, 2026-12-29); frozen, it also never cools down.
+	frozen := time.Now()
+	c := stuckRedis(t, cache.WithBreakerClock(func() time.Time { return frozen }))
 	for range 3 { // three failures within a second open it
 		_, _, _ = c.Get(context.Background(), "x")
 	}
@@ -109,11 +113,13 @@ func TestHoldsWithTheCacheBreakerOpen(t *testing.T) {
 
 	down := errors.New("redis down")
 	want := run(t, &fakeRushCache{err: down}, &fakeSeatCache{err: down})
-	skipping := breakerOpenRedis(t)
-	start := time.Now()
+	// Only the cache calls are timed: the holds' Postgres work around them
+	// takes seconds on a machine running the whole suite (the flaky tests'
+	// round, 2026-12-29: the whole run was timed, and passed 2 s there).
+	skipping := &timedCache{next: breakerOpenRedis(t)}
 	got := run(t, skipping, catalog.NewSectionTicketsForgetter(skipping))
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("the holds with the breaker open took %s; want no cache waits", took)
+	if skipping.calls == 0 || skipping.waited > 500*time.Millisecond {
+		t.Errorf("%d cache calls waited %s in all with the breaker open; want calls, skipped at once", skipping.calls, skipping.waited)
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("with the breaker open:\n%+v\nwith the cache failing:\n%+v", got, want)
@@ -129,8 +135,10 @@ func TestHoldsWithTheCacheBreakerOpen(t *testing.T) {
 // that open it (3) and one probe per 5 s cool-down wait; the rest are
 // skipped. Counted, not just timed: how long Postgres takes per hold
 // varies with the machine (6 to 20 ms here), what the breaker controls is
-// how many clears wait. The holds are made in bulk in the test's transaction
-// (rolled back with it).
+// how many clears wait, and how long they waited in all, not the run's
+// time, which is mostly Postgres's (2 minutes on a machine running the
+// whole suite: the flaky tests' round, 2026-12-29). The holds are made in
+// bulk in the test's transaction (rolled back with it).
 func TestExpiryWithTheCacheRedisStuck(t *testing.T) {
 	tx := testTx(t)
 	ctx := context.Background()
@@ -152,15 +160,15 @@ UPDATE tickets t SET hold_id = h.hold_id, ticket_status = 'held', held_price = 5
 	start := time.Now()
 	result, err := e.ExpireDue(ctx)
 	took := time.Since(start)
-	t.Logf("%d holds expired in %s; %d of %d seat clears waited for Redis", result.Expired, took, seats.slow, seats.calls)
+	t.Logf("%d holds expired in %s; %d of %d seat clears waited for Redis, %s in all", result.Expired, took, seats.slow, seats.calls, seats.waited)
 	if err != nil || result.Expired < n || result.Tickets < n || result.Failed != 0 {
 		t.Fatalf("ExpireDue: %+v, %v; want at least %d expired", result, err, n)
 	}
 	if most := 3 + int(took/(5*time.Second)) + 1; seats.slow > most {
 		t.Errorf("%d seat clears waited for the stuck Redis in %s; want at most %d (3 to open it, one probe per 5 s)", seats.slow, took, most)
 	}
-	if took > time.Minute {
-		t.Errorf("%d holds took %s with the cache Redis stuck; want well under a minute (without the breaker: over %s)", n, took, n*200*time.Millisecond)
+	if without := n * 200 * time.Millisecond; seats.waited > without/10 {
+		t.Errorf("the seat clears waited %s in all with the cache Redis stuck; want under %s (without the breaker: over %s)", seats.waited, without/10, without)
 	}
 	var left int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tickets WHERE event_id = $1 AND ticket_status <> 'available'`, f.eventID).Scan(&left); err != nil || left != 0 {
@@ -171,18 +179,54 @@ UPDATE tickets t SET hold_id = h.hold_id, ticket_status = 'held', held_price = 5
 	}
 }
 
+// timedCache passes every call to next (the rush flag, the count, the
+// seat clears) and adds up how long they took.
+type timedCache struct {
+	next   *cache.Redis
+	calls  int
+	waited time.Duration
+}
+
+func (c *timedCache) time(start time.Time) {
+	c.calls++
+	c.waited += time.Since(start)
+}
+
+func (c *timedCache) CountDistinct(ctx context.Context, key, member string, ttl time.Duration, flagKey string) (int64, time.Duration, bool, error) {
+	defer c.time(time.Now())
+	return c.next.CountDistinct(ctx, key, member, ttl, flagKey)
+}
+
+func (c *timedCache) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	defer c.time(time.Now())
+	return c.next.Get(ctx, key)
+}
+
+func (c *timedCache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	defer c.time(time.Now())
+	return c.next.Set(ctx, key, value, ttl)
+}
+
+func (c *timedCache) Delete(ctx context.Context, keys ...string) error {
+	defer c.time(time.Now())
+	return c.next.Delete(ctx, keys...)
+}
+
 // timedSeatCache passes clears to next and counts those that waited (100 ms
 // or more: a call that reached the stuck Redis).
 type timedSeatCache struct {
 	next        SeatCache
 	calls, slow int
+	waited      time.Duration // all the clears' time
 }
 
 func (c *timedSeatCache) ForgetSectionTickets(ctx context.Context, eventID int64, sectionIDs []int64) error {
 	start := time.Now()
 	err := c.next.ForgetSectionTickets(ctx, eventID, sectionIDs)
 	c.calls++
-	if time.Since(start) >= 100*time.Millisecond {
+	took := time.Since(start)
+	c.waited += took
+	if took >= 100*time.Millisecond {
 		c.slow++
 	}
 	return err

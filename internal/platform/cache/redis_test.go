@@ -8,8 +8,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
@@ -22,31 +25,65 @@ func TestNewRedisRejectsABadURL(t *testing.T) {
 
 func TestNewRedisDoesNotConnect(t *testing.T) {
 	// Nothing listens on port 1. NewRedis must still succeed: the API starts
-	// even when Redis is down.
-	c, err := cache.NewRedis("redis://localhost:1/0")
-	if err != nil {
-		t.Fatalf("NewRedis: %v", err)
+	// even when Redis is down. Each call gets a client of its own, so no
+	// breaker opened by the others skips it.
+	newClient := func() (*cache.Redis, *countingDials) {
+		c, err := cache.NewRedis("redis://localhost:1/0")
+		if err != nil {
+			t.Fatalf("NewRedis: %v", err)
+		}
+		t.Cleanup(func() { c.Close() })
+		dials := &countingDials{}
+		c.AddHook(dials)
+		return c, dials
 	}
-	defer c.Close()
 
-	// And every call fails fast: within about one 200ms deadline, never
-	// after go-redis's default dial retries (5 attempts, seconds in total).
+	// And every call fails fast: one dial attempt, never go-redis's default
+	// dial retries (5 attempts, seconds in total). Counted, and timed only
+	// loosely: a 300 ms bound failed on a machine running the whole suite
+	// (the flaky tests' round, 2026-12-29).
 	ctx := context.Background()
-	calls := map[string]func() error{
-		"Get":     func() error { _, _, err := c.Get(ctx, "k"); return err },
-		"Set":     func() error { return c.Set(ctx, "k", []byte("v"), time.Minute) },
-		"SetMany": func() error { return c.SetMany(ctx, map[string][]byte{"a": {1}, "b": {2}}, time.Minute) },
-		"Ping":    func() error { return c.Ping(ctx) },
+	calls := map[string]func(c *cache.Redis) error{
+		"Get":     func(c *cache.Redis) error { _, _, err := c.Get(ctx, "k"); return err },
+		"Set":     func(c *cache.Redis) error { return c.Set(ctx, "k", []byte("v"), time.Minute) },
+		"SetMany": func(c *cache.Redis) error { return c.SetMany(ctx, map[string][]byte{"a": {1}, "b": {2}}, time.Minute) },
+		"Ping":    func(c *cache.Redis) error { return c.Ping(ctx) },
 	}
 	for name, call := range calls {
+		c, dials := newClient()
 		start := time.Now()
-		if err := call(); err == nil {
+		if err := call(c); err == nil {
 			t.Errorf("%s on an unreachable Redis returned no error", name)
 		}
-		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Errorf("%s took %s, want a failure within about 200ms", name, elapsed)
 		}
+		// A pipeline (SetMany) dials once on go-redis's full-duplex path,
+		// then once on its pooled path: two attempts, not retries.
+		want := int64(1)
+		if name == "SetMany" {
+			want = 2
+		}
+		if n := dials.n.Load(); n != want {
+			t.Errorf("%s dialed %d times, want %d (no retries)", name, n, want)
+		}
 	}
+}
+
+// countingDials counts a client's attempts to open a connection.
+type countingDials struct{ n atomic.Int64 }
+
+func (h *countingDials) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		h.n.Add(1)
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *countingDials) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+
+func (h *countingDials) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 // 10.255.255.1 is a private address that normally doesn't answer at all,
@@ -63,7 +100,9 @@ func TestUnansweredRedisFailsWithinTheDeadline(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), "k"); err == nil {
 		t.Skip("something answered at 10.255.255.1 on this network")
 	}
-	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+	// Loosely: go-redis's own dial timeout would be 5 s (a 300 ms bound
+	// failed on a machine running the whole suite, the flaky tests' round).
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("Get took %s, want a failure within about 200ms", elapsed)
 	}
 }
@@ -79,7 +118,10 @@ func newTestRedis(t *testing.T) *cache.Redis {
 	if url == "" {
 		t.Skip("REDIS_URL not set")
 	}
-	c, err := cache.NewRedis(url)
+	// 2 s a call, not the programs' 200 ms: these tests check what Redis
+	// does, and under the whole suite a call can take longer (the flaky
+	// tests' round, 2026-12-29). The deadline tests build their own client.
+	c, err := cache.NewRedis(url, cache.WithCallTimeout(2*time.Second))
 	if err != nil {
 		t.Fatalf("NewRedis: %v", err)
 	}
@@ -183,7 +225,9 @@ func TestStuckRedisCallsStopAtTheirOwnDeadline(t *testing.T) {
 	if _, _, err := c.Get(ctx, "k"); err == nil {
 		t.Fatal("Get on a stuck Redis returned no error")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	// About 200 ms; 1 s leaves room for a loaded machine and still rules
+	// out a call without the deadline (it would wait forever).
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("Get took %s, want about 200ms", elapsed)
 	}
 
@@ -193,6 +237,23 @@ func TestStuckRedisCallsStopAtTheirOwnDeadline(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < time.Second || elapsed > 3*time.Second {
 		t.Errorf("SetMany took %s, want about 2s (its longer limit)", elapsed)
+	}
+}
+
+// WithCallTimeout (the tests' longer budget) is each call's limit: a Get
+// on a stuck Redis waits about it, not 200 ms.
+func TestWithCallTimeout(t *testing.T) {
+	c, err := cache.NewRedis("redis://"+silentServer(t)+"/0", cache.WithCallTimeout(600*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	start := time.Now()
+	if _, _, err := c.Get(context.Background(), "k"); err == nil {
+		t.Fatal("Get on a stuck Redis returned no error")
+	}
+	if elapsed := time.Since(start); elapsed < 500*time.Millisecond || elapsed > 3*time.Second {
+		t.Errorf("Get took %s, want about its 600 ms", elapsed)
 	}
 }
 

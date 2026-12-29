@@ -172,6 +172,12 @@ func TestTotalsInALargeBacklog(t *testing.T) {
 	if testing.Short() {
 		t.Skip("inserts 60,000 holds")
 	}
+	// A load test: under -race the inserts take minutes and the timing
+	// says nothing (owner's decision, 2026-12-29). Run it on its own:
+	// go test ./internal/checkout -run TestTotalsInALargeBacklog -count=1
+	if raceEnabled {
+		t.Skip("load test: run it without -race (see the comment)")
+	}
 	tx := testTx(t)
 	ctx := context.Background()
 	repo := NewRepository(tx)

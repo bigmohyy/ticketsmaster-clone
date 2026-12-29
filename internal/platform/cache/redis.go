@@ -47,8 +47,34 @@ const bulkTimeout = 2 * time.Second
 // report what Redis does now, and they neither open nor close it; nor do
 // calls on a context from BypassBreaker.
 type Redis struct {
-	client  *redis.Client
-	breaker *breaker
+	client      *redis.Client
+	breaker     *breaker
+	callTimeout time.Duration // opTimeout, unless WithCallTimeout
+	// breakerClock is the breaker's clock: time.Now, unless WithBreakerClock.
+	breakerClock func() time.Time
+}
+
+// Option changes how NewRedis's client works.
+type Option func(*Redis)
+
+// WithCallTimeout gives every call d instead of opTimeout's 200 ms, opening
+// a connection included (SetMany keeps bulkTimeout if that is longer). It
+// is for other packages' tests that check what a real Redis does, not how
+// fast, while the whole suite loads the machine (decided 2026-12-29, the
+// flaky tests' round): with the programs' 200 ms, a call there can time
+// out and the test fail for nothing. The programs never use it; the
+// breaker still counts a call past d as a timeout.
+func WithCallTimeout(d time.Duration) Option {
+	return func(r *Redis) { r.callTimeout = d }
+}
+
+// WithBreakerClock gives the client's breaker the clock now instead of
+// time.Now. For tests only (the flaky tests' round, 2026-12-29): a test
+// opening the breaker on purpose needs its three failures within the 1 s
+// window, which a loaded machine can stretch past; a frozen clock keeps
+// them inside it. The programs never use it.
+func WithBreakerClock(now func() time.Time) Option {
+	return func(r *Redis) { r.breakerClock = now }
 }
 
 // NewRedis returns a cache for the server at url, e.g.
@@ -56,14 +82,23 @@ type Redis struct {
 // are kept): connections are opened on first use, so a Redis outage at
 // startup doesn't stop the API. The client settings (fail fast, no
 // retries, logs through slog) come from redisx.
-func NewRedis(url string) (*Redis, error) {
-	client, err := redisx.NewClient(url, 0)
+func NewRedis(url string, opts ...Option) (*Redis, error) {
+	r := &Redis{callTimeout: opTimeout, breakerClock: time.Now}
+	for _, opt := range opts {
+		opt(r)
+	}
+	var clientOpts []redisx.Option
+	if r.callTimeout != opTimeout {
+		clientOpts = append(clientOpts, redisx.WithDialTimeout(r.callTimeout))
+	}
+	client, err := redisx.NewClient(url, 0, clientOpts...)
 	if err != nil {
 		return nil, err
 	}
-	b := newBreaker(time.Now)
-	client.AddHook(dialHook{b})
-	return &Redis{client: client, breaker: b}, nil
+	r.breaker = newBreaker(r.breakerClock)
+	client.AddHook(dialHook{r.breaker})
+	r.client = client
+	return r, nil
 }
 
 // AddHook adds a go-redis hook to the client (step 3c: tracing.RedisHook).
@@ -123,7 +158,7 @@ func (r *Redis) call(ctx context.Context, timeout time.Duration, op string, fn f
 // Get returns the value stored at key. found is false when there is none (or
 // it has expired); that is a normal miss, not an error.
 func (r *Redis) Get(ctx context.Context, key string) (value []byte, found bool, err error) {
-	err = r.call(ctx, opTimeout, "redis get", func(ctx context.Context) error {
+	err = r.call(ctx, r.callTimeout, "redis get", func(ctx context.Context) error {
 		v, err := r.client.Get(ctx, key).Bytes()
 		if errors.Is(err, redis.Nil) {
 			return nil
@@ -139,7 +174,7 @@ func (r *Redis) Get(ctx context.Context, key string) (value []byte, found bool, 
 
 // Set stores value at key. Redis deletes it by itself after ttl.
 func (r *Redis) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	return r.call(ctx, opTimeout, "redis set", func(ctx context.Context) error {
+	return r.call(ctx, r.callTimeout, "redis set", func(ctx context.Context) error {
 		return r.client.Set(ctx, key, value, ttl).Err()
 	})
 }
@@ -149,7 +184,7 @@ func (r *Redis) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 // itself after ttl. stored is false when the key was already there: that
 // is a normal outcome, not an error.
 func (r *Redis) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (stored bool, err error) {
-	err = r.call(ctx, opTimeout, "redis set if absent", func(ctx context.Context) error {
+	err = r.call(ctx, r.callTimeout, "redis set if absent", func(ctx context.Context) error {
 		var err error
 		stored, err = r.client.SetNX(ctx, key, value, ttl).Result()
 		return err
@@ -171,7 +206,7 @@ func (r *Redis) SetMany(ctx context.Context, values map[string][]byte, ttl time.
 	if len(values) == 0 {
 		return nil
 	}
-	return r.call(ctx, bulkTimeout, fmt.Sprintf("redis set %d keys", len(values)), func(ctx context.Context) error {
+	return r.call(ctx, max(bulkTimeout, r.callTimeout), fmt.Sprintf("redis set %d keys", len(values)), func(ctx context.Context) error {
 		_, err := r.client.Pipelined(ctx, func(p redis.Pipeliner) error {
 			for key, value := range values {
 				p.Set(ctx, key, value, ttl)
@@ -193,7 +228,7 @@ func (r *Redis) SetMany(ctx context.Context, values map[string][]byte, ttl time.
 func (r *Redis) CountDistinct(ctx context.Context, key, member string, ttl time.Duration, flagKey string) (count int64, flagLeft time.Duration, flagFound bool, err error) {
 	var total *redis.IntCmd
 	var left *redis.DurationCmd
-	err = r.call(ctx, opTimeout, "redis count distinct", func(ctx context.Context) error {
+	err = r.call(ctx, r.callTimeout, "redis count distinct", func(ctx context.Context) error {
 		_, err := r.client.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.PFAdd(ctx, key, member)
 			p.ExpireNX(ctx, key, ttl)
@@ -224,7 +259,7 @@ func (r *Redis) Delete(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	return r.call(ctx, opTimeout, fmt.Sprintf("redis delete %d keys", len(keys)), func(ctx context.Context) error {
+	return r.call(ctx, r.callTimeout, fmt.Sprintf("redis delete %d keys", len(keys)), func(ctx context.Context) error {
 		return r.client.Del(ctx, keys...).Err()
 	})
 }
@@ -234,7 +269,7 @@ func (r *Redis) Delete(ctx context.Context, keys ...string) error {
 // one) counts as found, with the longest possible time left.
 func (r *Redis) TTL(ctx context.Context, key string) (left time.Duration, found bool, err error) {
 	var d time.Duration
-	err = r.call(ctx, opTimeout, "redis ttl", func(ctx context.Context) error {
+	err = r.call(ctx, r.callTimeout, "redis ttl", func(ctx context.Context) error {
 		var err error
 		d, err = r.client.TTL(ctx, key).Result()
 		return err
@@ -253,7 +288,7 @@ func (r *Redis) TTL(ctx context.Context, key string) (left time.Duration, found 
 
 // Ping checks that Redis answers. It is used by /readyz.
 func (r *Redis) Ping(ctx context.Context) error {
-	ctx, cancel := withTimeout(ctx, opTimeout)
+	ctx, cancel := withTimeout(ctx, r.callTimeout)
 	defer cancel()
 
 	return r.client.Ping(ctx).Err()
@@ -262,7 +297,7 @@ func (r *Redis) Ping(ctx context.Context) error {
 // RunID returns the run_id of this cache's Redis server (see
 // redisx.RunID), within opTimeout.
 func (r *Redis) RunID(ctx context.Context) (string, error) {
-	ctx, cancel := withTimeout(ctx, opTimeout)
+	ctx, cancel := withTimeout(ctx, r.callTimeout)
 	defer cancel()
 
 	return redisx.RunID(ctx, r.client)

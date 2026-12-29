@@ -100,6 +100,10 @@ type cachedSessionStore struct {
 	// org is true for organizer sessions: an entry must then carry an
 	// organization and a known role to be readable (decodeCachedSession).
 	org bool
+	// markTimeout bounds a marker write (markDeleted); zero means
+	// markDeletedTimeout. Only tests change it: a loaded test machine can
+	// take longer than 200 ms to dial Redis again.
+	markTimeout time.Duration
 	// readFailures and writeFailures log failed cache reads and writes at
 	// most every 10 s: while Redis is down, every request with a cookie
 	// fails the same way.
@@ -296,7 +300,11 @@ func (c *cachedSessionStore) markDeleted(ctx context.Context, hashes [][]byte) {
 	if len(hashes) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(cache.BypassBreaker(context.WithoutCancel(ctx)), markDeletedTimeout)
+	timeout := c.markTimeout
+	if timeout == 0 {
+		timeout = markDeletedTimeout
+	}
+	ctx, cancel := context.WithTimeout(cache.BypassBreaker(context.WithoutCancel(ctx)), timeout)
 	defer cancel()
 	var err error
 	if len(hashes) == 1 {

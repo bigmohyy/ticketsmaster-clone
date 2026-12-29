@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,8 @@ const workerWait = 50 * time.Second
 // TestExpiredHoldFreesSeats: a fan holds two seats; their time runs out
 // (ExpireHoldNow moves the expiry into the past). Checks that the worker
 // expires the hold: it answers 410 hold_expired, both seats are available
-// again on the public seat map (the worker cleared the seat cache), and
+// again on the public seat map (the worker cleared the seat cache, or,
+// when that clear failed, the cache's 60 s TTL ran out), and
 // another fan can hold them.
 func TestExpiredHoldFreesSeats(t *testing.T) {
 	env := e2e.Start(t)
@@ -39,11 +41,19 @@ func TestExpiredHoldFreesSeats(t *testing.T) {
 
 	fan.Get(t, fmt.Sprintf("/api/v1/holds/%d", hold.HoldID)).ExpectError(t, 410, "hold_expired")
 	// The seat map follows once the worker has cleared the sections' cached
-	// statuses, just after the expiry's commit: polled, not read once.
-	for _, s := range seats {
-		e2e.Eventually(t, 5*time.Second, func() bool {
-			return env.SeatStatus(t, s) == "available"
-		}, "seat %d to show available after the expiry", s)
+	// statuses, just after the expiry's commit: polled, not read once. The
+	// clear is tried once (200 ms); when it failed (a loaded machine), the
+	// design's net is the cached statuses' 60 s TTL, so the test waits for
+	// that instead, and only then.
+	wait := 5 * time.Second
+	if !seatsShowAvailable(t, env, seats, wait) {
+		if !loggedSeatClearFailure(env) {
+			t.Fatalf("seats %v still not available %s after the expiry, and the worker logged no failed clear", seats, wait)
+		}
+		t.Logf("the worker's seat cache clear failed; waiting for the 60 s TTL")
+		if !seatsShowAvailable(t, env, seats, seatTTL+5*time.Second) {
+			t.Fatalf("seats %v still not available after the cache's TTL", seats)
+		}
 	}
 	env.NewFan(t).Hold(t, e2e.EventConcert, seats...)
 }
@@ -88,4 +98,42 @@ func TestLatePaymentRefunded(t *testing.T) {
 	e2e.Eventually(t, workerWait, func() bool {
 		return env.SeatStatus(t, p.ticket) == "available"
 	}, "seat of ticket %d to be on sale again", p.ticket)
+}
+
+// seatTTL is how long section detail caches seat statuses
+// (catalog:section-tickets), the net when a clear fails.
+const seatTTL = 60 * time.Second
+
+// seatsShowAvailable polls the seat map until every seat shows available,
+// for at most within.
+func seatsShowAvailable(t *testing.T, env *e2e.Env, seats []int64, within time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		all := true
+		for _, s := range seats {
+			if env.SeatStatus(t, s) != "available" {
+				all = false
+				break
+			}
+		}
+		if all {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// loggedSeatClearFailure reports whether the worker logged a failed seat
+// cache clear (checkout's seatForgetter).
+func loggedSeatClearFailure(env *e2e.Env) bool {
+	for _, line := range env.Logs() {
+		if strings.Contains(line, "seat cache clear failed") {
+			return true
+		}
+	}
+	return false
 }

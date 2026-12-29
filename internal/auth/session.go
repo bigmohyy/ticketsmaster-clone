@@ -327,6 +327,10 @@ type Sessions struct {
 	// mismatches logs, at ERROR and at most every 10 s, sessions whose
 	// absolute expiry doesn't match their signed token (see Lookup).
 	mismatches *logging.Throttled
+	// slideTimeout bounds a slide (the database write and the cache delete
+	// after it); zero means the slideTimeout constant. Only tests change it,
+	// for a loaded test machine.
+	slideTimeout time.Duration
 }
 
 // NewSessions returns sessions kept in repo, and cached in cache when it
@@ -526,7 +530,11 @@ func (s *Sessions) Lookup(ctx context.Context, token string) (Session, error) {
 		return session, nil
 	}
 
-	slideCtx, cancel := context.WithTimeout(ctx, slideTimeout)
+	slideLimit := s.slideTimeout
+	if slideLimit == 0 {
+		slideLimit = slideTimeout
+	}
+	slideCtx, cancel := context.WithTimeout(ctx, slideLimit)
 	defer cancel()
 	expiresAt, err := s.store.slide(slideCtx, hash, now.Add(s.lifetime.Idle), now)
 	switch {

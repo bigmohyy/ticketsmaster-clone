@@ -40,12 +40,37 @@ const redisKeyVersion = "v1"
 // It should run against a Redis that never evicts keys (noeviction): an
 // evicted bucket would silently give its client a full one.
 type Redis struct {
-	client *redis.Client
+	client      *redis.Client
+	callTimeout time.Duration // redisCallTimeout, unless WithCallTimeout
 }
 
 // NewRedis returns a limiter storing its buckets through client.
-func NewRedis(client *redis.Client) *Redis {
-	return &Redis{client: client}
+func NewRedis(client *redis.Client, opts ...Option) *Redis {
+	o := newOptions(opts)
+	return &Redis{client: client, callTimeout: o.callTimeout}
+}
+
+// Option changes how NewRedis's limiter or NewRedisLockout's lockout
+// calls Redis.
+type Option func(*options)
+
+type options struct{ callTimeout time.Duration }
+
+func newOptions(opts []Option) options {
+	o := options{callTimeout: redisCallTimeout}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
+// WithCallTimeout gives every call d instead of redisCallTimeout's 200 ms.
+// It is for other packages' tests that check what a real Redis does, not
+// how fast, while the whole suite loads the machine (decided 2026-12-29,
+// the flaky tests' round); give the client redisx.WithDialTimeout(d) too.
+// The programs never use it.
+func WithCallTimeout(d time.Duration) Option {
+	return func(o *options) { o.callTimeout = d }
 }
 
 // tokenBucket is the token bucket from memory.go as a Redis script.
@@ -115,7 +140,7 @@ func (l *Redis) Reset(ctx context.Context, rule Rule, key string) error {
 	if err := rule.validate(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	if err := l.client.Del(ctx, redisKey(rule, key)).Err(); err != nil {
 		return fmt.Errorf("rate limit reset %s: %w", rule.Name, err)
@@ -128,7 +153,7 @@ func (l *Redis) check(ctx context.Context, rule Rule, key string, consume bool) 
 	if err := rule.validate(); err != nil {
 		return Result{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 
 	rate := rule.refillPerSecond()
@@ -174,7 +199,7 @@ func (l *Redis) Prepare(ctx context.Context) error {
 
 // Ping checks that the limits Redis answers. /readyz uses it.
 func (l *Redis) Ping(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	return l.client.Ping(ctx).Err()
 }

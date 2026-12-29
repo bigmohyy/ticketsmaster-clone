@@ -282,6 +282,12 @@ func (env *Env) fillSettings(overrides []Settings) {
 		// Every test signs its fans up from one IP; 10 an hour (the
 		// default) is too few. A test of the signup limit sets it lower.
 		"RATE_LIMIT_SIGNUP": "1000/1h",
+		// These tests check behaviour, not latency. Under -race, with every
+		// package running at once, a signup (argon2id, then the API pool's
+		// first connections) took up to 10.3 s and was cut by the default
+		// 10 s budget (503 timeout); the largest the config accepts, below
+		// the server's 15 s write timeout, keeps that a pass.
+		"REQUEST_TIMEOUT": "14s",
 
 		// fakepay: its URLs point at the harness's sockets, the secrets
 		// match the API's, and deliveries run fast (a poll every 50 ms,

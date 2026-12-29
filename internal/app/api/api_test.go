@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
@@ -41,7 +42,11 @@ func TestCheckRedisServersDifferLogsOnlyTheRealError(t *testing.T) {
 	if url == "" {
 		t.Skip("REDIS_URL not set; skipping test that needs the cache Redis")
 	}
-	cacheRedis, err := cache.NewRedis(url)
+	// 2 s a call for the cache, not the programs' 200 ms: under the full
+	// -race run its INFO timed out (2026-11-29), and this test is about the
+	// log line, not the cache's speed (the flaky tests' round, 2026-12-29:
+	// no retries).
+	cacheRedis, err := cache.NewRedis(url, cache.WithCallTimeout(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,28 +57,12 @@ func TestCheckRedisServersDifferLogsOnlyTheRealError(t *testing.T) {
 	}
 	defer limits.Close()
 
-	// The cache client's calls have a 200ms deadline, dial included: under
-	// the full -race run, the first INFO timed out once (2026-11-29). So the
-	// connection is opened first, and a check whose cache call still timed
-	// out is tried again, up to 3 times: this test is about the log line,
-	// not the cache's speed.
-	for range 3 {
-		if cacheRedis.Ping(t.Context()) == nil {
-			break
-		}
-	}
 	var logs bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(prev)
-	for range 3 {
-		logs.Reset()
-		if err := checkRedisServersDiffer(context.Background(), cacheRedis, limits); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(logs.String(), "cache_error") {
-			break
-		}
+	if err := checkRedisServersDiffer(context.Background(), cacheRedis, limits); err != nil {
+		t.Fatal(err)
 	}
 	text := logs.String()
 	if !strings.Contains(text, "limits_error=") || strings.Contains(text, "cache_error") || strings.Contains(text, "<nil>") {

@@ -104,10 +104,17 @@ The database and Redis tests run when you set their URLs:
 ```sh
 DATABASE_URL="postgres://mohy:dev@localhost:5433/ticketing?sslmode=disable" \
 REDIS_URL="redis://localhost:6379/0" RATE_LIMIT_REDIS_URL="redis://localhost:6380/0" \
-go test -race -count=1 ./...
+go test -race -p 4 -count=1 ./...
 ```
 
-They include race tests for the seat claims, the webhook against the expiry worker, and concurrent payments.
+They include race tests for the seat claims, the webhook against the expiry worker, and concurrent payments. `-p 4` runs four packages at a time: with every package at once (Go's default, one per CPU), the race detector and the end-to-end servers starve the machine, and tests fail on time limits rather than on the code. CI runs the same command.
+
+Two load tests skip themselves under `-race` (it makes them several times slower, so their timings say nothing). Run them on their own, without it:
+
+```sh
+go test ./internal/checkout -run TestTotalsInALargeBacklog -count=1        # the worker's totals with 60,000 holds due
+go test ./internal/organizer -run TestReplacingAHundredThousandSeatsInTime -count=1
+```
 
 The Postman collection checks the API from outside, from the catalog through a purchase, then an organizer's event from a draft to on sale and back. Run it with the API and fakepay running, on a freshly reset seed:
 

@@ -14,12 +14,14 @@ import (
 // restarts. A key holds the attempt count, and expires when its window
 // ends: Redis forgets the attempts by itself.
 type RedisLockout struct {
-	client *redis.Client
+	client      *redis.Client
+	callTimeout time.Duration // redisCallTimeout, unless WithCallTimeout
 }
 
 // NewRedisLockout returns a lockout storing its counts through client.
-func NewRedisLockout(client *redis.Client) *RedisLockout {
-	return &RedisLockout{client: client}
+func NewRedisLockout(client *redis.Client, opts ...Option) *RedisLockout {
+	o := newOptions(opts)
+	return &RedisLockout{client: client, callTimeout: o.callTimeout}
 }
 
 // attemptScript counts one attempt. It is one script so the count and its
@@ -75,7 +77,7 @@ func (l *RedisLockout) Attempt(ctx context.Context, rule LockoutRule, key string
 	if err := rule.validate(); err != nil {
 		return Attempt{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	reply, err := attemptScript.Run(ctx, l.client, []string{lockoutKey(rule, key)}, rule.Window.Milliseconds()).Int64Slice()
 	if err != nil {
@@ -92,7 +94,7 @@ func (l *RedisLockout) Peek(ctx context.Context, rule LockoutRule, key string) (
 	if err := rule.validate(); err != nil {
 		return Attempt{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	reply, err := peekScript.Run(ctx, l.client, []string{lockoutKey(rule, key)}).Int64Slice()
 	if err != nil {
@@ -114,7 +116,7 @@ func (l *RedisLockout) Refund(ctx context.Context, rule LockoutRule, key string)
 	if err := rule.validate(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	if err := refundScript.Run(ctx, l.client, []string{lockoutKey(rule, key)}).Err(); err != nil {
 		return fmt.Errorf("lockout refund %s: %w", rule.Name, err)
@@ -127,7 +129,7 @@ func (l *RedisLockout) Reset(ctx context.Context, rule LockoutRule, key string) 
 	if err := rule.validate(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, redisCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.callTimeout)
 	defer cancel()
 	if err := l.client.Del(ctx, lockoutKey(rule, key)).Err(); err != nil {
 		return fmt.Errorf("lockout reset %s: %w", rule.Name, err)

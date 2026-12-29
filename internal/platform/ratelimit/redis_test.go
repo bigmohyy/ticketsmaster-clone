@@ -29,17 +29,23 @@ func newTestRedis(t *testing.T) (*Redis, *redis.Client) {
 	if url == "" {
 		t.Skip("RATE_LIMIT_REDIS_URL not set; skipping test that needs the limits Redis")
 	}
-	client, err := redisx.NewClient(url, 0)
+	// 2 s a call, not the programs' 200 ms: these tests check what the
+	// limiter does, and under the whole suite a call can take longer (the
+	// flaky tests' round, 2026-12-29).
+	client, err := redisx.NewClient(url, 0, redisx.WithDialTimeout(testCallTimeout))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 	t.Cleanup(func() { client.Close() })
-	limiter := NewRedis(client)
+	limiter := NewRedis(client, WithCallTimeout(testCallTimeout))
 	if err := limiter.Prepare(ctx); err != nil { // as main does at startup
 		t.Fatalf("Prepare: %v", err)
 	}
 	return limiter, client
 }
+
+// testCallTimeout is what each call to the real Redis gets in these tests.
+const testCallTimeout = 2 * time.Second
 
 // uniqueRule returns a rule whose name no other test run uses, so tests
 // never share buckets, even when run again or in parallel. Its keys are
@@ -240,7 +246,9 @@ func TestRedisDownIsAnErrorQuickly(t *testing.T) {
 	if _, err := limiter.Allow(ctx, Rule{Name: "r", Limit: 1, Per: time.Second}, "k"); err == nil {
 		t.Fatal("Allow on an unreachable Redis returned no error")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	// A refused dial fails in milliseconds; 1 s leaves room for a loaded
+	// machine and still rules out waiting for a timeout.
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("Allow took %s, want a fast failure", elapsed)
 	}
 }

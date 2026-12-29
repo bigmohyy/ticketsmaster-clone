@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -221,7 +222,7 @@ func (p *cuttingProxy) heal() {
 // SetMany, past the breaker too.
 func TestLogoutWithTheCacheBreakerOpen(t *testing.T) {
 	proxy, redisURL := newCuttingProxy(t)
-	viaProxy, err := cache.NewRedis(redisURL)
+	viaProxy, err := cache.NewRedis(redisURL, cache.WithCallTimeout(testRedisCallTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,18 +232,29 @@ func TestLogoutWithTheCacheBreakerOpen(t *testing.T) {
 	store := newFakeStore(log)
 	s, clock := newTestSessions(store, nil, testLifetime)
 	cached := newCachedSessionStore(store, viaProxy)
+	// The program's 200 ms (marker) and 500 ms (slide) bounds are the
+	// design; under the full suite's load a dial after the cut can take
+	// longer, so the test gives both its Redis budget.
+	cached.markTimeout, s.slideTimeout = testRedisCallTimeout, testRedisCallTimeout
 	s.store, s.markDeleted = cached, cached.markDeleted
 	loggedOut, slid := newFanSession(t, s, store), newFanSession(t, s, store)
 	keys := []string{sessionCacheKey(hashToken(loggedOut)), sessionCacheKey(hashToken(slid))}
 	t.Cleanup(func() { _ = direct.Delete(context.Background(), keys...) })
-	for _, token := range []string{loggedOut, slid} {
-		if _, err := s.Lookup(ctx, token); err != nil {
+	// Both sessions cached, written directly: a Lookup's fill is
+	// best-effort, and under the full suite's load it once didn't land
+	// within the lookup's 2 s (the flaky tests' round). What a fill writes:
+	// the session as JSON.
+	for i, token := range []string{loggedOut, slid} {
+		session, err := s.Lookup(ctx, token)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	for _, key := range keys {
-		if _, found, err := direct.Get(ctx, key); err != nil || !found {
-			t.Fatalf("session not cached: %v, %v", found, err)
+		b, err := json.Marshal(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Set(ctx, keys[i], b, time.Minute); err != nil {
+			t.Fatalf("cache session %d: %v", i, err)
 		}
 	}
 

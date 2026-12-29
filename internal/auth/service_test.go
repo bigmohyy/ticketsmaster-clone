@@ -421,13 +421,13 @@ func testRedisLockout(t *testing.T) ratelimit.Lockout {
 	if url == "" {
 		t.Skip("RATE_LIMIT_REDIS_URL not set; skipping test that needs the limits Redis")
 	}
-	client, err := redisx.NewClient(url, 30)
+	client, err := redisx.NewClient(url, 30, redisx.WithDialTimeout(testRedisCallTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	warmRedis(t, client, 30)
-	l := ratelimit.NewRedisLockout(client)
+	l := ratelimit.NewRedisLockout(client, ratelimit.WithCallTimeout(testRedisCallTimeout))
 	if err := l.Prepare(ctx); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
@@ -968,7 +968,7 @@ func TestUnknownEmailLeavesNoCeilingCount(t *testing.T) {
 // assertNoRedisKey fails if key exists in the limits Redis.
 func assertNoRedisKey(t *testing.T, key string) {
 	t.Helper()
-	client, err := redisx.NewClient(os.Getenv("RATE_LIMIT_REDIS_URL"), 1)
+	client, err := redisx.NewClient(os.Getenv("RATE_LIMIT_REDIS_URL"), 1, redisx.WithDialTimeout(testRedisCallTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}

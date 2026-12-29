@@ -61,20 +61,18 @@ func TestForgetSectionTicketsOnRedis(t *testing.T) {
 	if url == "" {
 		t.Skip("REDIS_URL not set")
 	}
-	redisCache, err := cache.NewRedis(url)
+	// 2 s a call, not the programs' 200 ms: under the whole suite with
+	// -race a call can take longer, and a failed read or write here would
+	// count an extra database read for nothing (the flaky tests' round,
+	// 2026-12-29).
+	redisCache, err := cache.NewRedis(url, cache.WithCallTimeout(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = redisCache.Close() })
 	ctx := context.Background()
-	// Open the connection first (Ping, retried for up to 2 s): under the
-	// whole suite with -race, opening it can take longer than a call's
-	// 200 ms, and a failed read or write here would only count an extra
-	// database read.
-	for deadline := time.Now().Add(2 * time.Second); redisCache.Ping(ctx) != nil; {
-		if time.Now().After(deadline) {
-			t.Fatal("Redis didn't answer within 2 s")
-		}
+	if err := redisCache.Ping(ctx); err != nil {
+		t.Fatalf("Redis: %v", err)
 	}
 	const eventID = -42 // no real event has it: the keys can't clash with real ones
 	t.Cleanup(func() {

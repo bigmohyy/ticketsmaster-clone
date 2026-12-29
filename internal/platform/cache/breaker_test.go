@@ -12,8 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/cache"
 )
@@ -99,6 +102,32 @@ func (p *switchableProxy) start() {
 	p.mu.Unlock()
 }
 
+// frozenClock is a breaker clock that stands still: every failure falls
+// in the same window, and the cool-down never ends.
+func frozenClock() func() time.Time {
+	t0 := time.Now()
+	return func() time.Time { return t0 }
+}
+
+// countingHook counts the commands a client sends (pipelines once).
+type countingHook struct{ sent atomic.Int64 }
+
+func (h *countingHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *countingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.sent.Add(1)
+		return next(ctx, cmd)
+	}
+}
+
+func (h *countingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		h.sent.Add(1)
+		return next(ctx, cmds)
+	}
+}
+
 func uniqueKey(name string) string {
 	return "test:cache:breaker:" + name + ":" + strconv.FormatInt(time.Now().UnixNano(), 36) + strconv.FormatUint(rand.Uint64(), 36)
 }
@@ -111,7 +140,11 @@ func uniqueKey(name string) string {
 // again.
 func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	proxy, redisURL := newSwitchableProxy(t)
-	c, err := cache.NewRedis(redisURL)
+	// The tests' budget instead of the program's 200 ms: the bypassing Set
+	// after Redis is back dials again, which took longer than 200 ms under
+	// the full suite's load (the flaky tests' round).
+	const callTimeout = 2 * time.Second
+	c, err := cache.NewRedis(redisURL, cache.WithCallTimeout(callTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +152,8 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	var clockMu sync.Mutex
 	clock := time.Now()
 	cache.SetBreakerClock(c, func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return clock })
+	sent := &countingHook{}
+	c.AddHook(sent)
 	advance := func(d time.Duration) { clockMu.Lock(); clock = clock.Add(d); clockMu.Unlock() }
 	ctx := context.Background()
 	key := uniqueKey("cycle")
@@ -153,15 +188,16 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 			return err
 		},
 	}
+	// Skipped means never sent: counted, not timed (a 20 ms bound failed on
+	// a machine running the whole suite, the flaky tests' round).
+	before := sent.sent.Load()
 	for name, call := range calls {
-		start := time.Now()
-		err := call()
-		if took := time.Since(start); took > 20*time.Millisecond {
-			t.Errorf("%s while open took %s; want no wait", name, took)
-		}
-		if !errors.Is(err, cache.ErrSkipped) {
+		if err := call(); !errors.Is(err, cache.ErrSkipped) {
 			t.Errorf("%s while open: %v; want ErrSkipped", name, err)
 		}
+	}
+	if n := sent.sent.Load() - before; n != 0 {
+		t.Errorf("%d commands sent to Redis while open; want none", n)
 	}
 	// What a skipped read returns is a failed read's: no value, not found.
 	if v, found, err := c.Get(ctx, key); v != nil || found || err == nil {
@@ -173,8 +209,8 @@ func TestBreakerSkipsCallsWhileRedisIsDown(t *testing.T) {
 	if _, _, err := c.Get(ctx, key); err == nil || errors.Is(err, cache.ErrSkipped) {
 		t.Fatalf("the probe: %v; want a real failure (Redis still down)", err)
 	}
-	if took := time.Since(start); took < 150*time.Millisecond {
-		t.Errorf("the probe took %s; want it to have tried Redis (about 200ms)", took)
+	if took := time.Since(start); took < callTimeout*3/4 {
+		t.Errorf("the probe took %s; want it to have tried Redis (about its %s)", took, callTimeout)
 	}
 	if _, _, err := c.Get(ctx, key); !errors.Is(err, cache.ErrSkipped) {
 		t.Errorf("after a failed probe: %v; want skipped again", err)
@@ -284,7 +320,9 @@ func readCommand(r *bufio.Reader) (string, error) {
 // Error replies by which Redis says it can't serve open the breaker, as
 // go-redis really returns them (its own typed errors, through the real
 // client): three in a second, like any failure. Any other reply is an
-// answer.
+// answer. The breaker's clock stands still, so the three always fall in
+// its 1 s window, however slowly a loaded machine runs them (the flaky
+// tests' round, 2026-12-29).
 func TestCannotServeRepliesOpenTheBreaker(t *testing.T) {
 	for reply, wantOpen := range map[string]bool{
 		"-LOADING Redis is loading the dataset in memory":                                   true,
@@ -299,6 +337,7 @@ func TestCannotServeRepliesOpenTheBreaker(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		cache.SetBreakerClock(c, frozenClock())
 		for range 3 {
 			if _, _, err := c.Get(context.Background(), "k"); err == nil || errors.Is(err, cache.ErrSkipped) {
 				t.Fatalf("%s: Get = %v; want the reply as an error", reply, err)
@@ -333,11 +372,15 @@ func TestBreakerMissIsNotAFailure(t *testing.T) {
 // is not Redis's fault: the breaker stays closed, and the next call still
 // goes to Redis.
 func TestBreakerCallerCancelIsNotAFailure(t *testing.T) {
-	c, err := cache.NewRedis("redis://" + silentServer(t) + "/0")
+	// A 2 s call budget, so "its own short deadline" (10 ms) and the
+	// client's are far apart: a 100 ms bound against the program's 200 ms
+	// failed under the full suite's load (the flaky tests' round).
+	c, err := cache.NewRedis("redis://"+silentServer(t)+"/0", cache.WithCallTimeout(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	cache.SetBreakerClock(c, frozenClock())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(20*time.Millisecond, cancel)
@@ -357,8 +400,8 @@ func TestBreakerCallerCancelIsNotAFailure(t *testing.T) {
 	if _, _, err := c.Get(short, "k"); err == nil {
 		t.Fatal("Get with 10ms left: no error")
 	}
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Errorf("Get with 10ms left took %s; want its own short deadline", took)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("Get with 10ms left took %s; want its own short deadline, not the client's 2 s", took)
 	}
 	if cache.BreakerOpen(c) {
 		t.Fatal("the caller's own cancellation or short deadline opened the breaker")
@@ -375,6 +418,7 @@ func TestPingBypassesTheBreaker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	cache.SetBreakerClock(c, frozenClock())
 	ctx := context.Background()
 	openBreaker(t, c)
 	start := time.Now()
@@ -395,6 +439,7 @@ func TestBypassKeepsItsTimeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	cache.SetBreakerClock(c, frozenClock())
 	ctx := cache.BypassBreaker(context.Background())
 	openBreaker(t, c)
 	for name, call := range map[string]func() error{
@@ -423,6 +468,7 @@ func TestBreakerConcurrentCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	cache.SetBreakerClock(c, frozenClock())
 	ctx := context.Background()
 	openBreaker(t, c)
 
@@ -448,7 +494,10 @@ func TestBreakerConcurrentCalls(t *testing.T) {
 	}
 }
 
-// openBreaker opens c's breaker with three calls to its stuck Redis.
+// openBreaker opens c's breaker with three calls to its stuck Redis. Each
+// takes its 200 ms, so c's breaker clock must stand still (frozenClock):
+// on a machine running the whole suite, three could take more than the
+// breaker's 1 s window (the flaky tests' round, 2026-12-29).
 func openBreaker(t *testing.T, c *cache.Redis) {
 	t.Helper()
 	for range 3 {

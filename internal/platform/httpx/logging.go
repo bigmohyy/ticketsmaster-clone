@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
 )
 
 // LogRequests returns middleware that writes one log line per request, after
@@ -74,15 +75,19 @@ func requestLevel(status int, quiet bool) slog.Level {
 	}
 }
 
-// routePattern returns the route that matched, such as "/events/{event_id}",
-// or "" if none did (a 404). Unlike the path, it is the same for every event,
-// so requests to one endpoint can be grouped.
+// routePattern returns the request's route, such as "/events/{event_id}",
+// as the metrics and traces name it (routing.Pattern): a request a
+// middleware refused before routing (a 429, a 403) is looked up in the
+// router, and one no route matches (a 404, a 405) is routing.Unmatched.
+// Unlike the path, it is the same for every event, so requests to one
+// endpoint can be grouped. "" only outside a chi router, where there is
+// no router to ask.
 //
 // chi fills it in while routing, which happens inside next, so it must be
 // read after next has returned.
 func routePattern(r *http.Request) string {
 	if rctx := chi.RouteContext(r.Context()); rctx != nil {
-		return rctx.RoutePattern()
+		return routing.Pattern(rctx, r)
 	}
 	return ""
 }

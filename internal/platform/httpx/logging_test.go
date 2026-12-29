@@ -13,6 +13,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
 )
 
 // captureLogs sends every log line to a buffer until the test ends, using
@@ -226,20 +227,66 @@ func TestLogRequestsCarriesTheUserSetFurtherIn(t *testing.T) {
 	}
 }
 
-func TestLogRequestsUnmatchedRouteIsEmpty(t *testing.T) {
+// A path no route matches, or a method its route lacks, is logged as
+// "unmatched", the metrics' and traces' name, never "" or the path.
+func TestLogRequestsUnmatchedRoute(t *testing.T) {
 	logs := captureLogs(t)
 	r := chi.NewRouter()
 	r.Use(LogRequests())
 	r.Get("/events/{event_id}", func(w http.ResponseWriter, r *http.Request) {})
 
-	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nope", nil))
-
-	line := onlyLine(t, logs)
-	if line["route"] != "" {
-		t.Errorf("route = %v, want empty for an unmatched path", line["route"])
+	for _, c := range []struct {
+		method, path string
+		status       float64
+	}{
+		{http.MethodGet, "/nope", 404},
+		{http.MethodDelete, "/events/42", 405},
+	} {
+		logs.Reset()
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(c.method, c.path, nil))
+		line := onlyLine(t, logs)
+		if line["route"] != routing.Unmatched {
+			t.Errorf("%s %s: route = %v, want %s", c.method, c.path, line["route"], routing.Unmatched)
+		}
+		if line["status"] != c.status {
+			t.Errorf("%s %s: status = %v, want %v", c.method, c.path, line["status"], c.status)
+		}
 	}
-	if line["status"] != float64(404) {
-		t.Errorf("status = %v, want 404", line["status"])
+}
+
+// A request a middleware refuses before routing (as the API's rate limits
+// and Origin check do) is logged with the route it was for, looked up in
+// the router, including under a mount (whose own pattern is "/api/v1/*"):
+// the open-items row of 3a's review, closed in 3e.
+func TestLogRequestsRouteOfARequestRefusedBeforeRouting(t *testing.T) {
+	logs := captureLogs(t)
+	refuse := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+	}
+	r := chi.NewRouter()
+	r.Use(LogRequests())
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(refuse)
+		r.Get("/events/{event_id}", func(w http.ResponseWriter, r *http.Request) {})
+	})
+	r.With(refuse).Get("/top/{id}", func(w http.ResponseWriter, r *http.Request) {})
+
+	for path, want := range map[string]string{
+		"/api/v1/events/42": "/api/v1/events/{event_id}",
+		"/top/7":            "/top/{id}",
+		"/api/v1/nope":      routing.Unmatched,
+	} {
+		logs.Reset()
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+		line := onlyLine(t, logs)
+		if line["route"] != want {
+			t.Errorf("%s: route = %v, want %s", path, line["route"], want)
+		}
+		if line["status"] != float64(429) && path != "/api/v1/nope" {
+			t.Errorf("%s: status = %v, want 429", path, line["status"])
+		}
 	}
 }
 

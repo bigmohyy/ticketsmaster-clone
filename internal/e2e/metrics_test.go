@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/e2e"
 )
@@ -244,6 +248,55 @@ func TestBusinessAndDependencyMetrics(t *testing.T) {
 	for _, result := range []string{"error", "timeout"} {
 		if got := env.Metric(t, "worker", "worker_job_runs_total", "result", result); got != 0 {
 			t.Errorf("worker: job runs with result %s = %v, want 0", result, got)
+		}
+	}
+}
+
+// TestRulesAndDashboardsReadServedMetrics: the three programs run, the
+// holds limit at 1 an hour; a fan buys a ticket and sends a second hold
+// request, refused by that limit (a counter with labels, like
+// rate_limit_refusals_total{rule}, is served only once something was
+// counted). Checks that every metric name the alert rules and the
+// dashboards read (observability/) is one a program serves, so renaming a
+// metric in Go can't leave an alert or a panel silently empty: the rules'
+// own tests (promtool) run on made-up series and wouldn't see it (3e, X1
+// A). Names only, not labels. Exempt: what Prometheus and the Redis
+// exporters make (up, ALERTS, redis_*).
+func TestRulesAndDashboardsReadServedMetrics(t *testing.T) {
+	exprs, err := e2e.ObservabilityExprs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := e2e.Start(t, e2e.Settings{"RATE_LIMIT_HOLDS": "1/1h"})
+	fan := env.NewFan(t)
+	tickets := env.OnSaleTickets(t, e2e.EventConcert, 2)
+	hold := fan.Hold(t, e2e.EventConcert, tickets[0])
+	fan.Post(t, "/api/v1/holds", map[string]any{"event_id": e2e.EventConcert, "ticket_ids": []int64{tickets[1]}}).
+		ExpectError(t, 429, "rate_limited")
+	payment := fan.StartPayment(t, hold.HoldID)
+	env.Fakepay.Complete(t, payment.SessionID(), e2e.Pay{})
+	fan.WaitForPayment(t, payment.PaymentID, "succeeded")
+	e2e.Eventually(t, 5*time.Second, func() bool {
+		return env.Metric(t, "api", "orders_created_total") >= 1
+	}, "the order to be counted")
+
+	served := map[string]bool{}
+	for _, program := range []string{"api", "worker", "fakepay"} {
+		for name, family := range env.Metrics(t, program) {
+			served[name] = true
+			if family.GetType() == dto.MetricType_HISTOGRAM {
+				for _, suffix := range []string{"_bucket", "_count", "_sum"} {
+					served[name+suffix] = true
+				}
+			}
+		}
+	}
+	for _, e := range exprs {
+		for _, name := range e2e.MetricNames(e.Expr) {
+			if name == "up" || name == "ALERTS" || strings.HasPrefix(name, "redis_") || served[name] {
+				continue
+			}
+			t.Errorf("%s reads %s, which no program serves:\n  %s", e.Source, name, e.Expr)
 		}
 	}
 }

@@ -9,7 +9,7 @@ A ticket-booking backend in Go, in the style of Ticketmaster. It is a learning a
 - **Idempotent payments.** A pending payment is created before the provider is called, never while holding a lock. The provider's signed webhook turns the hold into an order in one transaction, and a repeated or late webhook can't charge twice or sell a seat twice. Money that can't become an order is refunded by a background job.
 - **Behaving under load and failure.** Rate limits and lockouts are backed by Redis, with an in-memory fallback. The cache can fail without taking reads down (a circuit breaker), and every request has a deadline.
 
-The full design, with every decision and the reasons for it, is in [docs/api-design.md](docs/api-design.md). Open items and deferred work are in [docs/open-items.md](docs/open-items.md).
+The full design, with every decision and the reasons for it, is in [docs/api-design.md](docs/api-design.md). Open items and deferred work are in [docs/open-items.md](docs/open-items.md). What to do when an alert fires is in [docs/runbook.md](docs/runbook.md).
 
 ## What works today
 
@@ -50,7 +50,7 @@ cmd/orgadmin   creates organizations, their owners, and teams
 internal/      one package per feature (catalog, auth, checkout, orders, organizer) plus platform/ (shared infrastructure)
 db/            migrations, sqlc queries, the dev seed
 observability/ Prometheus (scrape config, alert rules and their tests), Grafana (datasources, dashboards), Jaeger
-docs/          the design and the open items
+docs/          the design, the open items and the alerts' runbook
 ```
 
 ## Running it locally
@@ -89,7 +89,7 @@ Then set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` in `.env` and start
 
 - **Grafana**, <http://localhost:3000>: three dashboards in the Ticketsmaster folder. **API** (requests by route, errors by code, latency, rate limits, the pool, the breakers, fakepay's requests), **Checkout** (holds, payments, webhook events, orders, refunds), **Worker and dependencies** (job runs, every pool, both Redis servers, scrape health). Viewing and Explore need no login (Explore → Jaeger searches traces; Jaeger's own UI below does the same). Saving needs the admin login: `GRAFANA_ADMIN_PASSWORD` (`admin` if unset), read only when the `grafana-data` volume is first created, so changing it later means `docker volume rm ticketsmaster_grafana-data`.
 - **Jaeger**, <http://localhost:16686>: every request, query, Redis call and provider call. A purchase is two traces: the payment's (the API's `POST /api/v1/payments` continuing into fakepay's `POST /sessions`) and the webhook's, which links to fakepay's delivery. Log lines carry `trace_id`, which Jaeger looks up directly. Its Service list holds only the programs that have sent spans: the API and the worker from their start, fakepay from its first call (its own jobs aren't traced), so reload the page after the first payment.
-- **Prometheus**, <http://localhost:9090>: the raw metrics and the alert rules (`observability/prometheus/alerts.yml`, each tested in `alerts_test.yml`) on its Alerts page. Nothing sends alerts yet.
+- **Prometheus**, <http://localhost:9090>: the raw metrics and the alert rules (`observability/prometheus/alerts.yml`, each tested in `alerts_test.yml`) on its Alerts page. Nothing sends alerts yet. Each rule links to its section of [docs/runbook.md](docs/runbook.md): what it means, where to look, what to do. A test checks that every metric the rules and dashboards read is one the programs serve, so a renamed metric can't leave a panel or an alert silently empty.
 
 On Linux, set `METRICS_ADDR=0.0.0.0` and `FAKEPAY_METRICS_ADDR=0.0.0.0`: a container there can't reach the host's 127.0.0.1.
 
@@ -137,6 +137,6 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ## Roadmap
 
 1. **Phase 1:** the core loop and the organizer side (above).
-2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing and dashboards, a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
+2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing, dashboards and alerts (done), a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

@@ -1621,6 +1621,33 @@ What was built:
 - **Item 8:** docs (the wrong `redis-limits` line removed, the flaky list, `METRICS_ADDR` in `LoadWorker`'s comment).
 - **Jaeger's service list** (the owner's run showed two): the worker's spans arrive (every job's runs); fakepay sends spans only when called, so the list gains it after the first payment (reload). The README says so.
 
+**Build step 3e (2026-12-29):** the owner's choices: X1 A (metric names only, not labels), X2 A, X3 B, X4 A. The end-to-end test reading `/metrics` after a purchase was already there: 3b wrote `TestBusinessAndDependencyMetrics`, and 3d added to it. 3e fills the gap left after it.
+- **X1 (A) the rules and dashboards read only served metrics:** `TestRulesAndDashboardsReadServedMetrics` (end to end).
+  - The setup: the holds limit at 1 an hour, a purchase, and a second hold request refused by the limit. A counter with labels is served only once something was counted, so `rate_limit_refusals_total` needs a refusal.
+  - The check: every metric name in `alerts.yml` and the three dashboards must be one of the programs' served families; a histogram's `_bucket`, `_count` and `_sum` count as its family. What Prometheus and the exporters make (`up`, `ALERTS`, `redis_*`) is exempt.
+  - The names come from `e2e.MetricNames`, a small extractor, not a PromQL parser (Prometheus's own would mean importing `github.com/prometheus/prometheus`). It removes strings, selectors, ranges and grouping lists, then keeps the identifiers that aren't functions or PromQL's own words. A misread makes the test fail, never pass. Its unit test: `TestMetricNames`.
+  - `alerts.yml` is read without a YAML library (`go.yaml.in/yaml` is only an indirect dependency). The reader fails unless it finds exactly one expression per rule (`TestObservabilityExprs`, `TestAlertExprsRefusesAnotherLayout`).
+  - Renaming a metric in one rule fails the test.
+  - The promtool tests can't catch this: they run on made-up series.
+- **X2 (A) `docs/runbook.md`:** one section per rule: what it means, where to look first (the dashboard panel, the log line, a query), the usual causes, and what to do.
+  - Every rule has a `runbook_url` pointing to its section on GitHub's `main`, and the alert tests expect it.
+  - `TestEveryRuleHasARunbookSection` checks that every rule has its own section and every section has its rule.
+  - The only write in it, handing a given-up refund back to the job, is marked as one (open-items: a command for it before production).
+- **X3 (B)** no separate list of every metric: each metric's help text is the reference, and the runbook names the metrics it uses.
+- **X4 (A) the route in request log lines:** `LogRequests` names a request's route as the metrics and traces do (`routing.Pattern`).
+  - A request a middleware refused before routing (a 429, a 403) is logged with its route, not the mount's `/api/v1/*`.
+  - A path no route matches, or a method its route lacks, is logged as `unmatched`, not `""`.
+  - Tests: `TestLogRequestsRouteOfARequestRefusedBeforeRouting` and `TestLogRequestsUnmatchedRoute`. The old code fails both.
+
+**Step 3 complete (2026-12-29).** The pieces:
+- **3a:** `/metrics` on each program's own port; requests by route, method and status.
+- **3b:** the business and dependency metrics: the API error code, the pools, the breakers, checkout's events, the worker's jobs, and the totals read from Postgres at each scrape.
+- **3c:** traces of every request, query, Redis call and provider call. The API only links a caller's trace; fakepay continues it only with the API key. `trace_id` is on the log lines.
+- **3d:** the compose profile (Prometheus, Grafana, Jaeger, a Redis exporter per Redis), three dashboards, and thirteen alert rules tested at their edges.
+- **3e:** the check that the rules and dashboards read served metrics, the runbook, and the route on log lines.
+
+Next: end-to-end test group 7 (failure modes, written by the owner), then step 4 (k6).
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

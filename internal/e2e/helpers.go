@@ -141,21 +141,26 @@ func (env *Env) Organizer(t testing.TB) *Client {
 }
 
 // OnSaleTickets returns the IDs of the first n tickets of the event a fan
-// can buy now (the catalog's ticket list), failing if there are fewer.
+// can buy now without a presale code (the catalog's ticket list, presale
+// tickets left out), failing if there are fewer. The concert has 4 in
+// the seed, the match many more.
 func (env *Env) OnSaleTickets(t testing.TB, eventID int64, n int) []int64 {
 	t.Helper()
 	var body struct {
 		Tickets []struct {
 			TicketID int64 `json:"ticket_id"`
+			Presale  bool  `json:"presale"`
 		} `json:"tickets"`
 	}
-	env.Anonymous().Get(t, fmt.Sprintf("/api/v1/events/%d/tickets?limit=%d", eventID, n)).Expect(t, 200).JSON(t, &body)
-	if len(body.Tickets) < n {
-		t.Fatalf("event %d has %d tickets on sale, want %d", eventID, len(body.Tickets), n)
+	env.Anonymous().Get(t, fmt.Sprintf("/api/v1/events/%d/tickets?limit=100", eventID)).Expect(t, 200).JSON(t, &body)
+	ids := make([]int64, 0, n)
+	for _, tk := range body.Tickets {
+		if !tk.Presale && len(ids) < n {
+			ids = append(ids, tk.TicketID)
+		}
 	}
-	ids := make([]int64, n)
-	for i, tk := range body.Tickets[:n] {
-		ids[i] = tk.TicketID
+	if len(ids) < n {
+		t.Fatalf("event %d has %d tickets on sale without a code among its first 100, want %d", eventID, len(ids), n)
 	}
 	return ids
 }

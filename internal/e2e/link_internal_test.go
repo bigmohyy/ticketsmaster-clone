@@ -104,6 +104,58 @@ func TestLinkStallAndRestore(t *testing.T) {
 	}
 }
 
+// With the replies stalled, the target gets the request (it does the
+// work) but the caller hears nothing until its own deadline; the restore
+// delivers the held answer.
+func TestLinkStallRepliesAndRestore(t *testing.T) {
+	received := make(chan string, 1)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			return
+		}
+		received <- line
+		_, _ = conn.Write([]byte("done " + line))
+	}()
+	l := newLink(t, "test", ln.Addr().String())
+	t.Cleanup(l.close)
+
+	l.StallReplies()
+	conn := dial(t, l)
+	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := conn.Write([]byte("work\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	select {
+	case got := <-received:
+		if got != "work\n" {
+			t.Fatalf("the target got %q, want the request", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request didn't reach the target")
+	}
+	reader := bufio.NewReader(conn)
+	if _, err := reader.ReadString('\n'); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read with the replies stalled: %v; want the caller's own deadline", err)
+	}
+
+	l.Restore()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if got, err := reader.ReadString('\n'); err != nil || got != "done work\n" {
+		t.Errorf("after the restore: %q, %v; want the held answer", got, err)
+	}
+}
+
 // A cut during a stall closes the stalled connections too.
 func TestLinkCutEndsAStall(t *testing.T) {
 	l := newLink(t, "test", echoServer(t))

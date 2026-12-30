@@ -35,9 +35,10 @@ const (
 type linkState int
 
 const (
-	linkOpen    linkState = iota // forwards both ways
-	linkCut                      // closes every connection, new ones at once
-	linkStalled                  // keeps connections open, forwards nothing
+	linkOpen           linkState = iota // forwards both ways
+	linkCut                             // closes every connection, new ones at once
+	linkStalled                         // keeps connections open, forwards nothing
+	linkRepliesStalled                  // forwards requests, holds the answers
 )
 
 // Link is one proxied connection a test can break. Safe for concurrent
@@ -50,9 +51,10 @@ type Link struct {
 	mu    sync.Mutex
 	state linkState
 	conns map[net.Conn]struct{} // both sides of every open connection
-	// resume is closed when a stall ends (a new one per stall): the
-	// copies wait on it before writing.
-	resume chan struct{}
+	// resume and resumeReplies are closed when a stall ends (new ones per
+	// stall): the copies wait on them before writing, toward the target
+	// (requests) and back (answers). StallReplies holds only the answers.
+	resume, resumeReplies chan struct{}
 }
 
 // newLink starts a proxy on a free loopback port forwarding to target
@@ -70,7 +72,7 @@ func newLink(t *testing.T, name, target string) *Link {
 	if err != nil {
 		t.Fatalf("link %s: %v", name, err)
 	}
-	l := &Link{name: name, target: addr.String(), ln: ln, conns: map[net.Conn]struct{}{}, resume: closedChan()}
+	l := &Link{name: name, target: addr.String(), ln: ln, conns: map[net.Conn]struct{}{}, resume: closedChan(), resumeReplies: closedChan()}
 	go l.accept()
 	return l
 }
@@ -109,13 +111,30 @@ func (l *Link) Stall() {
 	if l.state == linkStalled {
 		return
 	}
+	l.endStall() // from StallReplies: hold both ways now
 	l.state = linkStalled
-	l.resume = make(chan struct{})
+	l.resume, l.resumeReplies = make(chan struct{}), make(chan struct{})
+}
+
+// StallReplies holds only the answers: requests reach the target, which
+// does the work and answers, but the caller never hears back and waits
+// until its own timeout, as when an answer is lost on the way back.
+// Restore delivers the held answers (to whoever is still waiting).
+func (l *Link) StallReplies() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state == linkRepliesStalled {
+		return
+	}
+	l.endStall() // from Stall: let the held requests go
+	l.state = linkRepliesStalled
+	l.resume, l.resumeReplies = closedChan(), make(chan struct{})
 }
 
 // Restore makes the link work again. After a cut, new connections go
 // through (the closed ones stay closed: the programs reconnect). After a
-// stall, the held data flows on, to whoever is still waiting for it.
+// stall (Stall or StallReplies), the held data flows on, to whoever is
+// still waiting for it.
 func (l *Link) Restore() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -123,12 +142,15 @@ func (l *Link) Restore() {
 	l.state = linkOpen
 }
 
-// endStall ends a stall in progress. Called with l.mu held.
+// endStall ends a stall in progress (Stall or StallReplies). Called with
+// l.mu held.
 func (l *Link) endStall() {
-	select {
-	case <-l.resume:
-	default:
-		close(l.resume)
+	for _, c := range []chan struct{}{l.resume, l.resumeReplies} {
+		select {
+		case <-c:
+		default:
+			close(c)
+		}
 	}
 }
 
@@ -175,8 +197,8 @@ func (l *Link) serve(client net.Conn) {
 	l.mu.Unlock()
 
 	done := make(chan struct{}, 2)
-	go func() { l.copy(server, client); done <- struct{}{} }()
-	go func() { l.copy(client, server); done <- struct{}{} }()
+	go func() { l.copy(server, client, false); done <- struct{}{} }()
+	go func() { l.copy(client, server, true); done <- struct{}{} }()
 	<-done // one side ended: end both
 	_ = client.Close()
 	_ = server.Close()
@@ -187,14 +209,18 @@ func (l *Link) serve(client net.Conn) {
 	l.mu.Unlock()
 }
 
-// copy forwards src to dst, holding each chunk while the link is stalled.
-func (l *Link) copy(dst, src net.Conn) {
+// copy forwards src to dst, holding each chunk while the link is stalled
+// that way (replies: from the target back to the caller).
+func (l *Link) copy(dst, src net.Conn, replies bool) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
 			l.mu.Lock()
 			resume := l.resume
+			if replies {
+				resume = l.resumeReplies
+			}
 			l.mu.Unlock()
 			<-resume // closed unless a stall is in progress
 			if _, werr := dst.Write(buf[:n]); werr != nil {

@@ -296,6 +296,8 @@ An event's matches come with the event (`GET /organizer/events/{event_id}`, G7).
 - **Email change and email verification:** `PATCH /me` refuses `email` until the API can send a confirmation email (decided 2026-11-28); build it with password reset.
 - **Password reset:** add the password reset pair. (Token refresh is not needed: sessions are stateful with a sliding lifetime, see "Decided: fan auth".)
 - **Insurance and delivery method:** drop, or add later as order fields.
+- **The database pool after a Postgres restart** (group 7's case 5, 2026-12-30): ping every connection before use, or accept one failed request per connection used in the second before (recommended); 7.4.
+- **An expected 503 logged at ERROR** (group 7, 2026-12-30): keep every 5xx's request line at ERROR, or log a 503 whose cause was already a WARN at WARN; 7.4.
 
 # Decided: fan auth (2026-11-22, step 3)
 
@@ -1661,7 +1663,7 @@ Next: end-to-end test group 7 (failure modes, 7.4), then step 4 (k6).
 
 ## 7.4 End-to-end group 7: failure modes (agreed 2026-12-29)
 
-Group 7 breaks one dependency at a time, checks the system degrades as designed, restores it, and checks it recovers by itself. Build order: **7a** the helpers (Claude), **7b** the cases (the owner, starting with 1, 3, 5, 8 and 9; Claude wrote case 1 as the example to copy), **7c** the docs.
+Group 7 breaks one dependency at a time, checks the system degrades as designed, restores it, and checks it recovers by itself. Build order: **7a** the helpers (Claude, 2026-12-29), **7b** the cases (planned for the owner; on 2026-12-30 the owner asked Claude to write all 14, in the order 1, 3, 5, 8, 9, then 6, 10, 12, 14, then the rest), **7c** the docs. All three built.
 
 **Decisions (owner, 2026-12-29):**
 - **F1 (A): a TCP proxy per link**, controlled by the test: `Cut()` (close every connection, new ones at once), `Stall()` (accept, forward nothing, so callers wait for their own timeouts; `Restore()` delivers what was held) and `Restore()`. Five links: Postgres (the API's and the worker's; fakepay keeps a direct `FAKEPAY_DATABASE_URL`, as another company's database), the cache Redis, the limits Redis, the API's and the worker's calls to fakepay (`PAYMENT_PROVIDER_URL`), fakepay's webhooks to the API (`FAKEPAY_WEBHOOK_URL`). Real network failures, no production code changed. Opt-in: `e2e.Start(t, e2e.WithLinks())`; every other test connects directly. The fans' requests, the checkout page and the test's own checks (`env.DB`, `Count`, `Fakepay`) stay direct. Each link resolves its target once (Windows' resolver timed out on `localhost` under load).
@@ -1670,42 +1672,54 @@ Group 7 breaks one dependency at a time, checks the system degrades as designed,
 - **F4: out of scope**, anything needing a hook in production code: a panic inside a handler, a crash halfway through a transaction, clock skew, a full disk.
 
 **The helpers (7a, built 2026-12-29):** `WithLinks`, `env.Link(t, name)` (`LinkPostgres`, `LinkCacheRedis`, `LinkLimitsRedis`, `LinkProvider`, `LinkWebhook`; the Redis ones skip without their URL), `StopProgram`/`StartProgram`, `AppName`, `KillDBConnections`, `env.LockRows(t, query, args...) release` (a transaction kept open, released by the cleanup too), `env.Readyz(t)` (status and `checks`: `database`, `redis`, `redis_limits`; reused for 1 s, so poll it), `env.Fakepay.EnableEndpoint(t)`, `env.Fakepay.Resend(t, eventID)`, `env.FakepayEvents(t)` (fakepay's outbox, oldest first). Their own tests: `TestLinkCutAndRestore`, `TestLinkStallAndRestore`, `TestLinkCutEndsAStall`, `TestViaLink`, `TestSharedListenerAcrossRestarts` (no database), `TestPurchaseThroughLinks`, `TestRestartOneProgram`, `TestKillDBConnections`, `TestLockRowsAndReadyz`, `TestResendAndEnableEndpoint`.
-- **Seen while building:** pgx's pool hands out an idle connection without checking it, so each connection killed while idle fails one request (`begin transaction: conn closed`, a 500 at ERROR) before the pool drops it. Case 5 should measure how many requests that costs, and whether to check connections on acquire.
+- **Added in 7b:** `e2e.WithLinksCut(names...)` (links already cut when the programs start: case 4), `Link.StallReplies()` (requests go through, the answers are held: the provider does the work and the caller never hears back, case 9's second test), `OnSaleTickets` leaves presale tickets out (they need a code; the concert has only 4 public tickets in the seed, the match many more).
+- **Seen while building 7a, corrected in 7b:** 7a's note said pgx's pool never checks an idle connection. Wrong: pgx v5.11's pool pings every connection idle over a second before handing it out (`pgxpool.Config.ShouldPing`'s default), and drops a dead one. Only a connection used within the last second before Postgres ended it fails a request. Case 5 measured it (below).
 
-**The cases** (what to break, what to check; a case causing ERROR lines on purpose allows them with `env.AllowErrors`):
+**The cases** (what to break, what to check; a case causing ERROR lines on purpose allows them with `env.AllowErrors`). Each is one test, named after the number, in `internal/e2e/failure_{cache,limits,postgres,provider,worker,api}_test.go`:
 
 *Cache Redis*
 1. **Cut mid-run** (`TestCacheRedisCut`, the example): requests keep working from Postgres; the breaker opens once (`dependency_breaker_open{breaker="cache_redis"}` 1, its openings +1, skipped calls rising); WARN, never ERROR; `/readyz` 200 with the cache `down`; after the restore the breaker closes by itself.
-2. **Stalled:** a burst of event-page and hold requests all finish quickly (each Redis call gives up at 200 ms, then the breaker skips Redis); holds succeed; seat-cache clears are skipped (the 60 s staleness is accepted).
+2. **Stalled** (`TestCacheRedisStalled`): a burst of event-page and hold requests all finish quickly (each Redis call gives up at 200 ms, then the breaker skips Redis); holds succeed; seat-cache clears are skipped (the 60 s staleness is accepted).
 
 *Limits Redis*
 
-3. **Cut:** limits still enforced from memory (with `RATE_LIMIT_HOLDS=2/1h`, the third hold attempt is still a 429); the login lockout still works from memory; the `ratelimit_*` breakers open; after the restore, limits use Redis again.
-4. **Both Redis servers unreachable at start:** every program starts; `/readyz` 200 listing both down; a whole purchase works.
+3. **Cut** (`TestLimitsRedisCut`): limits still enforced from memory (with `RATE_LIMIT_HOLDS=2/1h`, the third hold attempt is still a 429); the login lockout still works from memory; the `ratelimit_*` breakers open; after the restore, limits use Redis again.
+4. **Both Redis servers unreachable at start** (`TestBothRedisDownAtStart`, `WithLinksCut`): every program starts; `/readyz` 200 listing both down; a whole purchase works.
 
 *Postgres*
 
-5. **Connections killed mid-run:** after at most a few failures requests succeed again (the pool reconnects); the worker's next run succeeds, `worker_job_runs_total` showing the failed run, then `ok`.
-6. **Down for a few seconds (the link cut):** meanwhile `/readyz` 503, requests 5xx counted under their `code`, `checkout_totals_read_failures_total` rising; after the restore nothing is stuck, a hold made before the outage still expires.
-7. **A due hold whose row is locked** (`LockRows`): the expiry job skips it (`hold_expiry_holds_total{result="skipped"}`), `checkout_oldest_hold_past_expiry_seconds` above 0; released, the hold expires and the gauge returns to 0.
+5. **Connections killed mid-run** (`TestPostgresConnectionsKilled`): after at most a few failures requests succeed again (the pool reconnects); the worker's next run succeeds, `worker_job_runs_total` showing the failed run, then `ok`.
+6. **Down for a few seconds (the link cut)** (`TestPostgresDown`): meanwhile `/readyz` 503, requests 5xx counted under their `code`, `checkout_totals_read_failures_total` rising; after the restore nothing is stuck, a hold made before the outage still expires.
+7. **A due hold whose row is locked** (`TestDueHoldLocked`, `LockRows`): the expiry job skips it (`hold_expiry_holds_total{result="skipped"}`), `checkout_oldest_hold_past_expiry_seconds` above 0; released, the hold expires and the gauge returns to 0.
 
 *The provider (fakepay)*
 
-8. **Down at `POST /payments`:** 503 `payment_provider_unavailable` with Retry-After; the hold still active, no attempt counted; after the restore the purchase completes with exactly one order.
-9. **Slower than the 5 s provider timeout** (stalled): a 503 within `REQUEST_TIMEOUT`; retried after the restore: one live payment, the fan pays once, one order (payment idempotency when a call times out: the most important of these).
-10. **Webhooks can't reach the API:** fakepay retries; back within the retry window, the order is created exactly once.
-11. **The endpoint disabled** (a small `FAKEPAY_DISABLE_AFTER`): after the restore, `EnableEndpoint` and `Resend`: one order, within the payment's grace (after it is group 5's `TestLatePaymentRefunded`).
+8. **Down at `POST /payments`** (`TestProviderDownAtPayment`): 503 `payment_provider_unavailable` with Retry-After; the hold still active, no attempt counted; after the restore the purchase completes with exactly one order.
+9. **Slower than the 5 s provider timeout** (`TestProviderSlowerThanTimeout`: stalled both ways; `TestProviderAnswerLost`: only its answers held, so fakepay opened the session the API never heard about, and the retry must get that same one): a 503 within `REQUEST_TIMEOUT`; retried after the restore: one live payment, the fan pays once, one order (payment idempotency when a call times out: the most important of these).
+10. **Webhooks can't reach the API** (`TestWebhooksCantReachAPI`): fakepay retries; back within the retry window, the order is created exactly once.
+11. **The endpoint disabled** (`TestWebhookEndpointDisabled`, `FAKEPAY_DISABLE_AFTER=500ms`): after the restore nothing is sent while disabled (fakepay holds the event pending); `EnableEndpoint` delivers it, then `Resend` sends it again (ignored as a duplicate): one order, within the payment's grace (after it is group 5's `TestLatePaymentRefunded`).
 
 *The worker*
 
-12. **Down while holds expire:** after its restart its first scrape shows the oldest-due age above 0 (the gauge is the worker's, unreadable while it's down); its next run frees the seats and the gauge returns to 0.
-13. **A refund owed while the provider is down:** retried with backoff (`refund_attempts_total` rising), succeeds after the restore. Slow: `REFUND_RETRY_MIN` can't go below 7 s.
+12. **Down while holds expire** (`TestWorkerDownWhileHoldsExpire`; the hold's row locked across the start, so the first run, which runs at once, can't beat the scrape): after its restart its first scrape shows the oldest-due age above 0 (the gauge is the worker's, unreadable while it's down); its next run frees the seats and the gauge returns to 0.
+13. **A refund owed while the provider is down** (`TestRefundWhileProviderDown`): retried with backoff (`refund_attempts_total` rising), succeeds after the restore. Slow: `REFUND_RETRY_MIN` can't go below 7 s.
 
 *The API*
 
-14. **Restarted mid-purchase:** fakepay's webhook retries; the API back, the order is created exactly once.
+14. **Restarted mid-purchase** (`TestAPIRestartedMidPurchase`): fakepay's webhook retries; the API back, the order is created exactly once.
 
 Order: 1, 3, 5, 8, 9 first, then 6, 10, 12, 14, then the rest.
+
+**What the cases found (7b, 2026-12-30).** No case showed the programs doing something wrong. Every failure while writing them was the test's assumption (the lockout's last allowed wrong password already answers `login_locked`; `OnSaleTickets` returned presale tickets; a resend resets the event's attempts to 0). Notes:
+- **Case 5, the cost of killed connections** (on this machine, under `-race`): 4-5 API connections killed after 1.5 s idle cost **0** requests (each pinged before use); 5-6 killed right after a burst cost **one request each** (a 500 at ERROR, `list orders: FATAL: terminating connection … (57P01)` or the socket closed), then every request succeeded. The worker's connections killed: its next run expired the due hold, no run failed. So a Postgres restart costs at most one failed request per connection used in the second before it, at most `DB_MAX_CONNS` (10) for the API. The pool options are an open decision for the owner (below).
+- **Case 9:** when the call is stalled both ways, the stalled request never takes effect at fakepay (the API gives up and closes the connection, fakepay's handler is cancelled); when only the answer is lost, fakepay already has the session, and the retry (same reference) gets that one: one session, one page, one order.
+- **Case 6:** the cut lasts until a hold-expiry run has failed (it wakes up to 30 s apart); every job that runs meanwhile logs `job run failed` at ERROR, allowed. The review of 7b found this and two other timing races (case 5's worker run on a recently used connection, case 7's run between `ExpireHoldNow` and `LockRows`: the worker is now stopped around them), all fixed.
+- **Every 5xx's request line is at ERROR**, even an expected 503 (`payment_provider_unavailable`, `/readyz` during an outage), while the cause is logged at WARN. That is `LogRequests`' rule since step 1; the cases allow those lines. Tracked in open-items (an owner's call whether an expected 503 should stay at ERROR).
+
+**Open decision: the database pool after a Postgres restart (case 5).** Today: pgx's default, a ping before handing out a connection idle over 1 s.
+- **(a) Ping every connection before use** (`ShouldPing` always true): no request fails on a killed connection; a round trip more per request (about 0.1-0.3 ms on the same machine, a network round trip in a deploy), on every request, for an event that happens at a restart or failover.
+- **(b) A shorter idle time** (`MaxConnIdleTime`): doesn't help; the failing connections are the ones used in the last second, never idle long.
+- **(c) Accept the default** (recommended): at most one 500 per connection used in the second before Postgres went away (at most `DB_MAX_CONNS`), after an event where requests fail anyway; a failed write is a rolled-back transaction, so the fan's retry is safe. A retry of a failed query inside the API would be the next step if k6 (step 4) or a deploy shows more.
 
 # Decided: seat map and availability (2026-11-19)
 

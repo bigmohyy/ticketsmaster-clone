@@ -1,6 +1,7 @@
 package e2e_test // the black-box test package: only e2e's exported helpers, as a fan's app would see the system
 
 import ( // the standard library first, then our packages
+	"fmt"     // fmt.Sprintf, for the match's event page
 	"slices"  // slices.ContainsFunc, to search the log lines
 	"strings" // strings.Contains, to match one log line
 	"testing" // every Go test takes a *testing.T
@@ -74,3 +75,72 @@ func TestCacheRedisCut(t *testing.T) {
 		return env.Readyz(t).Checks["redis"] == "ok" // the health check sees the cache again
 	}, "/readyz to report the cache ok after the restore")
 } // the cleanup stops the programs and fails the test if any logged an ERROR or didn't stop cleanly
+
+// TestCacheRedisStalled (case 2) stalls the link to the cache Redis (it
+// accepts connections and never answers, as a hung server), then sends a
+// burst: six fans each open the match's event page and hold a seat, all
+// at once.
+// Checks that every request still succeeds (event page 200, hold 201) and
+// finishes quickly, far below REQUEST_TIMEOUT: each cache call gives up at
+// its own 200 ms deadline, then the breaker opens and the calls skip Redis
+// (dependency_breaker_open 1, skipped calls rising). The holds' seat-cache
+// clears are skipped too, so the seat map may lag for up to its 60 s TTL
+// (accepted, not checked). After the restore the breaker closes by itself.
+func TestCacheRedisStalled(t *testing.T) {
+	env := e2e.Start(t, e2e.WithLinks())
+	cacheLink := env.Link(t, e2e.LinkCacheRedis)
+	fans := env.NewFans(t, 6)
+	tickets := env.OnSaleTickets(t, e2e.EventMatch, len(fans))
+	matchPage := fmt.Sprintf("/api/v1/events/%d", e2e.EventMatch)
+	env.Anonymous().Get(t, matchPage).Expect(t, 200)
+
+	cacheLink.Stall()
+
+	type outcome struct {
+		page, hold int
+		took       time.Duration
+		err        error
+	}
+	outcomes := make([]outcome, len(fans))
+	e2e.Together(len(fans), func(i int) {
+		start := time.Now()
+		page, err := fans[i].Send("GET", matchPage, nil)
+		if err != nil {
+			outcomes[i].err = err
+			return
+		}
+		hold, err := fans[i].Send("POST", "/api/v1/holds", map[string]any{"event_id": e2e.EventMatch, "ticket_ids": []int64{tickets[i]}})
+		if err != nil {
+			outcomes[i].err = err
+			return
+		}
+		outcomes[i] = outcome{page: page.Status, hold: hold.Status, took: time.Since(start)}
+	})
+	for i, o := range outcomes {
+		switch {
+		case o.err != nil:
+			t.Errorf("fan %d: %v", i, o.err)
+		case o.page != 200 || o.hold != 201:
+			t.Errorf("fan %d: event page %d, hold %d; want 200 and 201", i, o.page, o.hold)
+		case o.took > 6*time.Second:
+			// Two requests, each a few cache calls of at most 200 ms before
+			// the breaker opens; a loaded CI machine gets room, a request
+			// waiting on the stalled Redis would take its whole 14 s.
+			t.Errorf("fan %d: the event page and the hold took %s; want each cache call cut at 200 ms", i, o.took)
+		}
+	}
+	e2e.Eventually(t, breakerWait, func() bool {
+		fans[0].Get(t, "/api/v1/me").Expect(t, 200)
+		return env.Metric(t, "api", "dependency_breaker_open", "breaker", "cache_redis") == 1
+	}, "the cache breaker to open on the stalled calls")
+	if skipped := env.Metric(t, "api", "dependency_breaker_skipped_calls_total", "breaker", "cache_redis"); skipped == 0 {
+		t.Error("no call skipped while the breaker is open")
+	}
+
+	cacheLink.Restore()
+
+	e2e.Eventually(t, breakerWait, func() bool {
+		fans[0].Get(t, "/api/v1/me").Expect(t, 200)
+		return env.Metric(t, "api", "dependency_breaker_open", "breaker", "cache_redis") == 0
+	}, "the cache breaker to close after the restore")
+}

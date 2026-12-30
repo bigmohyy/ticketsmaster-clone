@@ -130,13 +130,14 @@ type program struct {
 	stoppedByTest bool
 }
 
-// Option is something Start takes: Settings, or WithLinks.
+// Option is something Start takes: Settings, WithLinks or WithLinksCut.
 type Option interface{ apply(*startOptions) }
 
 // startOptions is what Start's options add up to.
 type startOptions struct {
 	settings []Settings
 	links    bool
+	cut      []string // links cut before any program starts (WithLinksCut)
 }
 
 func (s Settings) apply(o *startOptions) { o.settings = append(o.settings, s) }
@@ -151,6 +152,17 @@ func (withLinks) apply(o *startOptions) { o.links = true }
 // to fakepay and fakepay's webhooks. Without it the programs connect
 // directly, as in every other test.
 func WithLinks() Option { return withLinks{} }
+
+// withLinksCut is WithLinksCut's option.
+type withLinksCut []string
+
+func (w withLinksCut) apply(o *startOptions) { o.links, o.cut = true, append(o.cut, w...) }
+
+// WithLinksCut is WithLinks with the named links already cut when the
+// programs start, as a dependency that is down from the beginning; the test
+// restores them with Link(t, name).Restore(). A Redis link whose URL isn't
+// configured skips the test, as Link does.
+func WithLinksCut(names ...string) Option { return withLinksCut(names) }
 
 // Start starts the API, fakepay and the worker on a new copy of the seed
 // data, with the harness's settings and the overrides. They stop when the
@@ -175,6 +187,9 @@ func Start(t *testing.T, opts ...Option) *Env {
 	env.fillSettings(overrides)
 	if o.links {
 		env.startLinks(t, apiLn.Addr().String(), fakepayLn.Addr().String())
+		for _, name := range o.cut {
+			env.Link(t, name).Cut()
+		}
 	}
 	env.Fakepay = &Fakepay{client: env.newClient(env.FakepayURL, ""), apiKey: env.settings["FAKEPAY_API_KEY"]}
 

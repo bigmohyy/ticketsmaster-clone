@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/apperr"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/logging"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/routing"
@@ -159,6 +161,41 @@ func TestLogRequestsLevel(t *testing.T) {
 
 		if line["level"] != tt.want {
 			t.Errorf("%s %d: level = %v, want %s", tt.path, tt.status, line["level"], tt.want)
+		}
+	}
+}
+
+// A 503 the program answers by design during an outage (an apperr with
+// ExpectedOutage, or reqctx.SetExpectedOutage as /readyz does) is WARN;
+// any other 5xx stays ERROR, even when marked (owner's decision (b),
+// 2026-12-30).
+func TestLogRequestsExpectedOutageIsWarn(t *testing.T) {
+	expected := apperr.Unavailable("payment_provider_unavailable", "Try again.", time.Second)
+	expected.ExpectedOutage = true
+	tests := []struct {
+		name string
+		h    http.HandlerFunc
+		want string
+	}{
+		{"apperr marked expected", func(w http.ResponseWriter, r *http.Request) {
+			WriteError(w, r, expected)
+		}, "WARN"},
+		{"apperr 503 not marked", func(w http.ResponseWriter, r *http.Request) {
+			WriteError(w, r, apperr.Unavailable("timeout", "Try again.", time.Second))
+		}, "ERROR"},
+		{"marked by hand, 503", func(w http.ResponseWriter, r *http.Request) {
+			reqctx.SetExpectedOutage(r.Context())
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}, "WARN"},
+		{"marked by hand, 500", func(w http.ResponseWriter, r *http.Request) {
+			reqctx.SetExpectedOutage(r.Context())
+			w.WriteHeader(http.StatusInternalServerError)
+		}, "ERROR"},
+	}
+	for _, tt := range tests {
+		line := serveLogged(t, tt.h, httptest.NewRequest(http.MethodGet, "/x", nil))
+		if line["level"] != tt.want {
+			t.Errorf("%s: level = %v, want %s", tt.name, line["level"], tt.want)
 		}
 	}
 }

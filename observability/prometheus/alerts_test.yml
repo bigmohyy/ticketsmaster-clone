@@ -37,6 +37,23 @@ tests:
       - eval_time: 25m
         alertname: APIHighErrorRate
         exp_alerts: []
+  # Just above 1% (6 of 500 a minute, 1.2%, 8.3 req/s): fires, so a
+  # threshold raised to 2% is caught (the case above is at 2.9%).
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api", method="POST", route="/api/v1/holds", status="500", code="internal_error"}'
+        values: '0+6x20'
+      - series: 'http_requests_total{job="api", method="GET", route="/api/v1/events/{event_id}", status="200", code=""}'
+        values: '0+494x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: APIHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              runbook_url: "https://github.com/bigmohyy/ticketsmaster-clone/blob/main/docs/runbook.md#apihigherrorrate"
+              description: "1.2% of requests failed with a 5xx over the last 5 minutes. The Grafana API dashboard's errors by code panel shows which."
+              summary: "More than 1% of the API's requests answer 5xx"
   # Just under 1% (1 in 101, 1.7 req/s): quiet; fakepay's 5xx are not the
   # API's.
   - interval: 1m

@@ -99,6 +99,14 @@ type Error struct {
 	// sends it as the Retry-After header, whatever the kind.
 	RetryAfter time.Duration
 
+	// ExpectedOutage marks a 503 the program answers by design while a
+	// dependency is down, its cause already logged at WARN (the payment
+	// provider unreachable, payment_provider_unavailable): the request's
+	// own log line is WARN too, not ERROR, so ERROR keeps meaning
+	// "something is broken" (owner's decision (b), 2026-12-30). Alerts come
+	// from the metrics, which count it either way.
+	ExpectedOutage bool
+
 	Cause error
 }
 

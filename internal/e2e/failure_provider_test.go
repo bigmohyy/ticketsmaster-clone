@@ -35,11 +35,6 @@ func retryPayment(t *testing.T, fan *e2e.Fan, holdID int64) e2e.Payment {
 	return p
 }
 
-// provider503 matches the request line of POST /payments refused with
-// 503 payment_provider_unavailable: every 5xx's request line is at ERROR
-// (the cause itself is a WARN).
-const provider503 = `msg=request method=POST path=/api/v1/payments route=/api/v1/payments status=503`
-
 // payAndCheckOneOrder pays the payment on fakepay's page and checks that
 // it ends in exactly one order: one payment row for the hold, one order
 // for the fan, after fakepay has delivered everything.
@@ -66,7 +61,6 @@ func payAndCheckOneOrder(t *testing.T, env *e2e.Env, fan *e2e.Fan, payment e2e.P
 // its page (200), and paying ends in exactly one order.
 func TestProviderDownAtPayment(t *testing.T) {
 	env := e2e.Start(t, e2e.WithLinks())
-	env.AllowErrors(provider503)
 	provider := env.Link(t, e2e.LinkProvider)
 	fan := env.NewFan(t)
 	hold := fan.Hold(t, e2e.EventConcert, env.OnSaleTickets(t, e2e.EventConcert, 1)...)
@@ -107,7 +101,6 @@ func TestProviderDownAtPayment(t *testing.T) {
 // payment idempotency when a call times out.
 func TestProviderSlowerThanTimeout(t *testing.T) {
 	env := e2e.Start(t, e2e.WithLinks())
-	env.AllowErrors(provider503)
 	provider := env.Link(t, e2e.LinkProvider)
 	fan := env.NewFan(t)
 	hold := fan.Hold(t, e2e.EventConcert, env.OnSaleTickets(t, e2e.EventConcert, 1)...)
@@ -166,7 +159,8 @@ func TestWebhooksCantReachAPI(t *testing.T) {
 // that enabling it delivers the waiting success, which ends in exactly one
 // order, within the payment's grace (after it, the late payment would be
 // refunded: group 5's TestLatePaymentRefunded); and that resending the
-// delivered event changes nothing (still one order).
+// delivered event changes nothing (still one order, the event counted as a
+// duplicate).
 func TestWebhookEndpointDisabled(t *testing.T) {
 	env := e2e.Start(t, e2e.WithLinks(), e2e.Settings{"FAKEPAY_DISABLE_AFTER": "500ms"})
 	webhook := env.Link(t, e2e.LinkWebhook)
@@ -196,10 +190,17 @@ func TestWebhookEndpointDisabled(t *testing.T) {
 
 	payAndCheckDelivered(t, env, p)
 	ev, _ := successEvent(t, env)
+	duplicates := env.Metric(t, "api", "payment_webhook_events_total", "result", "duplicate")
 	env.Fakepay.Resend(t, ev.ID)                    // pending again once fakepay answers, its attempts back to 0
 	waitForDelivered(t, env, p.payment.SessionID()) // sent again
 	if n := env.Count(t, `SELECT count(*) FROM orders WHERE user_id = $1`, p.fan.UserID); n != 1 {
 		t.Errorf("%d orders after the resend, want 1", n)
+	}
+	// The resent event was recognised as one already applied (the
+	// payment_events dedup), not merely refused by the payment's status:
+	// without the dedup the count would stay the same.
+	if got := env.Metric(t, "api", "payment_webhook_events_total", "result", "duplicate"); got != duplicates+1 {
+		t.Errorf("payment_webhook_events_total{result=duplicate} went from %v to %v after the resend; want one more", duplicates, got)
 	}
 }
 
@@ -214,7 +215,6 @@ func TestWebhookEndpointDisabled(t *testing.T) {
 // when a call times out after the provider did the work.
 func TestProviderAnswerLost(t *testing.T) {
 	env := e2e.Start(t, e2e.WithLinks())
-	env.AllowErrors(provider503)
 	provider := env.Link(t, e2e.LinkProvider)
 	fan := env.NewFan(t)
 	hold := fan.Hold(t, e2e.EventConcert, env.OnSaleTickets(t, e2e.EventConcert, 1)...)

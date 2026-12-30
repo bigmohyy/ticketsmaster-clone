@@ -61,6 +61,7 @@ func errProviderUnavailable(cause error) error {
 	e := apperr.Unavailable("payment_provider_unavailable",
 		"The payment provider can't be reached right now. Please try again in a few seconds.", providerRetryAfter)
 	e.Cause = cause
+	e.ExpectedOutage = true
 	return e
 }
 

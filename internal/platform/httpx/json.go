@@ -133,6 +133,9 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	if e.RetryAfter > 0 {
 		setRetryAfter(w, e.RetryAfter)
 	}
+	if e.ExpectedOutage {
+		reqctx.SetExpectedOutage(r.Context())
+	}
 	writeErrorDetail(w, r, StatusFor(e.Kind), ErrorDetail{
 		Code:    e.Code,
 		Message: e.Message,

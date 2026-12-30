@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 // ended: a run may fail once on one of them (logged), and the next one
 // expires a due hold, its ok runs going on.
 func TestPostgresConnectionsKilled(t *testing.T) {
+	requireSessionCache(t)
 	env := e2e.Start(t, e2e.WithLinks())
 	// Each request on a killed connection is a 500 logged at ERROR, on
 	// purpose (the cause depends on the platform: Postgres's 57P01, or the
@@ -113,9 +115,23 @@ func TestPostgresConnectionsKilled(t *testing.T) {
 // on the database: the error and the request's own line.
 const failedOrdersRead = `msg="internal error" error="list orders: |msg=request method=GET path=/api/v1/orders route=/api/v1/orders status=500`
 
-// failedJobRun matches a worker job's failed run, logged at ERROR by the
-// job runner (internal/platform/jobs).
-const failedJobRun = `msg="job run failed"`
+// failedJobRun matches a worker job's run failed by the outage itself,
+// logged at ERROR by the job runner (internal/platform/jobs): its
+// connection ended (57P01, a closed connection, EOF) or refused while the
+// link is cut. A job failing for any other reason, or after the restore,
+// still fails the test.
+const failedJobRun = `msg="job run failed".*(57P01|conn closed|closed network connection|connection reset|connection refused|EOF|failed to connect)`
+
+// requireSessionCache skips a Postgres case without REDIS_URL. Without the
+// cache Redis every request reads its session from Postgres, so a killed
+// or cut connection fails the session lookup (503, RequireUser) before the
+// request's own read (500), and the counts the cases check change.
+func requireSessionCache(t *testing.T) {
+	t.Helper()
+	if os.Getenv("REDIS_URL") == "" {
+		t.Skip("REDIS_URL not set: sessions would be read from Postgres too")
+	}
+}
 
 // postgresWait bounds the waits of TestPostgresDown: /readyz's answer is
 // reused for a second, the worker's totals for 2 s, and a failed
@@ -133,11 +149,11 @@ const postgresWait = 20 * time.Second
 // succeed, no request is left in flight, and the hold is expired by the
 // worker.
 func TestPostgresDown(t *testing.T) {
+	requireSessionCache(t)
 	env := e2e.Start(t, e2e.WithLinks())
-	// The fan's failed request and /readyz's 503 are logged at ERROR, on
-	// purpose; the worker's failed reads are WARNs.
+	// The fan's failed request is logged at ERROR, on purpose; /readyz's
+	// 503 is a WARN (an expected outage), the worker's failed reads too.
 	env.AllowErrors(failedOrdersRead)
-	env.AllowErrors(`msg=request method=GET path=/readyz route=/readyz status=503`)
 	env.AllowErrors(failedJobRun) // every worker job that runs during the cut
 	pg := env.Link(t, e2e.LinkPostgres)
 	fan := env.NewFan(t)

@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -74,7 +75,6 @@ func TestLimitsRedisCut(t *testing.T) {
 		return ready.Status == 200 && ready.Checks["redis_limits"] == "down"
 	}, "/readyz to report the limits Redis down, still 200")
 
-	keysBefore := limitsKeys(t, env)
 	limitsLink.Restore()
 
 	// Each breaker closes at its first probe after the cool-down: any
@@ -91,10 +91,12 @@ func TestLimitsRedisCut(t *testing.T) {
 		return env.Metric(t, "api", "dependency_breaker_open", "breaker", "ratelimit_login_lockout") == 0
 	}, "the lockout's breaker to close after the restore")
 
-	// A new fan's limits live in Redis again.
-	env.NewFan(t).Hold(t, e2e.EventConcert, env.OnSaleTickets(t, e2e.EventConcert, 1)...)
-	if after := limitsKeys(t, env); after <= keysBefore {
-		t.Errorf("limits Redis holds %d keys after the restore and new requests, %d before; want more", after, keysBefore)
+	// A new fan's limits live in Redis again: their hold's bucket is
+	// there, under their own user ID (redisKey's ratelimit:<rule>:v1:<key>).
+	newFan := env.NewFan(t)
+	newFan.Hold(t, e2e.EventConcert, env.OnSaleTickets(t, e2e.EventConcert, 1)...)
+	if key := fmt.Sprintf("ratelimit:holds:v1:%d", newFan.UserID); !limitsKeyExists(t, env, key) {
+		t.Errorf("limits Redis has no %s after the restore and the new fan's hold; want their bucket there", key)
 	}
 	e2e.Eventually(t, limitsWait, func() bool {
 		return env.Readyz(t).Checks["redis_limits"] == "ok"
@@ -123,6 +125,14 @@ func TestBothRedisDownAtStart(t *testing.T) {
 	if paid := fan.WaitForPayment(t, payment.PaymentID, "succeeded"); paid.OrderID == nil {
 		t.Fatalf("succeeded payment has no order: %+v", paid)
 	}
+	// The purchase ran with both Redis servers unreachable: the cache's
+	// and the limiter's breakers opened, so the wait below for them to
+	// close proves a recovery, not breakers that never opened.
+	for _, breaker := range []string{"cache_redis", "ratelimit_limiter"} {
+		if open := env.Metric(t, "api", "dependency_breaker_openings_total", "breaker", breaker); open < 1 {
+			t.Errorf("breaker %s opened %v times with its Redis down; want at least once", breaker, open)
+		}
+	}
 
 	env.Link(t, e2e.LinkCacheRedis).Restore()
 	env.Link(t, e2e.LinkLimitsRedis).Restore()
@@ -137,9 +147,9 @@ func TestBothRedisDownAtStart(t *testing.T) {
 	}, "/readyz to report both Redis servers ok after the restore")
 }
 
-// limitsKeys counts the keys in this environment's database on the limits
-// Redis (read directly, not through the link).
-func limitsKeys(t *testing.T, env *e2e.Env) int64 {
+// limitsKeyExists reports whether key is in this environment's database on
+// the limits Redis (read directly, not through the link).
+func limitsKeyExists(t *testing.T, env *e2e.Env, key string) bool {
 	t.Helper()
 	opts, err := redis.ParseURL(env.LimitsRedisURL)
 	if err != nil {
@@ -149,11 +159,11 @@ func limitsKeys(t *testing.T, env *e2e.Env) int64 {
 	defer func() { _ = client.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	n, err := client.DBSize(ctx).Result()
+	n, err := client.Exists(ctx, key).Result()
 	if err != nil {
-		t.Fatalf("limits Redis DBSIZE: %v", err)
+		t.Fatalf("limits Redis EXISTS: %v", err)
 	}
-	return n
+	return n == 1
 }
 
 // logged reports whether some log line so far contains every part.

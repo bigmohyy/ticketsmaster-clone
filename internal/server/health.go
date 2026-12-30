@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/httpx"
+	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/reqctx"
 )
 
 // readyTimeout limits how long /readyz waits for the database. A health
@@ -103,7 +104,9 @@ func newReadiness(db Pinger, optional map[string]Pinger, ttl time.Duration, now 
 
 // serve answers /readyz. Its 503 is written with WriteJSON, not an error
 // writer: the body is the health check's own, so the metrics count it with
-// code "" (an operator tells it apart by route and status).
+// code "" (an operator tells it apart by route and status). It is an
+// answer by design while a dependency is down, so its request line is WARN
+// (reqctx.SetExpectedOutage), not ERROR.
 func (rd *readiness) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	res, ok := rd.result(r.Context())
@@ -112,6 +115,9 @@ func (rd *readiness) serve(w http.ResponseWriter, r *http.Request) {
 		// check did: it gets "unavailable", while the check finishes for
 		// the callers after it.
 		res = readyResult{status: http.StatusServiceUnavailable, body: healthResponse{Status: "unavailable"}}
+	}
+	if res.status == http.StatusServiceUnavailable {
+		reqctx.SetExpectedOutage(r.Context())
 	}
 	httpx.WriteJSON(w, r, res.status, res.body)
 }

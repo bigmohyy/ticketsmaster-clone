@@ -34,6 +34,7 @@ func TestExpiredHoldFreesSeats(t *testing.T) {
 		}
 	}
 
+	logsBefore := len(env.Logs()) // only the worker's lines from here on can excuse a stale seat map
 	env.ExpireHoldNow(t, hold.HoldID)
 	e2e.Eventually(t, workerWait, func() bool {
 		return env.Count(t, `SELECT count(*) FROM holds WHERE hold_id = $1 AND hold_status = 'expired'`, hold.HoldID) == 1
@@ -47,7 +48,7 @@ func TestExpiredHoldFreesSeats(t *testing.T) {
 	// that instead, and only then.
 	wait := 5 * time.Second
 	if !seatsShowAvailable(t, env, seats, wait) {
-		if !loggedSeatClearFailure(env) {
+		if !loggedSeatClearFailure(env, logsBefore, e2e.EventConcert) {
 			t.Fatalf("seats %v still not available %s after the expiry, and the worker logged no failed clear", seats, wait)
 		}
 		t.Logf("the worker's seat cache clear failed; waiting for the 60 s TTL")
@@ -128,10 +129,15 @@ func seatsShowAvailable(t *testing.T, env *e2e.Env, seats []int64, within time.D
 }
 
 // loggedSeatClearFailure reports whether the worker logged a failed seat
-// cache clear (checkout's seatForgetter).
-func loggedSeatClearFailure(env *e2e.Env) bool {
-	for _, line := range env.Logs() {
-		if strings.Contains(line, "seat cache clear failed") {
+// cache clear (checkout's seatForgetter) for the event, among the log
+// lines after the first `from`. The API's hold paths log the same message:
+// only the worker's, for this event, after the expiry, explains a stale
+// seat map.
+func loggedSeatClearFailure(env *e2e.Env, from int, eventID int64) bool {
+	event := fmt.Sprintf("event_id=%d ", eventID)
+	for _, line := range env.Logs()[from:] {
+		if strings.Contains(line, "seat cache clear failed") && strings.Contains(line, "service=worker") &&
+			strings.Contains(line+" ", event) {
 			return true
 		}
 	}

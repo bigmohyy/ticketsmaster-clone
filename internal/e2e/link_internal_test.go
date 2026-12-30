@@ -171,6 +171,86 @@ func TestLinkCutEndsAStall(t *testing.T) {
 	}
 }
 
+// answeringTarget starts a server that reads one line per connection,
+// sends it on the returned channel, and answers "done " + the line.
+func answeringTarget(t *testing.T) (addr string, received <-chan string) {
+	t.Helper()
+	got := make(chan string, 4)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadString('\n')
+				if err != nil {
+					return
+				}
+				got <- line
+				_, _ = conn.Write([]byte("done " + line))
+			}()
+		}
+	}()
+	return ln.Addr().String(), got
+}
+
+// A cut during a stall loses what the stall held, as a dead network
+// would: the held request never reaches the target.
+func TestLinkCutDropsHeldData(t *testing.T) {
+	addr, received := answeringTarget(t)
+	l := newLink(t, "test", addr)
+	t.Cleanup(l.close)
+	conn := dial(t, l)
+	l.Stall()
+	if _, err := conn.Write([]byte("work\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // the proxy has read the request and holds it
+	l.Cut()
+	select {
+	case got := <-received:
+		t.Errorf("the target got %q after the cut; want the held request lost", got)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// Stall after StallReplies holds both ways and keeps the answers already
+// held: none reaches the caller until the restore.
+func TestLinkStallKeepsHeldReplies(t *testing.T) {
+	addr, received := answeringTarget(t)
+	l := newLink(t, "test", addr)
+	t.Cleanup(l.close)
+	conn := dial(t, l)
+	l.StallReplies()
+	if _, err := conn.Write([]byte("work\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request didn't reach the target")
+	}
+	time.Sleep(100 * time.Millisecond) // the proxy holds the answer
+	l.Stall()
+	reader := bufio.NewReader(conn)
+	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if got, err := reader.ReadString('\n'); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read after Stall: %q, %v; want the answer still held", got, err)
+	}
+	l.Restore()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if got, err := reader.ReadString('\n'); err != nil || got != "done work\n" {
+		t.Errorf("after the restore: %q, %v; want the held answer", got, err)
+	}
+}
+
 func TestViaLink(t *testing.T) {
 	l := newLink(t, "test", echoServer(t))
 	t.Cleanup(l.close)

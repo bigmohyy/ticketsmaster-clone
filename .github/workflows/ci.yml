@@ -202,6 +202,20 @@ jobs:
             echo "::notice title=Skipped tests::$names"
           fi
 
+      # The two load tests skip under -race (the detector slows them past
+      # their time limits), so they run here once more without it: they
+      # guard the totals read at 60,000 due holds and the 100,000-seat
+      # layout replace (owner's call 1 (a), 2026-12-30). -v and the PASS
+      # check make sure they ran, not skipped.
+      - name: go test (load tests, without -race)
+        shell: bash
+        run: |
+          go test -count=1 -timeout 10m -v ./internal/checkout ./internal/organizer \
+            -run '^(TestTotalsInALargeBacklog|TestReplacingAHundredThousandSeatsInTime)$' 2>&1 | tee -a test-output.txt load-output.txt
+          ran=$(grep -c -- '--- PASS' load-output.txt || true)
+          echo "::notice title=Load tests::$ran of 2 passed"
+          [ "$ran" -eq 2 ]
+
       - name: Failed tests
         if: failure()
         run: |

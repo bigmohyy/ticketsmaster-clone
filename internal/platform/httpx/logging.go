@@ -41,12 +41,13 @@ func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			rec := &statusRecorder{ResponseWriter: w}
-			r = r.WithContext(reqctx.WithUserSlot(r.Context()))
+			r = r.WithContext(reqctx.WithOutcomeSlot(reqctx.WithUserSlot(r.Context())))
 
 			next.ServeHTTP(rec, r)
 
 			quiet := slices.Contains(quietPaths, r.URL.Path)
-			slog.LogAttrs(r.Context(), requestLevel(rec.Status(), quiet), "request",
+			level := requestLevel(rec.Status(), quiet, reqctx.ExpectedOutage(r.Context()))
+			slog.LogAttrs(r.Context(), level, "request",
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
 				slog.String("route", routePattern(r)),
@@ -61,9 +62,14 @@ func LogRequests(quietPaths ...string) func(http.Handler) http.Handler {
 	}
 }
 
-// requestLevel picks the log level for a finished request.
-func requestLevel(status int, quiet bool) slog.Level {
+// requestLevel picks the log level for a finished request. A 503 the
+// program answers by design during a dependency's outage (expected:
+// reqctx.SetExpectedOutage) is WARN like a 4xx, its cause logged on its own
+// line; every other 5xx is ERROR (owner's decision (b), 2026-12-30).
+func requestLevel(status int, quiet, expected bool) slog.Level {
 	switch {
+	case status == http.StatusServiceUnavailable && expected:
+		return slog.LevelWarn
 	case status >= 500:
 		return slog.LevelError
 	case status >= 400:

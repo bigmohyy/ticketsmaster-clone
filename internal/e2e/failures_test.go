@@ -71,15 +71,25 @@ func TestRestartOneProgram(t *testing.T) {
 // answers again (its pool reconnects).
 func TestKillDBConnections(t *testing.T) {
 	env := e2e.Start(t)
-	// The pool doesn't check an idle connection before handing it out, so
-	// each killed one fails one request ("conn closed", a 500) before the
-	// pool drops it: the failure under test.
+	// pgxpool pings a connection idle for over a second before handing it
+	// out and drops a dead one, but one used within the last second is
+	// handed out unchecked: each such killed connection fails one request
+	// ("conn closed", a 500) before the pool drops it, the failure under
+	// test (7.4, case 5).
 	env.AllowErrors(`status=500|msg="internal error" error="[^"]*(conn closed|terminating connection)`)
-	worker := env.Count(t, `SELECT count(*) FROM pg_stat_activity WHERE application_name = $1`, e2e.AppName("worker"))
+	// The worker's connections to this test's database only: other
+	// databases on the server (the dev one, another test's copy) may have
+	// workers of their own.
+	const workerConns = `SELECT count(*) FROM pg_stat_activity
+		WHERE datname = current_database() AND application_name = $1`
+	worker := env.Count(t, workerConns, e2e.AppName("worker"))
+	if worker == 0 {
+		t.Fatal("the worker has no database connection to keep: nothing to check")
+	}
 	if n := env.KillDBConnections(t, "api"); n == 0 {
 		t.Fatal("no API connection to end")
 	}
-	if got := env.Count(t, `SELECT count(*) FROM pg_stat_activity WHERE application_name = $1`, e2e.AppName("worker")); got < worker {
+	if got := env.Count(t, workerConns, e2e.AppName("worker")); got < worker {
 		t.Errorf("the worker's connections went from %d to %d; want them untouched", worker, got)
 	}
 	e2e.Eventually(t, 10*time.Second, func() bool {

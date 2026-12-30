@@ -126,15 +126,17 @@ func UserID(ctx context.Context) (id int64, ok bool) {
 // the context, like userSlot, so the handler's or an inner middleware's
 // value is seen by the outer middleware that reads it after the answer.
 type outcomeSlot struct {
-	mu   sync.Mutex
-	code string
-	rule string
+	mu       sync.Mutex
+	code     string
+	rule     string
+	expected bool
 }
 
 // WithOutcomeSlot returns a copy of ctx with an empty outcome slot, which
 // SetErrorCode and SetLimitRule fill and Outcome reads, or ctx itself when
 // it has one already: the tracing middleware creates it, else the metrics
-// middleware, before every layer that fills it, and both read the same one.
+// middleware, else LogRequests, before every layer that fills it, and all
+// of them read the same one.
 func WithOutcomeSlot(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot); ok {
 		return ctx
@@ -161,6 +163,30 @@ func SetLimitRule(ctx context.Context, rule string) {
 		slot.rule = rule
 		slot.mu.Unlock()
 	}
+}
+
+// SetExpectedOutage records that the request's 503 is an answer the
+// program gives by design while a dependency is down (apperr's
+// ExpectedOutage, /readyz's 503), so LogRequests logs it at WARN, not
+// ERROR. Without a slot it does nothing.
+func SetExpectedOutage(ctx context.Context) {
+	if slot, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot); ok {
+		slot.mu.Lock()
+		slot.expected = true
+		slot.mu.Unlock()
+	}
+}
+
+// ExpectedOutage reports whether SetExpectedOutage was called for the
+// request (false without a slot).
+func ExpectedOutage(ctx context.Context) bool {
+	slot, ok := ctx.Value(outcomeSlotKey).(*outcomeSlot)
+	if !ok {
+		return false
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	return slot.expected
 }
 
 // Outcome returns the error code and the refusing rule recorded for the

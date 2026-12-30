@@ -31,6 +31,7 @@ func TestCacheRedisCut(t *testing.T) {
 	fan := env.NewFan(t)                         // a signed-up, logged-in fan: every request of theirs reads the session cache
 
 	fan.Get(t, "/api/v1/me").Expect(t, 200)                                                         // works before the cut: their session is now cached in Redis
+	expectCacheGets(t, env, fan)                                                                    // and the session read is a Redis GET the test can see: the check below can fail
 	openings := env.Metric(t, "api", "dependency_breaker_openings_total", "breaker", "cache_redis") // how many times it opened so far (0): compared after the cut
 
 	cacheLink.Cut() // Redis is gone: open connections are closed, new ones closed at once
@@ -45,7 +46,7 @@ func TestCacheRedisCut(t *testing.T) {
 	if got := env.Metric(t, "api", "dependency_breaker_openings_total", "breaker", "cache_redis"); got != openings+1 { // one outage, one opening
 		t.Errorf("breaker openings went from %v to %v; want one more", openings, got) // Errorf: report and go on, the other checks still say something
 	}
-	fan.Get(t, "/api/v1/me").Expect(t, 200)                                                                                // a request while open: its cache read is skipped, not sent
+	expectNoCacheGets(t, env, fan)                                                                                         // while open, the session reads are skipped, never sent to Redis
 	if skipped := env.Metric(t, "api", "dependency_breaker_skipped_calls_total", "breaker", "cache_redis"); skipped == 0 { // skipped calls are counted
 		t.Error("no call skipped while the breaker is open") // the breaker would then be open but not saving the 200 ms waits
 	}
@@ -93,6 +94,7 @@ func TestCacheRedisStalled(t *testing.T) {
 	tickets := env.OnSaleTickets(t, e2e.EventMatch, len(fans))
 	matchPage := fmt.Sprintf("/api/v1/events/%d", e2e.EventMatch)
 	env.Anonymous().Get(t, matchPage).Expect(t, 200)
+	expectCacheGets(t, env, fans[0])
 
 	cacheLink.Stall()
 
@@ -133,6 +135,7 @@ func TestCacheRedisStalled(t *testing.T) {
 		fans[0].Get(t, "/api/v1/me").Expect(t, 200)
 		return env.Metric(t, "api", "dependency_breaker_open", "breaker", "cache_redis") == 1
 	}, "the cache breaker to open on the stalled calls")
+	expectNoCacheGets(t, env, fans[0])
 	if skipped := env.Metric(t, "api", "dependency_breaker_skipped_calls_total", "breaker", "cache_redis"); skipped == 0 {
 		t.Error("no call skipped while the breaker is open")
 	}
@@ -143,4 +146,47 @@ func TestCacheRedisStalled(t *testing.T) {
 		fans[0].Get(t, "/api/v1/me").Expect(t, 200)
 		return env.Metric(t, "api", "dependency_breaker_open", "breaker", "cache_redis") == 0
 	}, "the cache breaker to close after the restore")
+}
+
+// cacheGetsSince counts the API's cache GET spans started since start.
+// The tracing hook sits behind the breaker (a skipped call never reaches
+// it), so each one is a GET that was really sent to the cache Redis. The
+// session read is a GET; the calls that bypass the breaker (PING, the
+// session markers' SET and DEL) aren't.
+func cacheGetsSince(env *e2e.Env, start time.Time) int {
+	n := 0
+	for _, s := range env.Spans("api") {
+		if s.Name() == "cache GET" && !s.StartTime().Before(start) {
+			n++
+		}
+	}
+	return n
+}
+
+// expectCacheGets checks that the fan's GET /me reads the session cache
+// with a GET the test sees, so expectNoCacheGets can fail.
+func expectCacheGets(t *testing.T, env *e2e.Env, fan *e2e.Fan) {
+	t.Helper()
+	start := time.Now()
+	fan.Get(t, "/api/v1/me").Expect(t, 200)
+	if cacheGetsSince(env, start) == 0 {
+		t.Fatal("GET /me sent no cache GET with the cache up: the skipped-calls check couldn't fail")
+	}
+}
+
+// expectNoCacheGets sends five of the fan's GET /me while the cache
+// breaker is open and checks that at most one session read reached Redis:
+// the breaker's probe, sent once its 5 s cool-down ends (at most once in a
+// window this short). A breaker that counted calls as skipped but still
+// sent them would send five.
+func expectNoCacheGets(t *testing.T, env *e2e.Env, fan *e2e.Fan) {
+	t.Helper()
+	start := time.Now()
+	for range 5 {
+		fan.Get(t, "/api/v1/me").Expect(t, 200)
+	}
+	time.Sleep(300 * time.Millisecond) // a GET sent to a stalled Redis ends (its span with it) at its 200 ms deadline
+	if n := cacheGetsSince(env, start); n > 1 {
+		t.Errorf("%d cache GETs reached Redis in five requests with the breaker open; want at most the one probe", n)
+	}
 }

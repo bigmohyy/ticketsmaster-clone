@@ -89,16 +89,18 @@ func (l *Link) Addr() string { return l.ln.Addr().String() }
 
 // Cut breaks the link the way a dead network or a stopped server does:
 // every open connection is closed now, and every new one is closed as
-// soon as it is accepted, until Restore.
+// soon as it is accepted, until Restore. Data a stall was holding is
+// lost, as on a dead network: the connections are closed before the
+// stall ends, so the held chunks have nowhere to go.
 func (l *Link) Cut() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.endStall()
 	l.state = linkCut
 	for c := range l.conns {
 		_ = c.Close()
 	}
 	clear(l.conns)
+	l.endStall() // after the close: the waiting copies' writes fail
 }
 
 // Stall makes the link a black hole, as a hung server or a dropped
@@ -111,9 +113,13 @@ func (l *Link) Stall() {
 	if l.state == linkStalled {
 		return
 	}
-	l.endStall() // from StallReplies: hold both ways now
+	if l.state == linkRepliesStalled {
+		// Hold both ways now, still holding the answers already held.
+		l.resume = make(chan struct{})
+	} else {
+		l.resume, l.resumeReplies = make(chan struct{}), make(chan struct{})
+	}
 	l.state = linkStalled
-	l.resume, l.resumeReplies = make(chan struct{}), make(chan struct{})
 }
 
 // StallReplies holds only the answers: requests reach the target, which

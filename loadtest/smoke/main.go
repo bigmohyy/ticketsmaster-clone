@@ -2,17 +2,22 @@
 // docs/api-design.md 7.5, step 4a) end to end, before any load:
 //
 //  1. both API servers answer /readyz;
-//  2. a fan signs up on lt-api-1, and lt-api-2 accepts the same cookie (the
+//  2. both accept the session cookie of a fan the generator made
+//     (loadtest/gen, step 4b: its cookies are signed by the auth package's
+//     code with the stack's SESSION_TOKEN_SECRET);
+//  3. a fan signs up on lt-api-1, and lt-api-2 accepts the same cookie (the
 //     servers share SESSION_TOKEN_SECRET);
-//  3. the fan buys one ticket through lt-api-1 and one through lt-api-2
-//     (hold, payment, fakepay's checkout, the webhook, the order);
-//  4. both webhooks landed on lt-api-2 (fakepay sends them all there, H6 A),
+//  4. the fan buys one ticket of the generated big event through lt-api-1
+//     and one through lt-api-2 (hold, payment, fakepay's checkout, the
+//     webhook, the order);
+//  5. both webhooks landed on lt-api-2 (fakepay sends them all there, H6 A),
 //     read from the servers' metrics;
-//  5. no container of the stack logged an ERROR since the check started.
+//  6. no container of the stack logged an ERROR since the check started.
 //
 // It prints one line per step and exits 1 at the first failure. Run it from
-// the repository's root, with the stack up:
+// the repository's root, with the stack up and its data generated:
 //
+//	go run ./loadtest/gen
 //	go run ./loadtest/smoke
 //
 // It's a Go program rather than a PowerShell script because the API's
@@ -25,6 +30,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -33,6 +39,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -44,7 +51,8 @@ type settings struct {
 	metrics1, metrics2 string // their metrics servers
 	fakepay            string
 	origin             string // an allowed Origin (loadtest.env's CORS_ALLOWED_ORIGINS)
-	eventID            int64  // the event to buy from: the seed's match has many tickets
+	manifest           string // the generator's manifest (loadtest/gen)
+	eventID            int64  // the event to buy from; 0: the manifest's big event
 	composeFile        string // for the logs
 }
 
@@ -56,7 +64,8 @@ func main() {
 	flag.StringVar(&s.metrics2, "metrics2", "http://localhost:9182/metrics", "lt-api-2's metrics")
 	flag.StringVar(&s.fakepay, "fakepay", "http://localhost:8190", "lt-fakepay's URL")
 	flag.StringVar(&s.origin, "origin", "http://loadtest.local", "the Origin header to send")
-	flag.Int64Var(&s.eventID, "event", 3, "the event to buy tickets from")
+	flag.StringVar(&s.manifest, "manifest", "loadtest/out/manifest.json", "the generator's manifest")
+	flag.Int64Var(&s.eventID, "event", 0, "the event to buy tickets from (0: the manifest's big event)")
 	flag.StringVar(&s.composeFile, "compose-file", "loadtest/compose.yaml", "the stack's compose file, for its logs")
 	flag.Parse()
 
@@ -79,6 +88,23 @@ func run(ctx context.Context, s settings) error {
 		}
 	}
 	step("both API servers are ready")
+
+	gen, err := readGenerated(s.manifest)
+	if err != nil {
+		return err
+	}
+	if s.eventID == 0 {
+		s.eventID = gen.eventID
+	}
+	for i, base := range []string{s.api1, s.api2} {
+		generated := newClient(s.origin)
+		generated.cookies[gen.cookieName] = gen.cookie
+		if _, err := generated.expect(ctx, "GET", base+"/api/v1/me", nil, 200); err != nil {
+			return fmt.Errorf("lt-api-%d refused the generated fan %s (generated for another stack? run the generator again on a fresh one): %w",
+				i+1, gen.email, err)
+		}
+	}
+	step("both API servers accept a generated fan's session")
 
 	webhooks1, err := webhooksProcessed(ctx, s.metrics1)
 	if err != nil {
@@ -157,6 +183,55 @@ func run(ctx context.Context, s settings) error {
 	return nil
 }
 
+// generated is what the smoke check uses of the generator's output.
+type generated struct {
+	eventID    int64  // the big event
+	cookieName string // the session cookie's name
+	email      string // the first fan's
+	cookie     string // the first fan's session
+}
+
+// readGenerated reads the manifest and the first fan of its fans file,
+// which sits next to it.
+func readGenerated(manifestPath string) (generated, error) {
+	var g generated
+	b, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return g, fmt.Errorf("read the generator's manifest (run go run ./loadtest/gen first): %w", err)
+	}
+	var m struct {
+		FansFile      string `json:"fans_file"`
+		SessionCookie string `json:"session_cookie"`
+		BigEvent      struct {
+			EventID int64 `json:"event_id"`
+		} `json:"big_event"`
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return g, fmt.Errorf("read %s: %w", manifestPath, err)
+	}
+	if m.FansFile == "" || m.SessionCookie == "" || m.BigEvent.EventID <= 0 {
+		return g, fmt.Errorf("%s lacks fans_file, session_cookie or big_event.event_id", manifestPath)
+	}
+	f, err := os.Open(filepath.Join(filepath.Dir(manifestPath), m.FansFile))
+	if err != nil {
+		return g, fmt.Errorf("read the generator's fans: %w", err)
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	header, err := r.Read()
+	if err != nil {
+		return g, fmt.Errorf("read %s: %w", f.Name(), err)
+	}
+	first, err := r.Read()
+	if err != nil {
+		return g, fmt.Errorf("read %s's first fan: %w", f.Name(), err)
+	}
+	if strings.Join(header, ",") != "user_id,email,cookie" || len(first) != 3 {
+		return g, fmt.Errorf("%s: want the columns user_id,email,cookie, got %v", f.Name(), header)
+	}
+	return generated{eventID: m.BigEvent.EventID, cookieName: m.SessionCookie, email: first[1], cookie: first[2]}, nil
+}
+
 // step prints a passed step.
 func step(what string) {
 	fmt.Println("ok  ", what)
@@ -210,7 +285,7 @@ func onSaleTickets(ctx context.Context, c *client, base string, eventID int64, n
 		}
 	}
 	if len(ids) < n {
-		return nil, fmt.Errorf("event %d has %d tickets on sale among its first 100, want %d (wipe the stack and start it again: down -v, up)", eventID, len(ids), n)
+		return nil, fmt.Errorf("event %d has %d tickets on sale among its first 100, want %d (wipe the stack, start it again and generate: down -v, up, go run ./loadtest/gen)", eventID, len(ids), n)
 	}
 	return ids, nil
 }

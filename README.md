@@ -98,11 +98,14 @@ On Linux, set `METRICS_ADDR=0.0.0.0` and `FAKEPAY_METRICS_ADDR=0.0.0.0`: a conta
 A second copy of the system in Docker, for the k6 load tests (Phase 2 step 4, [docs/api-design.md](docs/api-design.md) 7.5): two API servers, the worker and fakepay, on a Postgres and two Redis servers of their own. It is a compose project of its own (`loadtest/compose.yaml`), so its commands never touch the development containers or their data. Its settings are in `loadtest/loadtest.env`, whose secrets are public and for this local stack only.
 
 ```sh
-docker compose -f loadtest/compose.yaml up -d --build --wait   # build the image, migrate, seed, start (about 30 s; the first build takes a few minutes)
+docker compose -f loadtest/compose.yaml up -d --build --wait   # build the image, migrate, start (about 30 s; the first build takes a few minutes)
+go run ./loadtest/gen                                          # the load data and the fans' sessions (about 20 s)
 go run ./loadtest/smoke                                        # both servers ready, one purchase through each, no ERROR logged
 docker compose -f loadtest/compose.yaml stop                   # pause, keeping the data
 docker compose -f loadtest/compose.yaml down -v                # wipe: every container and all its data
 ```
+
+The generator (`loadtest/gen`) fills the empty database: a 50,000-seat stadium with two events on it, the big event (a ticket for every seat, four price tiers, on sale since the day before) and the rush (300 tickets, high demand), and 10,000 fans (`fan-000001@loadtest.invalid` and on), each logged in already. It writes `loadtest/out/fans.csv` (each fan's session cookie) and `loadtest/out/manifest.json` (the IDs, counts and the fans' shared password), which git ignores. It writes only to the stack's Postgres, which is started with the setting `ticketsmaster.purpose=loadtest`, and only once per fresh stack: to generate again, wipe and start again. `go run ./loadtest/gen -h` lists the sizes it takes.
 
 The API servers are on <http://localhost:8181> and <http://localhost:8182>, fakepay on 8190, Postgres on 5435 (`loadtest`/`loadtest`), all on 127.0.0.1. To see the stack in Grafana, point Prometheus at it: `PROMETHEUS_CONFIG=prometheus-loadtest.yml docker compose --profile observability up -d prometheus` (unset the variable and run the same command to go back). The image is about 150 MB; the build cache takes about 2 GB more, which `docker builder prune` frees.
 
@@ -157,6 +160,6 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ## Roadmap
 
 1. **Phase 1:** the core loop and the organizer side (above).
-2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing, dashboards and alerts (done), a k6 load test proving no seat is sold twice across two API servers (its Docker stack built), then tuning by the numbers.
+2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing, dashboards and alerts (done), a k6 load test proving no seat is sold twice across two API servers (its Docker stack and load data built), then tuning by the numbers.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

@@ -5,12 +5,14 @@
 # containers or their volumes:
 #
 #   docker compose -f loadtest/compose.yaml up -d --build --wait   # start
+#   go run ./loadtest/gen                                          # the data (4b)
 #   go run ./loadtest/smoke                                        # check
 #   docker compose -f loadtest/compose.yaml stop                   # pause
 #   docker compose -f loadtest/compose.yaml down -v                # wipe
 #
 # No named volumes (H5 A): `down -v` deletes every byte, and the next `up`
-# starts from the migrations and the seed. The data is on disk inside
+# starts from the migrations; the generator then writes the data, once per
+# fresh stack (G6 A). The data is on disk inside
 # Docker, not in memory, so commits cost what they would in production.
 #
 # Ports, all on 127.0.0.1: lt-api-1 8181 (metrics 9181), lt-api-2 8182
@@ -33,7 +35,7 @@ x-app: &app
   env_file: [loadtest.env]
   restart: "no"
   depends_on:
-    lt-seed:
+    lt-migrate-fakepay:
       condition: service_completed_successfully
     lt-redis:
       condition: service_healthy
@@ -56,6 +58,9 @@ x-api: &api
 services:
   lt-db:
     image: postgres:17
+    # The mark the generator looks for before it writes (G2 A): no other
+    # database has it, so it can't write to the dev one by mistake.
+    command: ["postgres", "-c", "ticketsmaster.purpose=loadtest"]
     environment:
       POSTGRES_USER: loadtest
       POSTGRES_PASSWORD: loadtest
@@ -122,19 +127,6 @@ services:
       GOOSE_DBSTRING: postgres://loadtest:loadtest@lt-db:5432/ticketing?sslmode=disable
     depends_on:
       lt-migrate:
-        condition: service_completed_successfully
-
-  # The dev seed, for 4a's smoke check (4b's data generator replaces it).
-  # Postgres's own image, for psql.
-  lt-seed:
-    image: postgres:17
-    command: ["psql", "-h", "lt-db", "-U", "loadtest", "-d", "ticketing", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/seed/dev.sql"]
-    environment:
-      PGPASSWORD: loadtest
-    volumes:
-      - ../db/seed:/seed:ro
-    depends_on:
-      lt-migrate-fakepay:
         condition: service_completed_successfully
 
   # Two API servers, the same but for their ports (H6 A).

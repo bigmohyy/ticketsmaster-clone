@@ -1767,6 +1767,29 @@ Build order: **4a** the image and the stack, **4b** the generator, **4c** the ru
 - **The build:** `golang:1.27.5-alpine` with `git` (smaller to download than the Debian one, for the disk); goose `v3.29.0` (go.mod's) built without the other databases' drivers; `core.autocrlf true` in the build stage, since the context comes from a Windows working tree with CRLF endings (without it every file looks changed and the stamp reads `-dirty`); the image built by `lt-migrate` only, the other services `pull_policy: never`.
 - **Three one-shot services** (`lt-migrate`, `lt-migrate-fakepay`, `lt-seed`): the image has no shell to chain the commands; the seed runs in Postgres's own image, for `psql`.
 
+### Build step 4b: the generator (agreed 2026-12-31, G1-G8 all A)
+
+| # | Decision |
+|---|---|
+| G1 (A) | A Go program, `loadtest/gen`, run from this machine (`go run ./loadtest/gen`) against the stack's Postgres on 127.0.0.1:5435; its files go to `loadtest/out/` (ignored by git), which k6's container will mount. No load-test code in the image. |
+| G2 (A) | The stack's Postgres starts with the setting `ticketsmaster.purpose=loadtest`; the generator refuses to write to a database without it. It guards against mistakes (the dev database's URL), not against someone setting it on purpose. |
+| G3 (A) | Sessions made by `auth.Sessions.Create`, the code a login runs, signed with the stack's `SESSION_TOKEN_SECRET` (read from `loadtest.env` by `config.Load`, as the API servers read it); one shared password, hashed once by the API's argon2 hasher, so the login scenario logs in for real. |
+| G4 (A) | One stadium layout of 50,000 seats (50 sections of 40 rows of 25) and two events on it: the big event, a ticket for every seat in four price tiers (buying under load, browsing), and the rush event, 300 tickets, high demand (the rush). Sizes by flags. |
+| G5 (A) | The dev seed leaves the stack (`lt-seed` removed); the smoke check buys from the generated big event. |
+| G6 (A) | One generation per fresh stack: the generator refuses a database that has events or users. No reset mode until a run shows it is needed. |
+| G7 (A) | `loadtest/out/fans.csv` (user_id,email,cookie) and `loadtest/out/manifest.json` (the IDs, counts, the password, when the sessions expire). Everything but IDs and tokens is the same at each generation. |
+| G8 (A) | 10,000 fans by default (`fan-000001@loadtest.invalid` and on), so each scenario gets fans of its own; the API's session lifetimes (7 days idle, 30 days absolute). |
+
+**Built (2026-12-31).** `loadtest/gen` (plan.go: the sizes and the tiers; write.go: the guard and the catalog; fans.go: the fans and their sessions; verify.go: the self-check; output.go: the files), `lt-db`'s setting and `lt-seed`'s removal in `loadtest/compose.yaml`, the smoke check reading the manifest, `loadtest/out/` in `.gitignore` and `.dockerignore`. Measured on this machine: about 20 s for the defaults (the catalog 3-4 s, the 10,000 sessions 13-16 s, `ANALYZE` and the checks under 1 s); the API then shows 50 sections, 50,000 tickets on sale at four prices for the big event, and 300 in one section for the rush.
+
+*Claude's calls (for review):*
+- **The big event's sale opened a day before the generation**, the rush event's a minute before. A sale window that opened less than `HOLD_RUSH_PERIOD` ago (1 h by default) puts an event in its rush period, so with both opening at the generation the big event gave rush holds (300 s) for the first hour: its buying-under-load runs would have depended on how soon they followed the generation. A day is past the period's maximum (24 h); the rush event is high demand, so always in its rush period. Each event's `sale_opens_at` is in the manifest.
+- **The tiers:** Premium (vip, $250, the first 10% of sections), Lower Level ($150), Mezzanine ($90), Upper Level ($50), 30% each, boundaries rounded; a tier left with no section is dropped (fewer than four sections). Seat ratings fall from 5 in the front rows to 1 at the back. The rush event: one release, $120, the first 300 seats in seat order (section 1).
+- **No random seed:** nothing is random but the tokens (G7 asked for a fixed seed; with no random choices, none is needed).
+- **The data in one transaction**, seats and tickets by `INSERT ... SELECT generate_series`; the fans by `COPY`; then 8 sessions at a time (one connection each, the pool has 10); then `ANALYZE`, so the first queries under load are planned on real row counts; then the self-check (seat and ticket counts, every ticket available and in its event's layout, every release open now, one session per fan).
+- **The files:** the folder's old files are removed once the guard has passed (a refused run leaves a previous generation's files alone), each file written through a temporary one, the manifest last, so a manifest means both are complete.
+- **Its tests:** the sizes and the tiers (every count from 1 to 1,000 covered without gaps); the files; and `TestGenerate` on a database of its own (created on `DATABASE_URL`'s server, migrated, dropped): refused before the schema, refused without the setting (here given in the connection's options), a small generation whose every cookie `auth.Sessions.Lookup` accepts for its fan and whose password matches the stored hash, then refused a second time. Two mutations of the guard (no setting check, no data check) make it fail.
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

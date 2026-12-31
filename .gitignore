@@ -2,3 +2,4 @@
 *.exe
 CLAUDE.md
 docs/guide/
+loadtest/out/

@@ -120,12 +120,28 @@ jobs:
               --entrypoint promtool prom/prometheus:v3.17.0 "$@"
           }
           promtool check config prometheus.yml
+          promtool check config prometheus-loadtest.yml
           promtool test rules alerts_test.yml
           docker compose config -q
           docker compose --profile observability config -q
+          docker compose -f loadtest/compose.yaml config -q
           for f in observability/grafana/dashboards/*.json; do
             jq -e '.uid and .title and (.panels | length > 0)' "$f" >/dev/null || { echo "$f: not a dashboard"; exit 1; }
           done
+
+      # The image the load-test stack runs (Phase 2 step 4a, H10 A): built,
+      # not pushed anywhere, so a broken Dockerfile fails CI. Its version
+      # stamp must be this commit, clean (H3 A: .git is in the context).
+      - name: Docker image
+        run: |
+          docker build -t ticketsmaster:ci .
+          id=$(docker create ticketsmaster:ci)
+          docker cp "$id:/app/api" /tmp/api
+          docker rm "$id" >/dev/null
+          go version -m /tmp/api | grep -E 'vcs\.(revision|modified)'
+          go version -m /tmp/api | grep -q "vcs.revision=$GITHUB_SHA" || { echo "the image's version is not $GITHUB_SHA"; exit 1; }
+          go version -m /tmp/api | grep -q 'vcs.modified=false' || { echo "the image's version is -dirty: a tracked file is in .dockerignore?"; exit 1; }
+          echo "::notice title=Docker image::$(docker images ticketsmaster:ci --format '{{.Size}}')"
 
   # The full suite (C2): Postgres and both Redis servers, then every test
   # under the race detector. The services come from docker-compose.yml, the

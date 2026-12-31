@@ -1,0 +1,17 @@
+# What `docker build` leaves out of the build context (Dockerfile).
+#
+# Only files git doesn't track belong here: the build stamps the version
+# from .git (H3 A), and a tracked file left out would look deleted, so the
+# version would read "-dirty".
+
+# Secrets and local settings: never in an image.
+.env
+.env.*
+!.env.example
+.claude/scheduled_tasks.lock
+.claude/settings.local.json
+
+# Local notes, not part of the repository.
+CLAUDE.md
+docs/guide/
+.github/modernize/

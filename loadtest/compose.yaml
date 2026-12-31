@@ -1,0 +1,200 @@
+# The load-test stack (docs/api-design.md 7.5, Phase 2 step 4a): two API
+# servers, the worker and fakepay, on Postgres and two Redis servers of
+# their own. A compose project of its own ("ticketsmaster-loadtest"), apart
+# from the dev one, so its commands can never stop or delete the dev
+# containers or their volumes:
+#
+#   docker compose -f loadtest/compose.yaml up -d --build --wait   # start
+#   go run ./loadtest/smoke                                        # check
+#   docker compose -f loadtest/compose.yaml stop                   # pause
+#   docker compose -f loadtest/compose.yaml down -v                # wipe
+#
+# No named volumes (H5 A): `down -v` deletes every byte, and the next `up`
+# starts from the migrations and the seed. The data is on disk inside
+# Docker, not in memory, so commits cost what they would in production.
+#
+# Ports, all on 127.0.0.1: lt-api-1 8181 (metrics 9181), lt-api-2 8182
+# (9182), lt-worker metrics 9183, lt-fakepay 8190 (9184), the Redis
+# exporters 9185 (cache) and 9186 (limits), Postgres 5435, Redis 6381
+# (cache) and 6382 (limits). Prometheus (the dev compose file's
+# observability profile, with PROMETHEUS_CONFIG=prometheus-loadtest.yml)
+# scrapes the metrics ports through host.docker.internal (H9 A).
+#
+# CPU and memory are capped per container (H8 A), about 10 of the
+# machine's 12 CPUs, so runs repeat and k6 can't starve what it measures.
+
+name: ticketsmaster-loadtest
+
+# The one image (H1 A), built once from the repository's Dockerfile (by
+# lt-migrate, below); every program's service starts from it.
+x-app: &app
+  image: ticketsmaster:loadtest
+  pull_policy: never
+  env_file: [loadtest.env]
+  restart: "no"
+  depends_on:
+    lt-seed:
+      condition: service_completed_successfully
+    lt-redis:
+      condition: service_healthy
+    lt-redis-limits:
+      condition: service_healthy
+
+# The API's health check: /readyz pings Postgres and both Redis servers.
+x-api: &api
+  <<: *app
+  command: ["/app/api"]
+  cpus: 2
+  mem_limit: 512m
+  healthcheck:
+    test: ["CMD", "/app/healthcheck", "http://127.0.0.1:8081/readyz"]
+    interval: 5s
+    timeout: 4s
+    retries: 3
+    start_period: 30s
+
+services:
+  lt-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: loadtest
+      POSTGRES_PASSWORD: loadtest
+      POSTGRES_DB: ticketing
+    ports:
+      - "127.0.0.1:5435:5432"
+    cpus: 3
+    mem_limit: 1g
+    # Postgres's defaults until step 5 measures and tunes.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "loadtest", "-d", "ticketing"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # The cache: as the dev one (../docker-compose.yml), no persistence, LFU.
+  lt-redis:
+    image: redis:7.4-alpine
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 128mb, --maxmemory-policy, allkeys-lfu]
+    ports:
+      - "127.0.0.1:6381:6379"
+    cpus: 1
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # The rate limit store: as the dev one, noeviction, AOF every second.
+  lt-redis-limits:
+    image: redis:7.4-alpine
+    command: [redis-server, --save, "", --appendonly, "yes", --appendfsync, everysec, --maxmemory, 512mb, --maxmemory-policy, noeviction]
+    ports:
+      - "127.0.0.1:6382:6379"
+    cpus: 1
+    mem_limit: 640m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # The migrations, ours then fakepay's (H4 A), each a one-shot run of
+  # goose; the image has no shell to chain them.
+  lt-migrate:
+    image: ticketsmaster:loadtest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["/app/goose", "-dir", "/app/db/migrations", "up"]
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://loadtest:loadtest@lt-db:5432/ticketing?sslmode=disable
+    depends_on:
+      lt-db:
+        condition: service_healthy
+  lt-migrate-fakepay:
+    image: ticketsmaster:loadtest
+    pull_policy: never
+    command: ["/app/goose", "-dir", "/app/db/fakepay/migrations", "-table", "fakepay_goose_db_version", "up"]
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://loadtest:loadtest@lt-db:5432/ticketing?sslmode=disable
+    depends_on:
+      lt-migrate:
+        condition: service_completed_successfully
+
+  # The dev seed, for 4a's smoke check (4b's data generator replaces it).
+  # Postgres's own image, for psql.
+  lt-seed:
+    image: postgres:17
+    command: ["psql", "-h", "lt-db", "-U", "loadtest", "-d", "ticketing", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/seed/dev.sql"]
+    environment:
+      PGPASSWORD: loadtest
+    volumes:
+      - ../db/seed:/seed:ro
+    depends_on:
+      lt-migrate-fakepay:
+        condition: service_completed_successfully
+
+  # Two API servers, the same but for their ports (H6 A).
+  lt-api-1:
+    <<: *api
+    ports:
+      - "127.0.0.1:8181:8081"
+      - "127.0.0.1:9181:9091"
+  lt-api-2:
+    <<: *api
+    ports:
+      - "127.0.0.1:8182:8081"
+      - "127.0.0.1:9182:9091"
+
+  lt-worker:
+    <<: *app
+    command: ["/app/worker"]
+    cpus: 1
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:9183:9092"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://127.0.0.1:9092/metrics"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+
+  lt-fakepay:
+    <<: *app
+    command: ["/app/fakepay"]
+    cpus: 1
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:8190:8090"
+      - "127.0.0.1:9184:9093"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://127.0.0.1:8090/readyz"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+
+  # One exporter per Redis, as in the dev observability profile, for the
+  # dashboards and the redis-limits memory alert.
+  lt-redis-exporter-cache:
+    image: oliver006/redis_exporter:v1.100.0
+    environment:
+      REDIS_ADDR: redis://lt-redis:6379
+    ports:
+      - "127.0.0.1:9185:9121"
+    cpus: 0.25
+    mem_limit: 64m
+    depends_on: [lt-redis]
+  lt-redis-exporter-limits:
+    image: oliver006/redis_exporter:v1.100.0
+    environment:
+      REDIS_ADDR: redis://lt-redis-limits:6379
+    ports:
+      - "127.0.0.1:9186:9121"
+    cpus: 0.25
+    mem_limit: 64m
+    depends_on: [lt-redis-limits]

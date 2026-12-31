@@ -93,6 +93,19 @@ Then set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` in `.env` and start
 
 On Linux, set `METRICS_ADDR=0.0.0.0` and `FAKEPAY_METRICS_ADDR=0.0.0.0`: a container there can't reach the host's 127.0.0.1.
 
+## Load-test stack
+
+A second copy of the system in Docker, for the k6 load tests (Phase 2 step 4, [docs/api-design.md](docs/api-design.md) 7.5): two API servers, the worker and fakepay, on a Postgres and two Redis servers of their own. It is a compose project of its own (`loadtest/compose.yaml`), so its commands never touch the development containers or their data. Its settings are in `loadtest/loadtest.env`, whose secrets are public and for this local stack only.
+
+```sh
+docker compose -f loadtest/compose.yaml up -d --build --wait   # build the image, migrate, seed, start (about 30 s; the first build takes a few minutes)
+go run ./loadtest/smoke                                        # both servers ready, one purchase through each, no ERROR logged
+docker compose -f loadtest/compose.yaml stop                   # pause, keeping the data
+docker compose -f loadtest/compose.yaml down -v                # wipe: every container and all its data
+```
+
+The API servers are on <http://localhost:8181> and <http://localhost:8182>, fakepay on 8190, Postgres on 5435 (`loadtest`/`loadtest`), all on 127.0.0.1. To see the stack in Grafana, point Prometheus at it: `PROMETHEUS_CONFIG=prometheus-loadtest.yml docker compose --profile observability up -d prometheus` (unset the variable and run the same command to go back). The image is about 150 MB; the build cache takes about 2 GB more, which `docker builder prune` frees.
+
 ## Tests
 
 ```sh
@@ -144,6 +157,6 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ## Roadmap
 
 1. **Phase 1:** the core loop and the organizer side (above).
-2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing, dashboards and alerts (done), a k6 load test proving no seat is sold twice across two API servers, then tuning by the numbers.
+2. **Phase 2** (in progress): CI (done), end-to-end tests of the real servers (done), metrics, tracing, dashboards and alerts (done), a k6 load test proving no seat is sold twice across two API servers (its Docker stack built), then tuning by the numbers.
 3. **Phase 3:** search, categories, artist and venue pages, trending events.
 4. **Phase 4:** transfers, resale, a waiting room.

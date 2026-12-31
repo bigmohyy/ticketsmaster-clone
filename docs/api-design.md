@@ -1661,7 +1661,7 @@ What was built:
 - **The extractor and the reader:** an expression with a `__name__` matcher or a `#` comment is refused (`TestObservabilityExprsRefusesWhatItCantRead`), as is a rule whose first key isn't `alert`, other spacing or a flow map. The served set counts a summary's `_count` and `_sum`. The test reads the programs until they serve every name (10 s at most), since some of the worker's families appear only after a job's first run. File errors are wrapped.
 - **The runbook:** the given-up refund's write uses a literal ID and is guarded (`refund_failed_at IS NOT NULL AND payment_status IN ('succeeded', 'failed')`, expecting `UPDATE 1`), after confirming at the provider that nothing was refunded. It now says Prometheus must be restarted after a rule change, names a large backlog as a cause of `CheckoutTotalsReadFailing`, and includes panics under `WorkerJobFailing`.
 
-Next: end-to-end test group 7 (failure modes, 7.4), then step 4 (k6).
+Next: end-to-end test group 7 (failure modes, 7.4), then step 4 (k6, 7.5).
 
 ## 7.4 End-to-end group 7: failure modes (agreed 2026-12-29)
 
@@ -1724,6 +1724,48 @@ Order: 1, 3, 5, 8, 9 first, then 6, 10, 12, 14, then the rest.
 - **(a) Ping every connection before use** (`ShouldPing` always true): no request fails on a killed connection; a round trip more per request (about 0.1-0.3 ms on the same machine, a network round trip in a deploy), on every request, for an event that happens at a restart or failover.
 - **(b) A shorter idle time** (`MaxConnIdleTime`): doesn't help; the failing connections are the ones used in the last second, never idle long.
 - **(c) Accept the default** (recommended): at most one 500 per connection used in the second before Postgres went away (at most `DB_MAX_CONNS`), after an event where requests fail anyway; a failed write is a rolled-back transaction, so the fan's retry is safe. A retry of a failed query inside the API would be the next step if k6 (step 4) or a deploy shows more.
+
+## 7.5 Step 4: k6 load tests (agreed 2026-12-30)
+
+What step 4 must prove (P1): **no seat is ever sold twice**, even with two API servers on one database, and **payments stay idempotent under load** (one order per payment, whatever the retries, duplicates and double taps). Measuring and tuning speed is step 5.
+
+| # | Decision |
+|---|---|
+| K1 (A) | Everything runs in Docker: one image (4a), two API containers, the worker, fakepay, k6 in a container too. |
+| K2 (A) | k6 alternates between the two API servers' URLs itself; no load balancer. A fan's cookie works on both. |
+| K3 (A) | A generator writes the load data (one big on-sale event, e.g. a 50,000-seat stadium) straight into a throwaway database. |
+| K4 (A) | The generator creates the fans and their sessions directly, with the auth package's token code, and writes the cookies to a file k6 reads; refused on any database but a throwaway one. Login under load gets a small scenario of its own. |
+| K5 (A) | Scenarios: the on-sale rush (2,000 fans, a few hundred seats, both servers); buying under load with fakepay's knobs (webhooks twice, failed first deliveries, double taps on Pay); browsing (event page, sections, ticket lists). |
+| K6 (A) | After every run a SQL check must find zero problems (a ticket in two holds or sold twice, a payment with two orders, money that doesn't add up); any problem fails the run. Latency and error rates are reported only, until step 5 sets limits. |
+| K7 (A) | Per-user limits stay real (each virtual user is its own fan); only the per-IP limits are raised, in the load stack's settings, documented; each server's global limit stays real. |
+| K8 (A) | Run on the owner's machine only; too heavy for CI (maybe a 30-second version nightly, later). |
+
+Build order: **4a** the image and the stack, **4b** the generator, **4c** the rush and the SQL check, **4d** payments under load, **4e** browsing, a Grafana view of a run, the docs.
+
+### Build step 4a: the image and the load-test stack (agreed 2026-12-31, H1-H10 all A)
+
+| # | Decision |
+|---|---|
+| H1 (A) | One image holding every program (`api`, `worker`, `fakepay`, `orgadmin`, `goose`, `healthcheck`); each service picks its program with `command:`. Built once. |
+| H2 (A) | Distroless static, non-root: no shell, no package manager. Docker's health checks run `cmd/healthcheck URL` (exit 0 on a 2xx). |
+| H3 (A) | `.git` is in the build context, so `go build` stamps the commit as today (`buildinfo.Version`); `.dockerignore` leaves out only untracked files, or the stamp would read `-dirty`. |
+| H4 (A) | One-shot services before the programs: our migrations, fakepay's, then the dev seed (4a's smoke check buys seed tickets; 4b's generator replaces it); the programs start only after they completed. |
+| H5 (A) | Postgres and both Redis servers of its own, on ports of their own; no named volumes, so `down -v` deletes everything; data on disk inside Docker, not in memory, so commits cost what they would. Postgres's defaults until step 5. |
+| H6 (A) | `lt-api-1` and `lt-api-2`, the same service twice; fakepay's webhooks all go to `lt-api-2`, so a purchase started on `lt-api-1` completes on the other server. |
+| H7 (A) | A committed `loadtest/loadtest.env` with fixed secrets labelled load-test only (`SESSION_TOKEN_SECRET` and `RATE_LIMIT_KEY_SECRET` shared by both API servers and 4b's generator); JSON logs; `LOG_LEVEL=warn`; metrics on 0.0.0.0 inside the containers. |
+| H8 (A) | CPU and memory capped per container: each API 2 CPUs and 512 MB, Postgres 3 CPUs and 1 GB, the worker, fakepay and each Redis 1 CPU; about 10 of the machine's 12 CPUs. |
+| H9 (A) | A second Prometheus config, `prometheus-loadtest.yml`, chosen by `PROMETHEUS_CONFIG`, with the dev job names, so the alert rules and dashboards work unchanged (the API servers are two targets of the `api` job, labelled `server`). |
+| H10 (A) | CI's checks job builds the image (not pushed) and checks its stamp is the commit, clean; the stack and its smoke check run locally. |
+
+**Built (2026-12-31).** `Dockerfile`, `.dockerignore`, `cmd/healthcheck`, `loadtest/compose.yaml`, `loadtest/loadtest.env`, `loadtest/smoke` (the smoke check), `observability/prometheus/prometheus-loadtest.yml`, the CI step. Measured on this machine: the image is 154 MB; the first build took 4 min 39 s (later builds reuse the module and build caches); the stack is up and healthy in 27-32 s; idle, its containers use about 180 MB; the build cache is about 1.8 GB (`docker builder prune` frees it).
+
+*Claude's calls (for review):*
+- **A compose project of its own, not a profile of the dev file.** `docker compose --profile loadtest down -v` on the dev file would also stop and remove the dev containers (services without a profile are always active) and, with `-v`, the `pgdata` volume. `loadtest/compose.yaml` (`name: ticketsmaster-loadtest`) has its own network, and none of its commands can reach the dev containers or volumes. So H9's Prometheus scrapes it through the ports it publishes on 127.0.0.1, via `host.docker.internal`, as it scrapes the dev programs; every target was checked up from a throwaway Prometheus.
+- **`ENV=test`, not `development`:** `development` means text logs and Debug by default; `test` gives JSON logs and is not production (which refuses to start without Turnstile). Nothing else reads `ENV=test`.
+- **The smoke check is a Go program** (`go run ./loadtest/smoke`), not a PowerShell script: the session cookie is Secure, and Windows PowerShell doesn't send a Secure cookie back over plain http. It checks: both `/readyz`; a fan signed up on `lt-api-1` accepted by `lt-api-2`; one purchase through each server; both orders; both webhooks processed on `lt-api-2` and none on `lt-api-1` (from their metrics); no `"level":"ERROR"` in the stack's logs since it started. Checked to fail when `lt-api-2` has another session secret, and when fakepay's webhooks go to `lt-api-1`. Each run buys two of the seed match's tickets: about ten runs per stack, then `down -v`.
+- **Metrics ports published on 127.0.0.1** (9181-9186), for Prometheus and the smoke check's webhook count.
+- **The build:** `golang:1.27.5-alpine` with `git` (smaller to download than the Debian one, for the disk); goose `v3.29.0` (go.mod's) built without the other databases' drivers; `core.autocrlf true` in the build stage, since the context comes from a Windows working tree with CRLF endings (without it every file looks changed and the stamp reads `-dirty`); the image built by `lt-migrate` only, the other services `pull_policy: never`.
+- **Three one-shot services** (`lt-migrate`, `lt-migrate-fakepay`, `lt-seed`): the image has no shell to chain the commands; the seed runs in Postgres's own image, for `psql`.
 
 # Decided: seat map and availability (2026-11-19)
 

@@ -1,0 +1,42 @@
+# Prometheus for the load-test stack (loadtest/compose.yaml, docs/api-design.md
+# 7.5, H9 A). Chosen instead of prometheus.yml by PROMETHEUS_CONFIG:
+#
+#   $env:PROMETHEUS_CONFIG="prometheus-loadtest.yml"
+#   docker compose --profile observability up -d prometheus
+#
+# (and back to the dev programs: Remove-Item Env:PROMETHEUS_CONFIG, then the
+# same `up -d prometheus`). The stack is a compose project of its own, on a
+# network of its own, so Prometheus reaches it through the ports it
+# publishes on this machine, as it reaches the dev programs (prometheus.yml).
+#
+# The job names are the dev ones, so the alert rules and the dashboards work
+# unchanged; the two API servers are two targets of the one api job.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["host.docker.internal:9181"]
+        labels: {server: lt-api-1}
+      - targets: ["host.docker.internal:9182"]
+        labels: {server: lt-api-2}
+  - job_name: worker
+    static_configs:
+      - targets: ["host.docker.internal:9183"]
+  - job_name: fakepay
+    static_configs:
+      - targets: ["host.docker.internal:9184"]
+  - job_name: redis-cache
+    static_configs:
+      - targets: ["host.docker.internal:9185"]
+  - job_name: redis-limits
+    static_configs:
+      - targets: ["host.docker.internal:9186"]
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

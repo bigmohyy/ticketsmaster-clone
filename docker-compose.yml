@@ -78,11 +78,13 @@ services:
   # Prometheus (http://localhost:9090): scrapes the three programs, which
   # run on this machine (go run), through host.docker.internal, and the two
   # Redis exporters; evaluates the alert rules. 7 days kept in a volume.
+  # PROMETHEUS_CONFIG=prometheus-loadtest.yml scrapes the load-test stack
+  # instead (loadtest/compose.yaml, docs/api-design.md 7.5, H9 A).
   prometheus:
     image: prom/prometheus:v3.17.0
     profiles: [observability]
     command:
-      - --config.file=/etc/prometheus/prometheus.yml
+      - --config.file=/etc/prometheus/${PROMETHEUS_CONFIG:-prometheus.yml}
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
     volumes:

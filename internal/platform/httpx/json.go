@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -76,6 +77,17 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 	_, _ = w.Write(buf.Bytes())
 }
 
+// cutShort reports whether err is how a call cut short by its context
+// reports itself: the context's own error, or the network's timeout that
+// pgx returns when the cut lands mid-write or mid-read (see WriteError).
+func cutShort(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // WriteError sends err as an error response.
 //
 // Application errors (apperr) are sent with their status, code and message.
@@ -94,11 +106,22 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, data any) {
 //   - context.Canceled: the client went away. Nobody will read the answer;
 //     it is sent with status 499 so the request log shows what happened.
 //
+// A call the request's context cut short doesn't always say so: when the
+// cut lands while pgx is writing a query or reading its answer, pgx returns
+// the network's own "i/o timeout" (a net.Error whose Timeout() is true;
+// jobs.CancellationError handles the same for the worker). Such an error
+// counts as the request's deadline, or the client going away, but only
+// when the request's context says that is what happened (cutShort): a
+// network timeout on a request still in time is a failing dependency, as
+// above (found in the load tests of 2027-01-01, step 4c: a rush's requests
+// answered 500 instead of 503).
+//
 // Anything else is unexpected: it is logged in full as an error, and the
 // client only gets a generic message, so internal details never leak.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	reqErr := r.Context().Err()
 	switch {
-	case errors.Is(err, context.DeadlineExceeded) && errors.Is(r.Context().Err(), context.DeadlineExceeded):
+	case errors.Is(reqErr, context.DeadlineExceeded) && cutShort(err):
 		slog.WarnContext(r.Context(), "request timed out",
 			"error", err, "method", r.Method, "path", r.URL.Path)
 		writeErrorDetail(w, r, http.StatusServiceUnavailable, ErrorDetail{
@@ -106,7 +129,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			Message: "The request took too long. Please try again.",
 		})
 		return
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) || (errors.Is(reqErr, context.Canceled) && cutShort(err)):
 		slog.InfoContext(r.Context(), "client went away",
 			"method", r.Method, "path", r.URL.Path)
 		writeErrorDetail(w, r, StatusClientClosedRequest, ErrorDetail{

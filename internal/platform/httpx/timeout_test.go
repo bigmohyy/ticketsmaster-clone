@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -61,9 +63,31 @@ func TestTimeoutAnswers503(t *testing.T) {
 	assertErrorCode(t, rec, "timeout")
 }
 
+// errPgxWriteTimeout and errPgxReadTimeout have the shape of pgx's errors when a
+// context cuts a query short while it is written or its answer read: the
+// network's i/o timeout, wrapped ("write failed: write tcp ...: i/o
+// timeout", "timeout: read tcp ...: i/o timeout"), then by our repositories.
+var (
+	errPgxWriteTimeout = fmt.Errorf("list buyable tickets of event 2: %w",
+		wrapped{"write failed", &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}})
+	errPgxReadTimeout = fmt.Errorf("list buyable tickets of event 2: %w",
+		wrapped{"timeout", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}})
+)
+
+// wrapped is an error wrapping another, as pgx's writeError and errTimeout.
+type wrapped struct {
+	prefix string
+	err    error
+}
+
+func (w wrapped) Error() string { return w.prefix + ": " + w.err.Error() }
+func (w wrapped) Unwrap() error { return w.err }
+
 func TestWriteErrorContextErrors(t *testing.T) {
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
 	tests := map[string]struct {
 		err        error
 		reqCtx     context.Context
@@ -77,6 +101,14 @@ func TestWriteErrorContextErrors(t *testing.T) {
 		// dependency, not a slow request.
 		"another deadline": {fmt.Errorf("connect: %w", context.DeadlineExceeded), context.Background(), http.StatusInternalServerError, "internal_error", "ERROR"},
 		"client gone":      {fmt.Errorf("query: %w", context.Canceled), context.Background(), StatusClientClosedRequest, "client_closed_request", "INFO"},
+		// The request's deadline cut pgx short mid-write or mid-read: pgx
+		// returns the network's timeout, in these two shapes (seen in the
+		// load tests of 2027-01-01), not context.DeadlineExceeded.
+		"the request's deadline, mid-write":  {errPgxWriteTimeout, expired, http.StatusServiceUnavailable, "timeout", "WARN"},
+		"the request's deadline, mid-read":   {errPgxReadTimeout, expired, http.StatusServiceUnavailable, "timeout", "WARN"},
+		"the client gone, mid-write":         {errPgxWriteTimeout, cancelled, StatusClientClosedRequest, "client_closed_request", "INFO"},
+		"a network timeout, request in time": {errPgxWriteTimeout, context.Background(), http.StatusInternalServerError, "internal_error", "ERROR"},
+		"another error after the deadline":   {errors.New("syntax error"), expired, http.StatusInternalServerError, "internal_error", "ERROR"},
 		// A shared load past its own limit (catalog.EventMicroCache): the
 		// error says so, so it is a 503 timeout at WARN, not a failing
 		// dependency (decided 2026-11-27, after review).

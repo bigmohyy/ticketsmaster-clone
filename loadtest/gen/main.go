@@ -35,7 +35,7 @@ import (
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
-	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
+	"github.com/bigmohyy/ticketsmaster-clone/loadtest/internal/stack"
 )
 
 // settings are the flags.
@@ -54,7 +54,7 @@ const defaultPassword = "load test fan passphrase"
 func main() {
 	s := settings{sizes: defaultSizes}
 	envFile := flag.String("env", "loadtest/loadtest.env", "the stack's settings, for SESSION_TOKEN_SECRET and the session lifetimes")
-	flag.StringVar(&s.dbURL, "db", "postgres://loadtest:loadtest@127.0.0.1:5435/ticketing?sslmode=disable", "the stack's Postgres")
+	flag.StringVar(&s.dbURL, "db", stack.DefaultDatabaseURL, "the stack's Postgres")
 	flag.StringVar(&s.outDir, "out", "loadtest/out", "where to write fans.csv and manifest.json")
 	flag.StringVar(&s.password, "password", defaultPassword, "every fan's password")
 	flag.IntVar(&s.sizes.sections, "sections", defaultSizes.sections, "sections in the stadium")
@@ -103,16 +103,12 @@ func run(ctx context.Context, s settings, out io.Writer) error {
 		return errors.New("the stack's settings have no SESSION_TOKEN_SECRET: the API servers would each make their own")
 	}
 
-	opts := database.DefaultOptions()
-	opts.AppName = "ticketsmaster-loadgen"
-	opts.MinConns = 0
-	pool, err := database.NewPool(ctx, s.dbURL, opts)
+	pool, err := stack.Connect(ctx, s.dbURL, "ticketsmaster-loadgen")
 	if err != nil {
-		return fmt.Errorf("connect to the stack's Postgres: %w", err)
+		return err
 	}
 	defer pool.Close()
-
-	if err := checkThrowaway(ctx, pool); err != nil {
+	if err := checkFresh(ctx, pool); err != nil {
 		return err
 	}
 	if err := clearOutput(s.outDir); err != nil {

@@ -12,40 +12,10 @@ import (
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 )
 
-// purposeSetting is the Postgres setting only the load-test stack's
-// database has (G2 A): lt-db starts with -c ticketsmaster.purpose=loadtest.
-const (
-	purposeSetting = "ticketsmaster.purpose"
-	purposeValue   = "loadtest"
-)
-
-// errNotThrowaway means the database isn't one the generator may write to.
-var errNotThrowaway = errors.New("not the load-test database")
-
-// checkThrowaway refuses any database but the load-test stack's (K4, G2 A),
-// one without the schema, and one that already has data (G6 A: one
-// generation per fresh stack). It guards against mistakes, such as the dev
-// database's URL: anyone who sets the setting on purpose gets through.
-func checkThrowaway(ctx context.Context, pool *pgxpool.Pool) error {
-	var purpose *string
-	if err := pool.QueryRow(ctx, "SELECT current_setting($1, true)", purposeSetting).Scan(&purpose); err != nil {
-		return fmt.Errorf("read %s: %w", purposeSetting, err)
-	}
-	if purpose == nil || *purpose != purposeValue {
-		got := "unset"
-		if purpose != nil {
-			got = fmt.Sprintf("%q", *purpose)
-		}
-		return fmt.Errorf("%w: %s is %s, want %q (only loadtest/compose.yaml's lt-db has it); refusing to write",
-			errNotThrowaway, purposeSetting, got, purposeValue)
-	}
-	var migrated bool
-	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.events') IS NOT NULL AND to_regclass('public.sessions') IS NOT NULL").Scan(&migrated); err != nil {
-		return fmt.Errorf("look for the schema: %w", err)
-	}
-	if !migrated {
-		return errors.New("the database has no schema: the stack's migrations haven't run")
-	}
+// checkFresh refuses a database that already has data (G6 A: one
+// generation per fresh stack); stack.Connect has already refused any
+// database but the stack's.
+func checkFresh(ctx context.Context, pool *pgxpool.Pool) error {
 	var hasData bool
 	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM events) OR EXISTS (SELECT 1 FROM users)").Scan(&hasData); err != nil {
 		return fmt.Errorf("look for data: %w", err)

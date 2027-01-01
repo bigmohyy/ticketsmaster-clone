@@ -101,11 +101,15 @@ A second copy of the system in Docker, for the k6 load tests (Phase 2 step 4, [d
 docker compose -f loadtest/compose.yaml up -d --build --wait   # build the image, migrate, start (about 30 s; the first build takes a few minutes)
 go run ./loadtest/gen                                          # the load data and the fans' sessions (about 20 s)
 go run ./loadtest/smoke                                        # both servers ready, one purchase through each, no ERROR logged
+go run ./loadtest/run -fresh rush                              # wipe, start, generate, then the on-sale rush and the SQL check (about 5 minutes)
+go run ./loadtest/check                                        # the SQL check alone
 docker compose -f loadtest/compose.yaml stop                   # pause, keeping the data
 docker compose -f loadtest/compose.yaml down -v                # wipe: every container and all its data
 ```
 
 The generator (`loadtest/gen`) fills the empty database: a 50,000-seat stadium with two events on it, the big event (a ticket for every seat, four price tiers, on sale since the day before) and the rush (300 tickets, high demand), and 10,000 fans (`fan-000001@loadtest.invalid` and on), each logged in already. It writes `loadtest/out/fans.csv` (each fan's session cookie) and `loadtest/out/manifest.json` (the IDs, counts and the fans' shared password), which git ignores. It writes only to the stack's Postgres, which is started with the setting `ticketsmaster.purpose=loadtest`, and only once per fresh stack: to generate again, wipe and start again. `go run ./loadtest/gen -h` lists the sizes it takes.
+
+The rush (`go run ./loadtest/run rush`, `-fans N` for another size, 2,000 by default) starts every fan in the same second on the rush event, through both API servers: each lists the best seats, holds 1 to 4, pays through fakepay and waits for its order. k6 runs it from the stack's `lt-k6` container (`loadtest/k6/rush.js`). Then the SQL check must find nothing: no seat sold twice, no payment with two orders, nobody over a ticket limit, fakepay and the API agreeing on who paid. The report (tickets sold, fans' outcomes, answers by status, response times) and k6's summary are saved in `loadtest/out/results/`. Response times and errors never fail a run: step 5 sets limits. One rush per fresh stack, so `-fresh` wipes, starts and generates first.
 
 The API servers are on <http://localhost:8181> and <http://localhost:8182>, fakepay on 8190, Postgres on 5435 (`loadtest`/`loadtest`), all on 127.0.0.1. To see the stack in Grafana, point Prometheus at it: `PROMETHEUS_CONFIG=prometheus-loadtest.yml docker compose --profile observability up -d prometheus` (unset the variable and run the same command to go back). The image is about 150 MB; the build cache takes about 2 GB more, which `docker builder prune` frees.
 

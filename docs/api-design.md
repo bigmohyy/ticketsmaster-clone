@@ -1790,6 +1790,38 @@ Build order: **4a** the image and the stack, **4b** the generator, **4c** the ru
 - **The files:** the folder's old files are removed once the guard has passed (a refused run leaves a previous generation's files alone), each file written through a temporary one, the manifest last, so a manifest means both are complete.
 - **Its tests:** the sizes and the tiers (every count from 1 to 1,000 covered without gaps); the files; and `TestGenerate` on a database of its own (created on `DATABASE_URL`'s server, migrated, dropped): refused before the schema, refused without the setting (here given in the connection's options), a small generation whose every cookie `auth.Sessions.Lookup` accepts for its fan and whose password matches the stored hash, then refused a second time. Two mutations of the guard (no setting check, no data check) make it fail.
 
+### Build step 4c: the rush and the SQL check (agreed 2027-01-01, R1-R8 all A)
+
+| # | Decision |
+|---|---|
+| R1 (A) | k6 in the stack: `lt-k6` (`grafana/k6:2.4.0`, profile `k6`, 2 CPUs, 3 GB), scripts from `loadtest/k6`, fans from `loadtest/out`, the API servers and fakepay over the stack's network. |
+| R2 (A) | A rush fan buys for real: the event page, the ticket list, a hold of 1-4, up to 5 tries when the tickets were taken (409), then the payment, fakepay's checkout and the order; each request to the other server than the one before (K2). fakepay's knobs wait for 4d. |
+| R3 (A) | 1, 2, 3 or 4 tickets (40/30/20/10%), taken from a random point among the first 50 of `sort=best`. |
+| R4 (A) | The rush event already on sale; every virtual user prepared, then all start in the same second, once each; one rush per fresh stack. |
+| R5 (A) | Only the per-IP limits raised in `loadtest.env` (`RATE_LIMIT_ANONYMOUS`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_LOGIN`): every k6 request comes from one address. Per-user limits, each server's global limit and its in-progress cap keep their production values. |
+| R6 (A) | The SQL check, `loadtest/internal/check` (`go run ./loadtest/check`): eight rules in one snapshot, each problem listed with up to 10 examples; a test plants each problem (14 cases) and expects its rule to find it. |
+| R7 (A) | The runner, `go run ./loadtest/run [-fresh] rush`: the check before, k6, a wait until settled (no payment pending with a checkout page, fakepay's outbox empty; 2 min at most, else the run fails), the check after, the report; `-fresh` wipes, starts and generates first. |
+| R8 (A) | The report: tickets sold, fans' outcomes, answers by endpoint and status, response times (median, p95, p99, max), k6's peak memory, the check; only the check (and not settling) fails a run. |
+
+**Built (2027-01-01).** `loadtest/k6/rush.js`, `loadtest/internal/check` and `loadtest/check`, `loadtest/run` (main.go, report.go), `loadtest/internal/stack` (the stack's URL and its database check, shared by the generator, the check and the runner), `loadtest/internal/stacktest` (the tests' throwaway databases), `lt-k6` in `loadtest/compose.yaml`, the per-IP limits in `loadtest.env`. The report and k6's whole summary are saved in `loadtest/out/results/`.
+
+**Measured (2027-01-01, this machine, the production settings).** Every run below passed the SQL check: no seat sold twice, no payment with two orders, nobody over a limit, fakepay and us in agreement.
+
+| Fans | Sold | Fans with an order | What happened |
+|---|---|---|---|
+| 50 | 112 of 300 | 50 | Everyone bought; holds median 0.8 s. |
+| 500 | 299 of 300 (the last one held) | 195 | Sold out in about 90 s: 148 fans found it sold out, 155 were refused 5 times (1,601 holds refused as taken), 603 holds timed out (503); holds median 7.8 s, p95 10.3 s; k6 401 MiB. |
+| 2,000 | 0 of 300 | 0 | Both servers saturated for the whole run: of 50,512 requests in 3½ min, 15,010 succeeded; 24,575 were 429 `challenge_required` (each server's cap of 500 in progress), 10,397 were 503 (the 10 s request timeout and the pool), 105 dropped connections, 31 holds made but no payment got through before its fan gave up; k6 1.3 GiB. |
+
+During the 500-fan rush Postgres used about 335% of its 3 CPUs throughout, each API server about half of its 2: Postgres's CPU is the limit, and finding what uses it is step 5's first job (the big event's ticket list, `sort=best` over 50,000 tickets, takes 200-340 ms alone, the rush event's 15 ms). A 2,000-fan rush at these settings is a retry storm: fans pressing again every second or two keep both servers at their caps, so nearly nothing succeeds. An earlier run whose fans gave up after 5 busy answers sold 83.
+
+*Claude's calls (for review):*
+- **A busy answer isn't a try.** R2's 5 tries count holds refused as taken (409). A 429 or 503 from a server's limits, or a dropped connection, makes the fan wait for `Retry-After` (1 s without one) plus up to 1 s, and go on, for at most 3 minutes per fan ("gave up" in the report). The first version counted them as tries: the 2,000 fans then gave up within seconds, which measured the fans' impatience rather than the stack.
+- **Per-endpoint numbers through thresholds that always pass:** k6 keeps a tagged sub-metric in its summary only when a threshold names it, so the script names each endpoint × status (and each outcome) with `count>=0` / `max>=0`; none can fail. `handleSummary` writes the summary for the runner instead of k6's own text (a line per threshold).
+- **The runner refuses a touched rush event** (any hold or sale on it) and a check failing before the rush: each rush starts from a fresh generation. The k6 container gets a fixed name, so its memory is sampled (every 2 s, `docker stats`).
+- **`lt-db`'s health check over TCP** (`pg_isready -h 127.0.0.1`): on a first start the image runs a setup server on the Unix socket only, then restarts; the socket check passed during setup and `lt-migrate` once dialled in during the restart (connection refused). Found during these runs.
+- **The runs above used a second compose project** (`COMPOSE_PROJECT_NAME=ticketsmaster-loadtest-b`, with an override dropping `lt-redis-limits`' host port): the first project's `lt-redis-limits` container hung (Docker can neither stop nor remove it, and it still holds port 6382). The runner's `-fresh` runs the same commands on the first project; it works again once that container is gone (a Docker Desktop restart).
+
 # Decided: seat map and availability (2026-11-19)
 
 1. Build the whole experience in Phase 1: layout, sections summary with filters, section detail, and the ticket list with filters, sort and cursor paging.

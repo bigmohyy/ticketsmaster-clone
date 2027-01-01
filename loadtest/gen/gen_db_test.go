@@ -3,13 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"database/sql"
 	"encoding/csv"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,33 +13,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" driver, for goose
 	"github.com/joho/godotenv"
-	"github.com/pressly/goose/v3"
 
 	"github.com/bigmohyy/ticketsmaster-clone/internal/auth"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/config"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/database"
 	"github.com/bigmohyy/ticketsmaster-clone/internal/platform/ratelimit"
+	"github.com/bigmohyy/ticketsmaster-clone/loadtest/internal/stack"
+	"github.com/bigmohyy/ticketsmaster-clone/loadtest/internal/stacktest"
 )
 
-// TestGenerate runs the generator on a database of its own, created on
-// DATABASE_URL's server and dropped afterwards: refused before the schema
-// exists, refused without the load-test mark, then a small generation whose
-// files, sessions and rows are checked, then refused a second time.
+// TestGenerate runs the generator on a database of its own (stacktest):
+// refused before the schema exists, refused without the load-test mark,
+// then a small generation whose files, sessions and rows are checked, then
+// refused a second time.
 func TestGenerate(t *testing.T) {
-	adminURL := os.Getenv("DATABASE_URL")
-	if adminURL == "" {
-		t.Skip("DATABASE_URL not set")
-	}
+	db := stacktest.New(t)
+	plainURL, markedURL := db.URL, db.MarkedURL
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-
-	plainURL := throwawayDatabase(t, ctx, adminURL)
-	// The connection's own options carry the mark here; on the stack it is
-	// set on the server's command line.
-	markedURL := withQuery(t, plainURL, "options", "-c "+purposeSetting+"="+purposeValue)
 
 	env, err := godotenv.Read("../loadtest.env")
 	if err != nil {
@@ -59,12 +47,11 @@ func TestGenerate(t *testing.T) {
 	if err := run(ctx, settingsFor(markedURL, out), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "no schema") {
 		t.Fatalf("run before the migrations = %v, want the no-schema refusal", err)
 	}
-	migrate(t, ctx, plainURL, "../../db/migrations", "")
-	migrate(t, ctx, plainURL, "../../db/fakepay/migrations", "fakepay_goose_db_version")
+	db.Migrate(t)
 
 	// Without the mark (as the dev database): refused.
-	if err := run(ctx, settingsFor(plainURL, out), &bytes.Buffer{}); !errors.Is(err, errNotThrowaway) {
-		t.Fatalf("run without the mark = %v, want errNotThrowaway", err)
+	if err := run(ctx, settingsFor(plainURL, out), &bytes.Buffer{}); !errors.Is(err, stack.ErrNotLoadTest) {
+		t.Fatalf("run without the mark = %v, want stack.ErrNotLoadTest", err)
 	}
 	if _, err := os.Stat(out); err == nil {
 		t.Error("a refused run created the output folder")
@@ -164,72 +151,5 @@ func TestGenerate(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, manifestFile)); err != nil {
 		t.Errorf("a refused run removed the manifest: %v", err)
-	}
-}
-
-// throwawayDatabase creates an empty database on adminURL's server, drops
-// it when the test ends, and returns its URL.
-func throwawayDatabase(t *testing.T, ctx context.Context, adminURL string) string {
-	t.Helper()
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	name := "loadgen_test_" + hex.EncodeToString(b)
-	admin, err := pgx.Connect(ctx, adminURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
-		admin.Close(ctx)
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)"); err != nil {
-			t.Errorf("drop %s: %v", name, err)
-		}
-		admin.Close(ctx)
-	})
-	u, err := url.Parse(adminURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Path = "/" + name
-	return u.String()
-}
-
-// withQuery returns rawURL with the query parameter key set to value.
-func withQuery(t *testing.T, rawURL, key, value string) string {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	q.Set(key, value)
-	// %20, not +, for spaces: pgx reads + literally.
-	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
-	return u.String()
-}
-
-// migrate runs every migration in dir up, recorded in table (goose's
-// default when "").
-func migrate(t *testing.T, ctx context.Context, dbURL, dir, table string) {
-	t.Helper()
-	db, err := sql.Open("pgx", dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	opts := []goose.ProviderOption{goose.WithDisableGlobalRegistry(true)}
-	if table != "" {
-		opts = append(opts, goose.WithTableName(table))
-	}
-	p, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(dir), opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Up(ctx); err != nil {
-		t.Fatalf("migrate %s: %v", dir, err)
 	}
 }

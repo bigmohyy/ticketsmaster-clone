@@ -70,8 +70,11 @@ services:
     cpus: 3
     mem_limit: 1g
     # Postgres's defaults until step 5 measures and tunes.
+    # Over TCP: on a first start, the image runs a setup server on the Unix
+    # socket only, then restarts; a socket check passes during the setup and
+    # let lt-migrate dial in during the restart (connection refused).
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "loadtest", "-d", "ticketing"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "loadtest", "-d", "ticketing"]
       interval: 2s
       timeout: 2s
       retries: 30
@@ -169,6 +172,20 @@ services:
       timeout: 4s
       retries: 3
       start_period: 30s
+
+  # k6 (step 4c, R1 A): started only by the runner (go run ./loadtest/run
+  # rush), through the k6 profile, with `docker compose run`. It reaches the
+  # API servers and fakepay over the stack's network, reads its scripts from
+  # loadtest/k6 and the generated fans from loadtest/out, and writes its
+  # summary to loadtest/out/results.
+  lt-k6:
+    image: grafana/k6:2.4.0
+    profiles: [k6]
+    volumes:
+      - ./k6:/scripts:ro
+      - ./out:/out
+    cpus: 2
+    mem_limit: 3g
 
   # One exporter per Redis, as in the dev observability profile, for the
   # dashboards and the redis-limits memory alert.

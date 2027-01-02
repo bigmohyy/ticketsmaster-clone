@@ -1,0 +1,25 @@
+# The -expiry settings of the pay scenario (docs/api-design.md 7.5, step
+# 4d, P3 B), added on top of compose.yaml by the runner:
+#
+#   go run ./loadtest/run -fresh -expiry pay
+#
+# Holds, payment pages and the grace end within a run, so the late and
+# abandoned payments happen while the other fans pay: the worker expiring
+# holds and failing payments while webhooks land. Each value is within its
+# setting's bounds (internal/platform/config). Only this scenario uses it;
+# every other run keeps the production values. PAYMENT_EXPIRY_GRACE must
+# stay expiryGrace in loadtest/run/pay.go (the late fans' webhook delay).
+x-expiry: &expiry
+  HOLD_DURATION: 1m          # at least 1m
+  HOLD_DURATION_RUSH: 1m     # at most HOLD_DURATION
+  HOLD_PAYMENT_EXTENSION: 1m # at least 1m
+  HOLD_MAX_LIFETIME: 2m      # at least HOLD_DURATION and the extension
+  PAYMENT_EXPIRY_GRACE: 15s  # at most 1h
+
+services:
+  lt-api-1:
+    environment: *expiry
+  lt-api-2:
+    environment: *expiry
+  lt-worker:
+    environment: *expiry

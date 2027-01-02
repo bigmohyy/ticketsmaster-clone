@@ -32,7 +32,8 @@ INSERT INTO users (email, password_hash, first_name, last_name) VALUES
 INSERT INTO fakepay.endpoints (url, secret) VALUES ('http://api.invalid', 'secret');
 ` + sale1
 
-// sale1 is fan 1's purchase of ticket 1 (hold 1, payment 1, order 1).
+// sale1 is fan 1's purchase of ticket 1 (hold 1, payment 1, order 1, its
+// webhook delivered and stored).
 const sale1 = `
 INSERT INTO holds (user_id, event_id, hold_status, expires_at, ended_at) VALUES (1, 1, 'converted', now() + interval '5 minutes', now());
 INSERT INTO payments (user_id, hold_id, provider_id, provider_payment_id, amount, currency, payment_status, paid_at)
@@ -42,6 +43,10 @@ UPDATE tickets SET ticket_status = 'sold', owner_id = 1, barcode = 'BARCODE1' WH
 INSERT INTO ticket_orders (ticket_id, order_id, from_org_id, sale_price) VALUES (1, 1, 1, 10.00);
 INSERT INTO fakepay.sessions (id, endpoint_id, reference, amount_cents, currency, status, paid_at, expires_at)
   VALUES ('cs_1', (SELECT max(id) FROM fakepay.endpoints), 'pay_1', 1000, 'USD', 'paid', now(), now() + interval '5 minutes');
+INSERT INTO fakepay.outbox (id, endpoint_id, event_type, payload, status, session_id, deliver_until)
+  VALUES ('evt_1', (SELECT max(id) FROM fakepay.endpoints), 'payment.succeeded', '{}', 'delivered', 'cs_1', now() + interval '10 minutes');
+INSERT INTO payment_events (provider_id, provider_event_id, payment_id, event_type, outcome)
+  VALUES ((SELECT provider_id FROM payment_providers WHERE provider_name = 'fakepay'), 'evt_1', 1, 'payment.succeeded', 'applied');
 `
 
 // TestChecks plants each problem in a transaction of its own (rolled back)
@@ -112,6 +117,18 @@ func TestChecks(t *testing.T) {
 		{"a ticket in a status the check doesn't know", `
 			ALTER TABLE tickets DROP CONSTRAINT tickets_ticket_status_check;
 			UPDATE tickets SET ticket_status = 'lost' WHERE ticket_id = 6;`, 7},
+		{"a delivered webhook we never stored", `
+			INSERT INTO fakepay.outbox (id, endpoint_id, event_type, payload, status, session_id, deliver_until)
+			  VALUES ('evt_2', (SELECT max(id) FROM fakepay.endpoints), 'payment.succeeded', '{}', 'delivered', 'cs_1', now() + interval '10 minutes');`, 8},
+		{"a stored event fakepay never sent", `
+			INSERT INTO payment_events (provider_id, provider_event_id, payment_id, event_type, outcome)
+			  VALUES (1, 'evt_ghost', 1, 'payment.succeeded', 'ignored');`, 8},
+		{"a refund still owed", `
+			UPDATE payments SET refund_due_at = now() - interval '90 seconds';`, 9},
+		{"a failed payment with an order", `
+			UPDATE payments SET payment_status = 'failed';`, 10},
+		{"a converted hold without an order", `
+			INSERT INTO holds (user_id, event_id, hold_status, expires_at, ended_at) VALUES (2, 1, 'converted', now() + interval '5 minutes', now());`, 10},
 	}
 	covered := map[int]bool{}
 	for _, tt := range tests {

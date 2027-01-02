@@ -1853,6 +1853,37 @@ During the 2,000-fan rush Postgres used 300-330% of its 3 CPUs for the whole bus
 14. Query parameters are **strict** on these endpoints: a bad value **or an unknown parameter name** returns `400 invalid_query`, with `fields` naming each problem. Each parameter may appear once.
 15. A cancelled event answers `200` with nothing for sale: every section at 0, an empty ticket list. Drafts are `404 event_not_found`, as everywhere.
 
+### Build step 4d: payments under load (agreed 2027-01-02, P1 A, P2 A, P3 B, P4 A, P5 A)
+
+**Goal (K5):** paying stays correct when many fans pay at once and fakepay misbehaves: every payment ends in exactly one order, or in a refund owed and then paid, whatever the duplicates, retries and delays.
+
+| # | Decision |
+|---|---|
+| P1 (A) | The big event: each fan looks in a section of its own (fan number modulo the 50 sections), so the run measures payments, not the fight for seats (the rush covers that). |
+| P2 (A) | Behaviours by fan number, fixed shares (`(n-1) % 20`, `loadtest/run/pay.go`): normal 45%; double tap on Pay, `send_twice`, `fail_first_deliveries` 1-5, `webhook_delay_seconds` 5-15, declined then paid 10% each; the delivered event resent 5%. The same mix every run. |
+| P3 (B) | `-expiry`: the stack runs with `loadtest/compose.expiry.yaml` (`HOLD_DURATION` 1m, `HOLD_PAYMENT_EXTENSION` 1m, `HOLD_MAX_LIFETIME` 2m, `PAYMENT_EXPIRY_GRACE` 15s, each within its bounds), and two slots become *late* (pays 5 s before its page ends, the webhook 60 s later: after the worker failed the payment, so a refund is owed and the refunds job pays it back) and *abandoned* (never pays: the payment fails when its page ends). Normal 35%, late and abandoned 5% each. Every other run keeps the production values. |
+| P4 (A) | The runner compares every fan's holds, payments and orders with what its behaviour must leave (`compare`: success kinds one converted hold, one succeeded payment, one order; declined then paid also one failed payment; late one ended hold, one refunded payment with a refund owed, no order; abandoned one ended hold, one failed payment); a fan with no hold (refused as taken 5 times) is counted apart. Any fan not as expected fails the run. |
+| P5 (A) | Three rules added to the SQL check, for both scenarios: every webhook fakepay delivered is stored (once: the unique key), and nothing fakepay never sent; no refund still owed (after settling, each with its age); only a succeeded or refunded payment has an order, and every converted hold has one. |
+
+**P5 (iii) reworded (Claude's, for review):** the agreed wording, "every failed payment's hold ended or is still active, never converted", is false for *declined then paid*: the first payment fails and the hold is then converted by the second. What must hold is that a failed (or pending) payment never has an order, and that a converted hold has an order paid by one of its payments; that is the rule written.
+
+**Built (2027-01-02).** `loadtest/k6/pay.js`; `loadtest/run/pay.go` (the plan, `compare`/`tally`/`judge`, the resender, fakepay's webhook numbers) and its tests; the runner's `pay` scenario and `-expiry` (main.go: compose files per mode, `checkSettings` refusing a running stack started with the other mode's settings by compose's config hash; the settle wait also waits for refunds; 3 minutes for pay); the report's table by behaviour and webhook lines (report.go); `loadtest/compose.expiry.yaml`; the three check rules with five planted cases (5 of 5 mutations caught).
+
+**Measured (2027-01-02, this machine, 500 fans).** Both runs passed: every fan as its behaviour must leave it, all 11 SQL rules, no ERROR logged.
+
+| Run | k6 | Sold | Orders | What happened |
+|---|---|---|---|---|
+| `pay` (production settings) | 1 min 9 s | 1,000 tickets | 500 | Every double tap got one payment (one 201, one 200, the same ID) and one of its two completes a 409; fakepay delivered 550 events in 625 successful attempts (50 second copies, 25 resends) plus the 150 simulated failures; all stored once. Section reads 5.8 s median (k6), holds 1.6 s; 17 holds dropped (EOF), retried. |
+| `-expiry pay` | 2 min 38 s | 875 tickets | 450 | The same, plus 25 late payments refunded (the worker failed each after the grace, the late success became a refund owed, the refunds job paid it back) and 25 abandoned (failed, holds expired); 575 events delivered (25 refunds, 25 expiries). No dropped connection. |
+
+**fakepay's endpoint was never close to being disabled** (the owner asked for it to be reported, not worked around, if it happened): no delivery got a 429 `webhook_busy` or any other refusal; the only failed attempts were the 150 simulated ones. `WEBHOOK_MAX_CONCURRENT` 3 was enough for 500 fans paying within a minute.
+
+**Seen, for step 5:**
+- **Section detail is the heavy read under load:** 1,000 seats per section, 500 fans reading 50 sections at once from a cold cache: 3.4-4.4 s on average by the servers' own metrics (most between 2.5 and 10 s). Each cache miss loads the section from Postgres; there is no shared load (singleflight) for it, unlike the event page's micro-cache.
+- **17 connections dropped before a request was read** (first run only): k6 saw EOF (16) and one reset on `POST /holds`; neither API logged a request, both kernels report no listen overflow, and `TCPAbortOnClose` was 1. Most likely the server's 5 s `ReadHeaderTimeout` closing new connections while k6 (2 CPUs parsing 500 large section bodies) or the API was starved; not proven. Each fan treated it as busy and tried again; every fan has exactly one hold, so nothing was half-done.
+
+*Claude's calls (for review):* the resends are done by the runner (Go, with the API key, once each, while k6 runs and once after), because k6 can't learn fakepay's event IDs; double taps send two `POST /payments` and then two completes with `http.batch`; a fan's tickets 1-4 (40/30/20/10%) by fan number; a late fan's webhook delay is the grace + 45 s (`expiryGrace` in pay.go must match the override file); the default is 500 fans for `pay` (the owner's decision until step 5), 2,000 for `rush`.
+
 ## Caching plan (agreed 2026-11-19)
 
 Strategy: **cache-aside** (check Redis; on a miss read Postgres, store, return). Redis is a pure cache: `allkeys-lfu`, no persistence, `REDIS_MAXMEMORY`.

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestWriteReport(t *testing.T) {
 
 	var b strings.Builder
 	writeReport(&b, reportData{
-		fans: 500, event: eventInfo{Name: "Load Test: The Rush", Tickets: 300}, took: 96 * time.Second,
+		scenario: rush, fans: 500, event: eventInfo{Name: "Load Test: The Rush", Tickets: 300}, took: 96 * time.Second,
 		summary: s, facts: facts{sold: 299, held: 1, fansWithOrder: 195, orders: 195, activeHolds: 1},
 		k6Peak: "401.3MiB",
 	})
@@ -68,7 +69,7 @@ func TestWriteReport(t *testing.T) {
 		"195 bought, 148 found it sold out, 0 refused 5 times (taken)",
 		"299 tickets bought",
 		"POST /holds                           1796      201: 195, 409: 1601",
-		"  POST /holds                                7826    10294    10519    11025",
+		fmt.Sprintf("  %-46s %8d %8d %8d %8d", "POST /holds", 7826, 10294, 10519, 11025),
 		"k6's peak memory    401.3MiB",
 		"ok    the stack settled",
 		"PASSED",
@@ -80,7 +81,7 @@ func TestWriteReport(t *testing.T) {
 
 	// A problem or an unsettled stack fails the report.
 	b.Reset()
-	writeReport(&b, reportData{summary: s, settleErr: errors.New("3 payments still pending"),
+	writeReport(&b, reportData{scenario: rush, summary: s, settleErr: errors.New("3 payments still pending"),
 		problems: []check.Problem{{Check: check.Checks[0].Name, Count: 1, Examples: []string{"7"}}}})
 	out = b.String()
 	for _, want := range []string{"FAIL  the stack didn't settle: 3 payments still pending", "FAIL  " + check.Checks[0].Name, "FAILED: the SQL check found 1 problems"} {

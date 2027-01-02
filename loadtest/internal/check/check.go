@@ -97,6 +97,36 @@ var Checks = []Check{
 	{"per event, available + held + sold = every ticket", `
 		SELECT event_id::text AS id FROM tickets GROUP BY event_id
 		HAVING count(*) FILTER (WHERE ticket_status IN ('available', 'held', 'sold')) <> count(*)`},
+
+	// Step 4d, P5 A. Every webhook fakepay delivered reached us and was
+	// stored (at most once: payment_events' unique key), and we stored
+	// nothing fakepay never sent. Duplicates (send_twice, a resend) are the
+	// same event ID.
+	{"every webhook fakepay delivered is stored once, and nothing else", `
+		SELECT 'event ' || o.id AS id FROM fakepay.outbox o
+		WHERE o.status = 'delivered'
+		  AND NOT EXISTS (SELECT 1 FROM payment_events e WHERE e.provider_event_id = o.id)
+		UNION
+		SELECT 'stored ' || e.provider_event_id FROM payment_events e
+		WHERE NOT EXISTS (SELECT 1 FROM fakepay.outbox o WHERE o.id = e.provider_event_id)`},
+
+	// Money owed back and not yet returned: after a run has settled (the
+	// runner waits for the refunds job), none. Each with how long it's owed.
+	{"no refund still owed", `
+		SELECT 'payment ' || payment_id || ' (owed ' || extract(epoch FROM now() - refund_due_at)::bigint || ' s)' AS id
+		FROM payments
+		WHERE refund_due_at IS NOT NULL AND payment_status <> 'refunded'`},
+
+	// An order only from money taken; a converted hold only through an order
+	// paid by one of its payments. (A failed payment's hold may still be
+	// converted, by a later payment: declined, then paid.)
+	{"only a succeeded or refunded payment has an order, and every converted hold has one", `
+		SELECT 'payment ' || p.payment_id AS id FROM payments p JOIN orders o USING (payment_id)
+		WHERE p.payment_status NOT IN ('succeeded', 'refunded')
+		UNION
+		SELECT 'hold ' || h.hold_id FROM holds h
+		WHERE h.hold_status = 'converted'
+		  AND NOT EXISTS (SELECT 1 FROM payments p JOIN orders o USING (payment_id) WHERE p.hold_id = h.hold_id)`},
 }
 
 // Problem is a rule that didn't hold.

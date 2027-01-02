@@ -4,14 +4,31 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
+
+// snapshotTestTx is testTx at REPEATABLE READ: every statement sees the
+// snapshot taken at the first one, plus the test's own changes. The totals
+// tests compare counts over the whole database, so under READ COMMITTED a
+// row another package's test commits between two counts (CI runs four
+// packages at once on one database) changed the difference (CI, 4e5b36f).
+func snapshotTestTx(t *testing.T) pgx.Tx {
+	t.Helper()
+	tx, err := testPool(t).BeginTx(context.Background(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
 
 // Totals counts what exists now: active holds (not past their expiry),
 // holds past it (but not within their payment's grace), payments in progress (pending with a page whose session
 // hasn't ended), refunds owed, overdue and given up. Compared as
 // differences from before, since the database holds other rows.
 func TestTotals(t *testing.T) {
-	tx := testTx(t)
+	tx := snapshotTestTx(t)
 	ctx := context.Background()
 	repo := NewRepository(tx)
 	f := newFixture(t, tx, 5)
@@ -95,7 +112,7 @@ func TestTotals(t *testing.T) {
 // oldest is the one reported, to the millisecond. In a transaction now()
 // stays the same, so the ages are exact.
 func TestTotalsOldestHoldPastExpiry(t *testing.T) {
-	tx := testTx(t)
+	tx := snapshotTestTx(t)
 	ctx := context.Background()
 	repo := NewRepository(tx)
 	f := newFixture(t, tx, 2)

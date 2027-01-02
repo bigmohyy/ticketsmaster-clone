@@ -127,6 +127,7 @@ Decided 2026-12-16, closing the webhook work of build step 4: fakepay is our own
 | Login under load (K4) | `go run ./loadtest/run login` (`loadtest/k6/login.js`): 500 fans in about 10 s, one in ten mistyping first, `/me` on the other server; all 500 logged in; found the hashing default above. |
 | A Grafana view of a run | The *Ticketsmaster: load test* dashboard; k6's metrics sent to Prometheus (remote write, `testid` label) when it runs; the report links the run's time range; every panel checked against the runs' data. |
 | Container CPU and memory in the report | The runner samples `docker stats` every 2 s (Claude's call, agreed). |
+| `checkout.TestTotals` failed in CI on 4e5b36f | A test flaw, not the code: it compares whole-database counts, and at READ COMMITTED each count also saw rows other packages committed in between (CI runs four packages on one database). The totals tests now run at REPEATABLE READ (`snapshotTestTx`): one snapshot plus their own changes. |
 
 ## Closed earlier (2027-01-02, Phase 2 step 4, build step 4d: P1 A, P2 A, P3 B, P4 A, P5 A)
 

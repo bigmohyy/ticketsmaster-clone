@@ -261,8 +261,9 @@ func TestBusinessAndDependencyMetrics(t *testing.T) {
 // dashboards read (observability/) is one a program serves, so renaming a
 // metric in Go can't leave an alert or a panel silently empty: the rules'
 // own tests (promtool) run on made-up series and wouldn't see it (3e, X1
-// A). Names only, not labels. Exempt: what Prometheus and the Redis
-// exporters make (up, ALERTS, redis_*).
+// A). Names only, not labels. Exempt: what Prometheus, the Redis
+// exporters and k6 make (up, ALERTS, redis_*, k6_*: the Load test
+// dashboard's, step 4e).
 func TestRulesAndDashboardsReadServedMetrics(t *testing.T) {
 	exprs, err := e2e.ObservabilityExprs(filepath.Join("..", ".."))
 	if err != nil {
@@ -282,11 +283,11 @@ func TestRulesAndDashboardsReadServedMetrics(t *testing.T) {
 	}, "the order to be counted")
 
 	// The names the rules and dashboards read, but those no program serves
-	// by design (Prometheus's own, the exporters', not run here).
+	// by design (Prometheus's own, the exporters' and k6's, not run here).
 	wanted := map[string][]string{} // name -> where
 	for _, e := range exprs {
 		for _, name := range e2e.MetricNames(e.Expr) {
-			if name == "up" || name == "ALERTS" || strings.HasPrefix(name, "redis_") {
+			if name == "up" || name == "ALERTS" || strings.HasPrefix(name, "redis_") || strings.HasPrefix(name, "k6_") {
 				continue
 			}
 			wanted[name] = append(wanted[name], e.Source+": "+e.Expr)

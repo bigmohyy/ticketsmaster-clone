@@ -1884,6 +1884,41 @@ During the 2,000-fan rush Postgres used 300-330% of its 3 CPUs for the whole bus
 
 *Claude's calls (for review):* the resends are done by the runner (Go, with the API key, once each, while k6 runs and once after), because k6 can't learn fakepay's event IDs; double taps send two `POST /payments` and then two completes with `http.batch`; a fan's tickets 1-4 (40/30/20/10%) by fan number; a late fan's webhook delay is the grace + 45 s (`expiryGrace` in pay.go must match the override file); the default is 500 fans for `pay` (the owner's decision until step 5), 2,000 for `rush`.
 
+### Build step 4e: browsing, login and a Grafana view of a run (agreed 2027-01-02: B1 A, B2 B, B3 B, B4 A, L1 A, L2 A, G1 A, G2 A, G3 B, G4 B)
+
+| # | Decision |
+|---|---|
+| B1 (A) | Browsing arrives as a ramp: 0 to N fans over 30 s, held for `-duration` (2 min), then down; each fan walks again and again. |
+| B2 (B) | Half the fans logged in (their generated cookies: the session lookup, its cache and the per-user read cap), half anonymous. |
+| B3 (B) | Each walk on the big event (80%) or the rush event (20%). |
+| B4 (A) | 300 fans by default until step 5 (`-fans N`). |
+| L1 (A) | K4's login scenario in 4e: `go run ./loadtest/run login`. |
+| L2 (A) | 500 fans log in within about 10 s; one in ten types a wrong password first (401); each then reads `GET /me` on the other server with its new cookie. |
+| G1 (A) | A Load test dashboard (`observability/grafana/dashboards/loadtest.json`): what the fans saw beside both servers, the pools, both Redis servers, checkout, the worker and fakepay. |
+| G2 (A) | k6 sends its metrics to Prometheus during a run (remote write; the dev compose file's Prometheus now starts with `--web.enable-remote-write-receiver`), labelled `testid` = the run's name, when that Prometheus answers. |
+| G3 (B) | The report links the run's time range on the dashboard (no Grafana credentials). |
+| G4 (B) | Postgres's own metrics (`postgres_exporter`, `pg_stat_statements`) wait for step 5. |
+
+**Built (2027-01-02).** `loadtest/k6/browse.js` (the walk: event page, layout revalidated with its ETag after the first visit (304), sections summary, one or two sections, the ticket list sorted `best`, `price` or `-price` with 0-2 more pages, 1-3 s between pages); `loadtest/k6/login.js` (the session cookie read from `Set-Cookie` and sent by hand: k6's jar won't send a `Secure` cookie over http); the runner's `browse` (`-duration`) and `login` scenarios, every stack container's CPU and memory sampled from `docker stats` every 2 s into the report (Claude's call, agreed), k6's metrics sent when Prometheus answers, the report's Grafana link; `systemTags` in every script (no URL label: its IDs would make a series per page); the dashboard, and `k6_*` exempted from `TestRulesAndDashboardsReadServedMetrics`; `extra_hosts` for `lt-k6`.
+
+**Measured (2027-01-02, this machine, production settings).** All three runs passed the SQL check (browsing and logging in change nothing it reads). What they found is capacity, all for step 5:
+
+| Run | k6 | What happened |
+|---|---|---|
+| `browse`, 300 fans | 3 min 10 s | **Most pages answered 503** (the 10 s request timeout): 1,036 of 1,210 event pages, 880 of 1,074 ticket lists, 769 of 1,166 section summaries, even 391 of 1,209 layouts. Postgres at its cap (298% of 3 CPUs on average, 402% peak); each API server had about 70 requests waiting at any moment for one of its 10 pool connections, so every page that touches Postgres queued behind the heavy ones. 1,041 walks. |
+| `browse`, 50 fans, 1 min | 2 min 5 s | Still heavy: Postgres 244% on average; the big event's ticket list 3.8 s median and 35 timeouts (503), the sections summary 2.6 s median, 19 event pages at the micro-cache's 5 s load limit. The layout (Redis, then 304s) and section detail (34 ms median) were fine. |
+| `login`, 500 fans | 36 s | **All 500 logged in and read `/me` on the other server**, 50 wrong passwords answered 401, but 1,462 logins were refused `429 server_busy` first (every hashing slot taken) and both API servers peaked at **507-509 MiB of their 512 MiB cap** and 2 CPUs: starved, their own Redis calls and DNS lookups timed out (`lookup lt-redis-limits: i/o timeout`), the login lockout fell back to memory 895 times and failed to reset 496 times, 33 session lookups failed and 44 `GET /me` answered 503. |
+
+**What this means (for step 5):**
+- **The public reads over a large event are the limit, not the number of fans.** The big event's ticket list and sections summary count and sort 50,000 tickets in Postgres on every request (the "buyable now" rule in SQL, decision 13), with no cache; a few dozen fans keep Postgres's 3 CPUs busy, and with 10 connections per server every other page queues behind them. Step 5's first measurement (`pg_stat_statements`, G4) starts there.
+- **`/readyz` fails under this load** (it pings Postgres through the same full pool): behind a load balancer, busy servers would be taken out of rotation exactly when they're needed. Its check should not queue behind requests.
+- **`PASSWORD_HASH_CONCURRENCY` defaults to `runtime.NumCPU()`**, which inside a container is the host's CPUs (12), not its quota (2): 12 argon2 hashes of 19 MiB on 2 CPUs. `runtime.GOMAXPROCS(0)`, which Go sets from the container's quota, would give 2. Login then starved everything else in the process.
+- **503s at ERROR flood the log under overload** (the owner's decision (b) of 2026-12-30): 3,368 ERROR request lines in the browse run. Already in open-items; these numbers go with it.
+
+**The Grafana view:** with Prometheus scraping the stack (`PROMETHEUS_CONFIG=prometheus-loadtest.yml`) and Grafana up, every panel had data for the browse and login runs, except *Rate-limit refusals by rule*, empty because no middleware limit refused anything (`server_busy` is a service-level code: the errors-by-code panel shows it). k6 warns that `experimental-prometheus-rw` is deprecated and will go in k6 v3 (its replacement is the OpenTelemetry output): open-items.
+
+**Step 4 complete** (2027-01-02).
+
 ## Caching plan (agreed 2026-11-19)
 
 Strategy: **cache-aside** (check Redis; on a miss read Postgres, store, return). Redis is a pure cache: `allkeys-lfu`, no persistence, `REDIS_MAXMEMORY`.

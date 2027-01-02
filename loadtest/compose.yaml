@@ -186,6 +186,11 @@ services:
       - ./out:/out
     cpus: 2
     mem_limit: 3g
+    # The dev observability profile's Prometheus, for k6's metrics (remote
+    # write, step 4e); host.docker.internal exists on Docker Desktop, this
+    # adds it on Linux.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
   # One exporter per Redis, as in the dev observability profile, for the
   # dashboards and the redis-limits memory alert.

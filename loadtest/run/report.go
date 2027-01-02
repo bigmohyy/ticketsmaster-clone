@@ -41,6 +41,19 @@ var endpoints = map[string][]string{
 		"POST fakepay /sessions/{id}/complete (2nd tap)",
 		"GET /payments/{id}",
 	},
+	browse: {
+		"GET /events/{id}",
+		"GET /layouts/{id}",
+		"GET /events/{id}/sections",
+		"GET /events/{id}/sections/{id}",
+		"GET /events/{id}/tickets",
+		"GET /events/{id}/tickets (next page)",
+	},
+	login: {
+		"POST /auth/login (wrong password)",
+		"POST /auth/login",
+		"GET /me (other server)",
+	},
 }
 
 // The rush's fans' outcomes (rush.js's OUTCOMES), as the report words them.
@@ -71,7 +84,8 @@ type reportData struct {
 	took      time.Duration
 	summary   k6Summary
 	facts     facts
-	k6Peak    string
+	stats     map[string]*containerStats // by container name
+	grafana   string                     // the run on the Load test dashboard; "" without Prometheus
 	settleErr error
 	problems  []check.Problem
 
@@ -79,6 +93,9 @@ type reportData struct {
 	byBehaviour []behaviourResult
 	webhooks    webhookFacts
 	resent      string
+
+	// login only
+	sessionsMade int64
 }
 
 // passed says whether the run passed: settled, the check clean, and (pay)
@@ -119,6 +136,26 @@ func (s k6Summary) answersByStatus(endpoint string) map[string]int64 {
 
 // writeReport writes the run's report.
 func writeReport(w io.Writer, d reportData) {
+	switch d.scenario {
+	case browse:
+		fmt.Fprintf(w, "\nBrowsing: %d fans (half logged in), the big event 80%%, the rush 20%%, both API servers; k6 ran %s\n\n",
+			d.fans, d.took.Round(time.Second))
+		fan, anon := d.summary.count("walks{who:fan}"), d.summary.count("walks{who:anonymous}")
+		fmt.Fprintf(w, "Walks               %d (logged in %d, anonymous %d)\n", fan+anon, fan, anon)
+		fv := d.summary.Metrics["http_req_duration{who:fan}"].Values
+		av := d.summary.Metrics["http_req_duration{who:anonymous}"].Values
+		fmt.Fprintf(w, "Every page (ms)     logged in: median %.0f, p95 %.0f; anonymous: median %.0f, p95 %.0f\n\n",
+			fv["med"], fv["p(95)"], av["med"], av["p(95)"])
+	case login:
+		fmt.Fprintf(w, "\nLogin: %d fans within about 10 s (one in ten with a wrong password first), both API servers; k6 ran %s\n\n",
+			d.fans, d.took.Round(time.Second))
+		var parts []string
+		for _, o := range []struct{ tag, words string }{{"logged_in", "logged in and read /me on the other server"}, {"gave_up", "gave up on busy answers (3 min)"}, {"failed", "failed"}} {
+			parts = append(parts, fmt.Sprintf("%d %s", d.summary.count("fans{outcome:"+o.tag+"}"), o.words))
+		}
+		fmt.Fprintf(w, "Fans, as k6 saw it  %s\n", strings.Join(parts, ", "))
+		fmt.Fprintf(w, "Sessions made       %d during the run\n\n", d.sessionsMade)
+	}
 	if d.scenario == pay {
 		mode := "production settings"
 		if d.expiry {
@@ -129,7 +166,7 @@ func writeReport(w io.Writer, d reportData) {
 		fmt.Fprintf(w, "Tickets sold        %d (held %d)\n", d.facts.sold, d.facts.held)
 		fmt.Fprintf(w, "Fans with an order  %d (%d orders; %d holds still active)\n\n", d.facts.fansWithOrder, d.facts.orders, d.facts.activeHolds)
 		writeBehaviours(w, d)
-	} else {
+	} else if d.scenario == rush {
 		fmt.Fprintf(w, "\nThe rush: %d fans, %q (%d tickets), both API servers; k6 ran %s\n\n",
 			d.fans, d.event.Name, d.event.Tickets, d.took.Round(time.Second))
 		fmt.Fprintf(w, "Tickets sold        %d of %d (held %d, available %d)\n", d.facts.sold, d.event.Tickets, d.facts.held, d.facts.available)
@@ -172,11 +209,13 @@ func writeReport(w io.Writer, d reportData) {
 		writeWebhooks(w, d)
 	}
 
-	peak := d.k6Peak
-	if peak == "" {
-		peak = "not read"
+	writeStats(w, d.stats)
+	if d.grafana != "" {
+		fmt.Fprintf(w, "Grafana             %s\n\n", d.grafana)
+	} else {
+		fmt.Fprintln(w, "Grafana             no view: Prometheus wasn't running (README, Load-test stack)")
+		fmt.Fprintln(w)
 	}
-	fmt.Fprintf(w, "k6's peak memory    %s (its cap: 3 GiB)\n\n", peak)
 
 	if d.settleErr != nil {
 		fmt.Fprintf(w, "FAIL  the stack didn't settle: %v\n", d.settleErr)
@@ -211,6 +250,30 @@ func writeReport(w io.Writer, d reportData) {
 	default:
 		fmt.Fprintln(w, "PASSED")
 	}
+}
+
+// writeStats writes what Docker reported of each container during the run:
+// CPU (100% = one CPU) on average and at its peak, and memory at its peak.
+func writeStats(w io.Writer, stats map[string]*containerStats) {
+	if len(stats) == 0 {
+		fmt.Fprintln(w, "Containers          not read")
+		fmt.Fprintln(w)
+		return
+	}
+	names := make([]string, 0, len(stats))
+	for n := range stats {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "Containers (docker stats, every 2 s)\tCPU avg\tCPU peak\tmemory peak\t")
+	for _, n := range names {
+		c := stats[n]
+		short := strings.TrimSuffix(strings.TrimPrefix(n, stackPrefix), "-1")
+		fmt.Fprintf(tw, "  %s\t%.0f%%\t%.0f%%\t%s\t\n", short, c.cpuSum/float64(c.samples), c.cpuPeak, c.memPeakFormatted)
+	}
+	_ = tw.Flush()
+	fmt.Fprintln(w)
 }
 
 // examples is how many unexpected fans the report lists per behaviour.

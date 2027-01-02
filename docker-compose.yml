@@ -87,6 +87,9 @@ services:
       - --config.file=/etc/prometheus/${PROMETHEUS_CONFIG:-prometheus.yml}
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
+      # k6 writes its own metrics here during a load-test run (step 4e,
+      # G2 A): what the fans saw, beside what the servers measured.
+      - --web.enable-remote-write-receiver
     volumes:
       - ./observability/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus

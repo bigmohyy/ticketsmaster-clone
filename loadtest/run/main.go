@@ -44,6 +44,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,13 +63,26 @@ const (
 	planFile    = "pay-plan.json" // in outDir, /out in k6's container
 	k6Container = "ticketsmaster-loadtest-k6"
 	fakepayURL  = "http://localhost:8190"
+
+	// The dev compose file's observability profile (step 4e, G2 A, G3 B):
+	// when its Prometheus answers, k6 sends its metrics there (remote
+	// write, from k6's container through host.docker.internal), and the
+	// report links the run's time range on the Load test dashboard.
+	prometheusURL   = "http://localhost:9090"
+	prometheusWrite = "http://host.docker.internal:9090/api/v1/write"
+	grafanaRunURL   = "http://localhost:3000/d/ticketsmaster-loadtest/ticketsmaster-load-test"
 )
 
 // The scenarios.
 const (
-	rush = "rush"
-	pay  = "pay"
+	rush   = "rush"
+	pay    = "pay"
+	browse = "browse"
+	login  = "login"
 )
+
+// defaultFans is each scenario's size when -fans isn't given.
+var defaultFans = map[string]int{rush: 2000, pay: 500, browse: 300, login: 500}
 
 // appServices are the services whose settings -expiry changes.
 var appServices = []string{"lt-api-1", "lt-api-2", "lt-worker"}
@@ -79,6 +93,7 @@ type settings struct {
 	fresh    bool
 	expiry   bool
 	fans     int
+	duration time.Duration // browse: how long the fans browse, after the 30 s ramp
 	dbURL    string
 	apis     []string // the API servers' URLs from this machine, for /readyz
 }
@@ -86,21 +101,26 @@ type settings struct {
 func main() {
 	s := settings{apis: []string{"http://localhost:8181", "http://localhost:8182"}}
 	flag.BoolVar(&s.fresh, "fresh", false, "wipe the stack, start it again and generate its data first")
-	flag.IntVar(&s.fans, "fans", 0, "fans, each its own virtual user (default: 2,000 for rush, 500 for pay)")
+	flag.IntVar(&s.fans, "fans", 0, "fans, each its own virtual user (default: 2,000 for rush, 500 for pay and login, 300 for browse)")
 	flag.BoolVar(&s.expiry, "expiry", false, "pay only: short holds and grace, with late and abandoned payments")
+	flag.DurationVar(&s.duration, "duration", 2*time.Minute, "browse only: how long the fans browse after the 30 s ramp")
 	flag.StringVar(&s.dbURL, "db", stack.DefaultDatabaseURL, "the stack's Postgres")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "usage: go run ./loadtest/run [-fresh] [-fans N] rush\n       go run ./loadtest/run [-fresh] [-fans N] [-expiry] pay")
+		fmt.Fprintln(flag.CommandLine.Output(), `usage: go run ./loadtest/run [-fresh] [-fans N] rush
+       go run ./loadtest/run [-fresh] [-fans N] [-expiry] pay
+       go run ./loadtest/run [-fresh] [-fans N] [-duration D] browse
+       go run ./loadtest/run [-fresh] [-fans N] login`)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if flag.NArg() != 1 || (flag.Arg(0) != rush && flag.Arg(0) != pay) || (s.expiry && flag.Arg(0) != pay) {
+	_, known := defaultFans[flag.Arg(0)]
+	if flag.NArg() != 1 || !known || (s.expiry && flag.Arg(0) != pay) || s.duration < 10*time.Second {
 		flag.Usage()
 		os.Exit(2)
 	}
 	s.scenario = flag.Arg(0)
 	if s.fans == 0 {
-		s.fans = map[string]int{rush: 2000, pay: 500}[s.scenario]
+		s.fans = defaultFans[s.scenario]
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -148,7 +168,7 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 		return false, fmt.Errorf("-fans %d, but the generator made %d", s.fans, m.Fans)
 	}
 	event := m.RushEvent
-	if s.scenario == pay {
+	if s.scenario != rush {
 		event = m.BigEvent
 	}
 
@@ -157,8 +177,12 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 		return false, err
 	}
 	defer pool.Close()
-	if err := checkUntouched(ctx, pool, event.EventID); err != nil {
-		return false, err
+	// The purchase scenarios need their event untouched; browsing and
+	// logging in change nothing they read.
+	if s.scenario == rush || s.scenario == pay {
+		if err := checkUntouched(ctx, pool, event.EventID); err != nil {
+			return false, err
+		}
 	}
 	problems, err := check.Run(ctx, pool)
 	if err != nil {
@@ -193,7 +217,8 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 	}
 	stamp := time.Now().UTC().Format("20060102-150405")
 	name := s.scenario + "-" + stamp
-	fmt.Fprintf(out, "> k6: %s, %d fans\n", s.scenario, s.fans)
+	remote := prometheusUp(ctx)
+	fmt.Fprintf(out, "> k6: %s, %d fans (metrics to Prometheus: %v)\n", s.scenario, s.fans, remote)
 	started := time.Now()
 	stopResends := make(chan struct{})
 	resendDone := make(chan error, 1)
@@ -202,7 +227,10 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 	} else {
 		resendDone <- nil
 	}
-	peak, err := runK6(ctx, out, s.scenario, s.fans, "/out/results/"+name+".json")
+	stats, err := runK6(ctx, out, k6Run{
+		scenario: s.scenario, fans: s.fans, duration: s.duration, summaryPath: "/out/results/" + name + ".json",
+		testID: name, remoteWrite: remote,
+	})
 	close(stopResends)
 	if resendErr := <-resendDone; err == nil && resendErr != nil {
 		err = fmt.Errorf("resend events: %w", resendErr)
@@ -210,7 +238,8 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	took := time.Since(started)
+	ended := time.Now()
+	took := ended.Sub(started)
 
 	within := 2 * time.Minute
 	if s.scenario == pay {
@@ -231,7 +260,17 @@ func run(ctx context.Context, s settings, out io.Writer) (bool, error) {
 	}
 	d := reportData{
 		scenario: s.scenario, expiry: s.expiry, fans: s.fans, event: event, took: took, summary: summary,
-		facts: facts, k6Peak: peak, settleErr: settleErr, problems: problems,
+		facts: facts, stats: stats, settleErr: settleErr, problems: problems,
+	}
+	if remote {
+		// A minute either side: Prometheus scrapes every 15 s.
+		d.grafana = fmt.Sprintf("%s?from=%d&to=%d&var-testid=%s", grafanaRunURL,
+			started.Add(-time.Minute).UnixMilli(), ended.Add(time.Minute).UnixMilli(), name)
+	}
+	if s.scenario == login {
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE created_at >= $1`, started.Add(-time.Second)).Scan(&d.sessionsMade); err != nil {
+			return false, fmt.Errorf("count the sessions made: %w", err)
+		}
 	}
 	if s.scenario == pay {
 		if d.byBehaviour, err = judge(ctx, pool, plan); err != nil {
@@ -325,56 +364,129 @@ func checkUntouched(ctx context.Context, pool *pgxpool.Pool, eventID int64) erro
 	return nil
 }
 
-// runK6 runs the scenario's script in the stack's k6 container, its output
-// streamed, and returns the container's peak memory as Docker reports it
-// (sampled every 2 s; "" if never read).
-func runK6(ctx context.Context, out io.Writer, scenario string, fans int, summaryPath string) (string, error) {
-	// A leftover container of a killed run would block the name.
-	_ = exec.CommandContext(ctx, "docker", "rm", "-f", k6Container).Run()
-	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile, "--profile", "k6", "run", "--rm",
-		"--name", k6Container,
-		"-e", fmt.Sprintf("FANS=%d", fans),
-		"-e", "RESULTS="+summaryPath,
-		"-e", "PLAN=/out/"+planFile,
-		"lt-k6", "run", "--quiet", "/scripts/"+scenario+".js")
-	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start k6: %w", err)
-	}
-	peakCh := make(chan string, 1)
-	stopSampling := make(chan struct{})
-	go func() { peakCh <- samplePeakMemory(ctx, k6Container, stopSampling) }()
-	err := cmd.Wait()
-	close(stopSampling)
-	peak := <-peakCh
-	if err != nil {
-		return peak, fmt.Errorf("k6: %w", err)
-	}
-	return peak, nil
+// k6Run is one k6 run's settings.
+type k6Run struct {
+	scenario    string
+	fans        int
+	duration    time.Duration
+	summaryPath string // inside k6's container
+	testID      string // the testid label on k6's metrics in Prometheus
+	remoteWrite bool
 }
 
-// samplePeakMemory reads the container's memory every 2 s until stop, and
-// returns the highest reading, as Docker prints it ("1.2GiB").
-func samplePeakMemory(ctx context.Context, container string, stop <-chan struct{}) string {
-	var peak string
-	var peakBytes float64
+// runK6 runs the scenario's script in the stack's k6 container, its output
+// streamed, and returns what Docker reported of every container of the
+// stack meanwhile (sampled every 2 s).
+func runK6(ctx context.Context, out io.Writer, r k6Run) (map[string]*containerStats, error) {
+	// A leftover container of a killed run would block the name.
+	_ = exec.CommandContext(ctx, "docker", "rm", "-f", k6Container).Run()
+	args := []string{"compose", "-f", composeFile, "--profile", "k6", "run", "--rm",
+		"--name", k6Container,
+		"-e", fmt.Sprintf("FANS=%d", r.fans),
+		"-e", "RESULTS=" + r.summaryPath,
+		"-e", "PLAN=/out/" + planFile,
+		"-e", "DURATION=" + r.duration.String(),
+	}
+	if r.remoteWrite {
+		args = append(args,
+			"-e", "K6_PROMETHEUS_RW_SERVER_URL="+prometheusWrite,
+			"-e", "K6_PROMETHEUS_RW_TREND_STATS=med,p(95),p(99),max")
+	}
+	args = append(args, "lt-k6", "run", "--quiet")
+	if r.remoteWrite {
+		args = append(args, "-o", "experimental-prometheus-rw", "--tag", "testid="+r.testID)
+	}
+	args = append(args, "/scripts/"+r.scenario+".js")
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start k6: %w", err)
+	}
+	statsCh := make(chan map[string]*containerStats, 1)
+	stopSampling := make(chan struct{})
+	go func() { statsCh <- sampleStats(ctx, stopSampling) }()
+	err := cmd.Wait()
+	close(stopSampling)
+	stats := <-statsCh
+	if err != nil {
+		return stats, fmt.Errorf("k6: %w", err)
+	}
+	return stats, nil
+}
+
+// prometheusUp says whether the observability profile's Prometheus answers.
+func prometheusUp(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, prometheusURL+"/-/ready", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// containerStats is what Docker reported of one container during a run.
+type containerStats struct {
+	samples          int
+	cpuSum, cpuPeak  float64 // percent of one CPU, as docker stats prints it
+	memPeak          float64 // bytes
+	memPeakFormatted string  // as Docker printed it
+}
+
+// stackPrefix names the load-test stack's containers (the compose project).
+const stackPrefix = "ticketsmaster-loadtest-"
+
+// sampleStats reads every stack container's CPU and memory every 2 s until
+// stop, and returns them by container name.
+func sampleStats(ctx context.Context, stop <-chan struct{}) map[string]*containerStats {
+	stats := map[string]*containerStats{}
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-stop:
-			return peak
+			return stats
 		case <-ctx.Done():
-			return peak
+			return stats
 		case <-tick.C:
 		}
-		b, err := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container).Output()
+		b, err := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.Name}};{{.CPUPerc}};{{.MemUsage}}").Output()
 		if err != nil {
-			continue // not started yet, or already gone
+			continue
 		}
-		used, _, _ := strings.Cut(strings.TrimSpace(string(b)), " / ")
-		if n, ok := parseSize(used); ok && n > peakBytes {
-			peak, peakBytes = used, n
+		addStats(stats, string(b))
+	}
+}
+
+// addStats adds one docker stats reading ("name;12.5%;100MiB / 1GiB" per
+// line) of the stack's containers.
+func addStats(stats map[string]*containerStats, reading string) {
+	for _, line := range strings.Split(strings.TrimSpace(reading), "\n") {
+		parts := strings.Split(strings.TrimSpace(line), ";")
+		if len(parts) != 3 || !strings.HasPrefix(parts[0], stackPrefix) {
+			continue
+		}
+		cpu, err := strconv.ParseFloat(strings.TrimSuffix(parts[1], "%"), 64)
+		if err != nil {
+			continue
+		}
+		c := stats[parts[0]]
+		if c == nil {
+			c = &containerStats{}
+			stats[parts[0]] = c
+		}
+		c.samples++
+		c.cpuSum += cpu
+		c.cpuPeak = max(c.cpuPeak, cpu)
+		used, _, _ := strings.Cut(parts[2], " / ")
+		if n, ok := parseSize(used); ok && n > c.memPeak {
+			c.memPeak, c.memPeakFormatted = n, used
 		}
 	}
 }

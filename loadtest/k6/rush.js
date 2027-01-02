@@ -84,6 +84,9 @@ export const options = {
   },
   thresholds,
   summaryTrendStats: ['med', 'p(95)', 'p(99)', 'max'],
+  // Tags that become Prometheus labels when the runner sends k6's metrics
+  // there (step 4e): no URL, whose IDs would make a series per page.
+  systemTags: ['status', 'method', 'scenario', 'expected_response'],
 };
 
 // fan runs one fan's purchase.
